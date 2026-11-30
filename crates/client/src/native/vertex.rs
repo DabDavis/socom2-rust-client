@@ -55,6 +55,8 @@ pub struct Obj {
     pub lights: Vec<[u32; 4]>,
     /// qw 30-36: the clip planes' points (30 the eye, 31) and normals (32-36), in model space
     pub clip: [[u32; 4]; 7],
+    /// (lane lines) vi08 as the launch finds it: the line clipper's first plane test reads it (`clip_line`)
+    pub vi8: u32,
 }
 
 impl Obj {
@@ -74,7 +76,12 @@ impl Obj {
             q27: q(27),
             lights: (400..464).map(q).collect(),
             clip: std::array::from_fn(|k| q(30 + k)),
+            vi8: 0,
         }
+    }
+    /// From VU1 as a batch's launch finds it, vi08 included.
+    pub fn from_vu1(vu: &vu::Vu1) -> Obj {
+        Obj { vi8: vu.state.vi[8], ..Obj::from_vu(&vu.state.vf, &vu.mem) }
     }
 }
 
@@ -203,12 +210,19 @@ fn backface(o: &Obj, p0: Q4, n: Q4, flags: u32) -> u32 {
 /// previous outside and next inside the crossing `(prev - next) x q + next`, q = d_next / (d_next - d_prev).
 /// Every plane is clipped (the branches read a buffer address, never 0). The polygon left (empty: none).
 pub fn clip(o: &Obj, tri: [VQ; 3]) -> Vec<VQ> {
+    clip_at(o, tri).0
+}
+
+/// [`clip`], and vi08 as the clipper leaves it (`clip::clip_triangle`): its output buffers alternate 76, 40, 76,
+/// 40, 76 plane by plane, and it returns with vi08 the last plane's output -- 76 for a polygon that survives
+/// or empties at plane 1, 3 or 5, 40 for one that empties at plane 2 or 4.
+pub fn clip_at(o: &Obj, tri: [VQ; 3]) -> (Vec<VQ>, u32) {
     let x0 = [0u32; 4];
     let planes: [(Q4, Q4); 5] = [(o.clip[1], o.clip[2]), (o.clip[0], o.clip[3]), (o.clip[0], o.clip[4]), (o.clip[0], o.clip[5]), (o.clip[0], o.clip[6])];
     let mut poly: Vec<VQ> = tri.to_vec();
-    for (pt, nrm) in planes {
+    for (k, (pt, nrm)) in planes.into_iter().enumerate() {
         if poly.is_empty() {
-            return poly;
+            return (poly, if k % 2 == 1 { 76 } else { 40 });
         }
         let dist = |p: Q4| {
             let mut u = hw::sub4(p, pt);
@@ -242,7 +256,150 @@ pub fn clip(o: &Obj, tri: [VQ; 3]) -> Vec<VQ> {
         }
         poly = out;
     }
-    poly
+    // (emptied at plane 5, or survived: plane 5's output, 76)
+    (poly, 76)
+}
+
+/// (lane lines) One plane of the line clipper (`clip::segment`, 1510-1567) on the segment `f` (first, VU1's
+/// vf17-19) to `s` (second, vf21-23), three quadwords a vertex: the distances `(p - point) x normal` summed
+/// through ACC's w (the second's then `+ 0` into z), the outside ends by their signs (z's and w's MAC bits);
+/// both inside kept, both outside gone (false), across the outside end replaced by `(s - f) x q + f` (+ 0),
+/// q = d_f / (d_f - d_s).
+fn clip_seg(pt: Q4, nrm: Q4, f: &mut VQ, s: &mut VQ) -> bool {
+    let mut a = hw::sub4(s[0], pt);
+    let mut b = hw::sub4(f[0], pt);
+    let m = hw::mul4(a, nrm);
+    a[..3].copy_from_slice(&m[..3]);
+    let m = hw::mul4(b, nrm);
+    b[..3].copy_from_slice(&m[..3]);
+    a[3] = sum3(a);
+    let az = hw::add(0, a[3]); // 1521 addw.z vf25, vf00, vf25w
+    b[3] = sum3(b);
+    let code = if az >> 31 != 0 { 32 } else { 0 } | if b[3] >> 31 != 0 { 16 } else { 0 };
+    match code {
+        0 => true,
+        48 => false,
+        _ => {
+            let d = hw::sub(b[3], az); // 1534 subz.w vf25, vf26, vf25z
+            let q = hw::div(b[3], d);
+            let out: [Q4; 3] = std::array::from_fn(|k| hw::add4(hw::add4(hw::mul4(hw::sub4(s[k], f[k]), [q; 4]), f[k]), [0; 4]));
+            if code == 16 {
+                *f = out;
+            } else {
+                *s = out;
+            }
+            true
+        }
+    }
+}
+
+/// (lane lines) The line clipper (`clip::clip_line`, 1684-1730) on a segment, and vi08 as it leaves it. Each
+/// plane's branch reads vi08 from BEFORE the two pairs that compute that plane's bit of 27.x: plane 1 the vi08
+/// it was entered with, planes 2 and 3 the previous plane's bit, plane 4 that of plane 3 -- or 1711's 8 when
+/// plane 3 was clipped -- plane 5 plane 4's. False: nothing left.
+fn clip_line(o: &Obj, f: &mut VQ, s: &mut VQ, entry: u32) -> (bool, u32) {
+    let v4 = o.q27[0] & 0xFFFF;
+    let mut vi8 = v4 & 32;
+    if entry != 0 && !clip_seg(o.clip[1], o.clip[2], f, s) {
+        return (false, vi8);
+    }
+    let seen = vi8;
+    vi8 = v4 & 2;
+    if seen != 0 && !clip_seg(o.clip[0], o.clip[3], f, s) {
+        return (false, vi8);
+    }
+    let seen = vi8;
+    vi8 = v4 & 1;
+    let seen4 = if seen != 0 {
+        let kept = clip_seg(o.clip[0], o.clip[4], f, s);
+        vi8 = 8;
+        if !kept {
+            return (false, 8);
+        }
+        8
+    } else {
+        let s4 = vi8;
+        vi8 = 8;
+        s4
+    };
+    vi8 = v4 & 8;
+    if seen4 != 0 && !clip_seg(o.clip[0], o.clip[5], f, s) {
+        return (false, vi8);
+    }
+    let seen = vi8;
+    vi8 = v4 & 4;
+    if seen != 0 && !clip_seg(o.clip[0], o.clip[6], f, s) {
+        return (false, vi8);
+    }
+    (true, vi8)
+}
+
+/// (lane lines) A line batch's launch (`[72, 4, (12, 20, 88, 28, 44 ..), 78]`, `clip::tag4` / `lines`): per
+/// segment of the strip (vertices i, i + 1) the line clipper ([`clip_line`], vi08 carried from segment to
+/// segment), and for what is left the kick of 423 (1088), then the per-segment commands on the pair -- 12 the
+/// projection, 20 the fog, 88 qw 327's colour, 28 the lighting -- and 44's kicks: 423, then the pair behind
+/// the tag at 112 (tag 4's: NLOOP 2 with EOP, the rest of the batch's +0). Returns the kicks and vi08 after.
+fn launch_lines(b: &Batch, list: &[Q4], o: &Obj, mem: &[u32]) -> Result<(Vec<(u32, KickKind, Vec<Q4>)>, u32), Refusal> {
+    let cl = commands(list);
+    if cl.first().map(|c| c.0) != Some(72) || cl.get(1).map(|c| c.0) != Some(4) {
+        return Err(Refusal::Lines);
+    }
+    let end = cl.iter().position(|c| c.0 == 78).ok_or(Refusal::Lines)?;
+    let seg_cmds: Vec<(u32, Q4)> = cl[2..end].iter().map(|c| (c.0, c.1)).collect();
+    if seg_cmds.first().map(|c| c.0) != Some(12) || !seg_cmds.iter().all(|c| matches!(c.0, 12 | 20 | 88 | 28 | 44)) {
+        return Err(Refusal::Lines);
+    }
+    let n = b.verts.len();
+    if n < 2 {
+        return Err(Refusal::Lines);
+    }
+    let _rtz = hw::Rtz::new();
+    let vs = vqs(b);
+    let (acc, scale) = kick_consts(o);
+    let header = [32770, b.gif0[1], b.gif0[2], b.gif0[3]];
+    let mut kicks = vec![];
+    let mut vi8 = o.vi8;
+    for i in 0..n - 1 {
+        // VU1 holds a vertex as (pos, colour, uv): the clipper interpolates each quadword alike
+        let (mut f, mut s) = (vs[i], vs[i + 1]);
+        let (kept, v) = clip_line(o, &mut f, &mut s, vi8);
+        vi8 = v;
+        if !kept {
+            continue;
+        }
+        kicks.push((423, KickKind::State, mem_kick(mem, 423)));
+        let pair = [f, s];
+        let mut outs: Vec<Out> = vec![];
+        for &(t, arg) in &seg_cmds {
+            match t {
+                12 => outs = pair.iter().map(|v| project(o, v)).collect(),
+                20 => {
+                    for (k, q) in outs.iter_mut().enumerate() {
+                        fog(o, &pair[k], q);
+                    }
+                }
+                88 => outs.iter_mut().for_each(|q| q[1] = o.add),
+                28 => {
+                    for (k, q) in outs.iter_mut().enumerate() {
+                        lit(o, &pair[k], q);
+                    }
+                }
+                44 => {
+                    let _ = arg;
+                    let mut pk = vec![header];
+                    for q in &outs {
+                        pk.push(hw::add4(q[0], [0; 4]));
+                        pk.push(hw::ftoi4(hw::madd4(acc, q[1], scale), 0));
+                        pk.push(hw::ftoi4(q[2], 4));
+                    }
+                    kicks.push((423, KickKind::State, mem_kick(mem, 423)));
+                    kicks.push((112, KickKind::Draw, pk));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok((kicks, vi8))
 }
 
 /// The camera (vf01-04) times (pos, 1): `mulax`, `madday`, `maddz`, `maddw` by vf00.w (`maps::camera`).
@@ -505,22 +662,26 @@ fn mem_kick(mem: &[u32], at: u32) -> Vec<Q4> {
 /// batch's +0, .w the record's bit 1; kicked when that or 39.w is non-zero). `mem` is VU1's memory at the launch
 /// (the select and the tag at 423). The flag: the list went on into the map passes after the main pass (R3's).
 pub fn launch(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec<(u32, KickKind, Vec<Q4>)>, bool), Refusal> {
-    launch_all(b, list, o, mem).map(|(k, p, _)| (k, p))
+    launch_all(b, list, o, mem).map(|(k, p, _, _)| (k, p))
 }
 
 /// [`launch`], and qw 39.w as the launch leaves it (tag 114 writes 0, tag 116 2: the switch the kicks read, which
 /// VU1 memory keeps for later launches).
-pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec<(u32, KickKind, Vec<Q4>)>, bool, u32), Refusal> {
+pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec<(u32, KickKind, Vec<Q4>)>, bool, u32, u32), Refusal> {
     let all = std::cell::Cell::new(o.all);
     if b.kind != Kind::Tris {
-        return Err(Refusal::Lines);
+        let (k, v8) = launch_lines(b, list, o, mem)?;
+        return Ok((k, false, o.all, v8));
     }
     match list.first().map(|c| c[0] & 0xFFFF) {
         // (82: the skinned mesh's, its vertices and face normals made by `mesh::skin_batch`)
         Some(104 | 112 | 82) => {}
         Some(t) => return Err(Refusal::Tag(t)),
-        None => return Ok((vec![], false, o.all)),
+        None => return Ok((vec![], false, o.all, o.vi8)),
     }
+    // (lane lines) vi08 as the launch leaves it: tag 6 writes 1 (pair 737, every record); the clip path the
+    // clipper's last buffer for the last record it clipped (`clip_at`)
+    let vi8 = std::cell::Cell::new(o.vi8);
     let _rtz = hw::Rtz::new();
     let vs = vqs(b);
     let mut flags: Vec<u32> = b.tris.iter().map(|t| t.flags).collect();
@@ -539,7 +700,10 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
         // the clip path
         for &(t, _) in &cmds[..ci] {
             match t {
-                6 => back(&mut flags),
+                6 => {
+                    back(&mut flags);
+                    vi8.set(1);
+                }
                 102 => {}
                 _ => return Err(Refusal::Tag(t)),
             }
@@ -557,7 +721,8 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
             if f & 1 == 0 {
                 continue;
             }
-            let poly = clip(o, tri.v.map(|i| vs[i as usize]));
+            let (poly, v8) = clip_at(o, tri.v.map(|i| vs[i as usize]));
+            vi8.set(v8);
             if poly.is_empty() {
                 continue;
             }
@@ -637,7 +802,7 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
                 }
             }
         }
-        return Ok((kicks, false, all.get()));
+        return Ok((kicks, false, all.get(), vi8.get()));
     }
     // without the clip path
     let mut out: Vec<Out> = vec![];
@@ -668,7 +833,10 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
     };
     for (i, &(t, arg)) in cmds.iter().enumerate() {
         match t {
-            6 => back(&mut flags),
+            6 => {
+                back(&mut flags);
+                vi8.set(1);
+            }
             // tag 102: the skinned mesh's face normals (in the batch: `mesh::skin_batch`)
             102 => {}
             100 => kicks.push((330, KickKind::State, mem_kick(mem, 330))),
@@ -714,11 +882,11 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
                 tri_kicks(&out, &flags, &mut kicks)?;
             }
             // the other map passes (light maps, the projected map): after the main pass's triangles
-            56 | 58 | 118 | 120 if i > 0 && !out.is_empty() => return Ok((kicks, true, all.get())),
+            56 | 58 | 118 | 120 if i > 0 && !out.is_empty() => return Ok((kicks, true, all.get(), vi8.get())),
             t => return Err(Refusal::Tag(t)),
         }
     }
-    Ok((kicks, false, all.get()))
+    Ok((kicks, false, all.get(), vi8.get()))
 }
 
 /// The batch's triangle kicks (tag 40's: every other kick left out) -- [`launch`] for a list without the clip
@@ -782,7 +950,7 @@ pub mod check {
         let s = g.get_or_insert_with(St::default);
         let list = read_list(&vu.mem);
         let Ok(b) = b else { return };
-        let r = launch(&b, &list, &Obj::from_vu(&vu.state.vf, &vu.mem), &vu.mem).map(|(k, p)| (k.into_iter().map(|x| x.2).collect(), p));
+        let r = launch(&b, &list, &Obj::from_vu1(vu), &vu.mem).map(|(k, p)| (k.into_iter().map(|x| x.2).collect(), p));
         s.pending = Some((r, list));
     }
 
@@ -978,7 +1146,7 @@ pub fn gpu_clip(
     list: &[[u32; 4]],
     o: &Obj,
     mem: &[u32],
-) -> Result<(Vec<Vec<[u32; 4]>>, Vec<(Vec<u32>, u32)>, Vec<Vec<(usize, u32, u32)>>, u32), Refusal> {
+) -> Result<(Vec<Vec<[u32; 4]>>, Vec<(Vec<u32>, u32)>, Vec<Vec<(usize, u32, u32)>>, u32, u32), Refusal> {
     let _rtz = hw::Rtz::new();
     let vs = vqs(b);
     let cmds = commands(list);
@@ -1018,6 +1186,8 @@ pub fn gpu_clip(
         }
     }
     let mut all = o.all;
+    // vi08 as the launch leaves it (see `launch_all`)
+    let mut vi8 = if back { 1 } else { o.vi8 };
     let mut draws: Vec<(Vec<u32>, u32)> = vec![(vec![], 0); nd];
     let mut groups: Vec<Vec<(usize, u32, u32)>> = vec![];
     // the group being built: its polygons' screen places (and bounds), each draw's range
@@ -1039,7 +1209,8 @@ pub fn gpu_clip(
         if f & 1 == 0 {
             continue;
         }
-        let poly = clip(o, t.v.map(|i| vs[i as usize]));
+        let (poly, v8) = clip_at(o, t.v.map(|i| vs[i as usize]));
+        vi8 = v8;
         if poly.is_empty() {
             continue;
         }
@@ -1093,7 +1264,7 @@ pub fn gpu_clip(
         }
     }
     close(&mut range, &mut groups);
-    Ok((state, draws, groups, all))
+    Ok((state, draws, groups, all, vi8))
 }
 
 /// A map pass's draw after the batch's main one: what changes in its per-draw quadwords.

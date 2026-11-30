@@ -718,16 +718,18 @@ impl VifHost for ToGs<'_> {
         let Ok(b) = b else {
             return false;
         };
-        let o = nv::Obj::from_vu(&vu.state.vf, &vu.mem);
+        let o = nv::Obj::from_vu1(vu);
         let prim_of = |g: [u32; 4]| ((g[1] >> 14) & 1 != 0).then(|| (((g[1] as u64) << 32 | g[0] as u64) >> 47) & 0x7FF);
         enum Item {
             Kick(Vec<[u32; 4]>),
             Draw(Option<u64>, gs::gs::NativeDraw),
         }
         let mut items: Vec<Item> = vec![];
-        // qw 39.w as the launch leaves it (VU1 memory keeps it for later launches)
+        // qw 39.w as the launch leaves it (VU1 memory keeps it for later launches), and (lane lines) vi08 (a later
+        // line batch's clipper reads it)
         let all_after;
-        if gpu {
+        let mut vi8_after = o.vi8;
+        if gpu && b.kind == crate::native::mesh::Kind::Tris {
             let Ok(mut obj) = nv::gpu_obj(&b, &list, &o) else { return false };
             if list.iter().any(|c| c[0] & 0xFFFF == 64) {
                 // tag 64's colour scale and bias: vf20 as tag 8 left it (the back-face flags as tag 6 wrote them)
@@ -747,8 +749,9 @@ impl VifHost for ToGs<'_> {
             };
             if list.iter().any(|c| c[0] & 0xFFFF == 2) {
                 // the clip path: each draw's polygons chosen on the CPU (39.w as each polygon's commands leave it)
-                let Ok((state, draws, seq, all)) = nv::gpu_clip(&b, &list, &o, &vu.mem) else { return false };
+                let Ok((state, draws, seq, all, v8)) = nv::gpu_clip(&b, &list, &o, &vu.mem) else { return false };
                 all_after = all;
+                vi8_after = v8;
                 if !passes.is_empty() {
                     // VU1's order, by groups of polygons none of which overlaps another (gpu_clip): the
                     // group's strips (after the polygon's state kicks), then each pass's select and strips
@@ -803,8 +806,11 @@ impl VifHost for ToGs<'_> {
                         _ => return false,
                     }
                 }
-                // the whole list's 39.w (114/116 after the triangles)
+                // the whole list's 39.w (114/116 after the triangles); vi08 1 after tag 6
                 all_after = nv::all_after(&list, o.all);
+                if list.iter().any(|c| c[0] & 0xFFFF == 6) {
+                    vi8_after = 1;
+                }
                 // tag 64 (the shadow map's render) kicks behind qw 26's GIF tag
                 let gif = if list.iter().any(|c| c[0] & 0xFFFF == 64) {
                     [vu.mem[104], vu.mem[105], vu.mem[106], vu.mem[107]]
@@ -843,9 +849,11 @@ impl VifHost for ToGs<'_> {
                 }
             }
         } else {
+            // the CPU path; and the line batches in both (their kicks to the GS, which draws lines)
             match nv::launch_all(&b, &list, &o, &vu.mem) {
-                Ok((k, false, a)) => {
+                Ok((k, false, a, v8)) => {
                     all_after = a;
+                    vi8_after = v8;
                     items.extend(k.into_iter().map(|k| Item::Kick(k.2)));
                 }
                 _ => return false,
@@ -854,6 +862,7 @@ impl VifHost for ToGs<'_> {
         // every run ends at 873 (the E bit's delay slot): the next MSCNT resumes there; 39.w as the list left it
         vu.state.tpc = 873;
         vu.mem[39 * 4 + 3] = all_after;
+        vu.state.vi[8] = vi8_after;
         self.st.launches += 1;
         self.st.native_batches += 1;
         match &mut self.gs {

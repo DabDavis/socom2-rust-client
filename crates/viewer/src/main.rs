@@ -359,7 +359,9 @@ impl Scene {
             self.pipe.gs.gpu_fb_textures = true;
             // (lane r1) the native renderer's draws (the world's geometry without VU1, docs/native-render-scope.md) to
             // the same GPU back end, in the stream's order; `--exact-gs` leaves every batch to VU1 and the GS path
-            client::native::vertex::set_gpu(!std::env::args().any(|a| a == "--exact-gs"));
+            // (the checks held to VU1 -- NATIVE_VERTEX_CHECK, NATIVE_STATE_CHECK -- need VU1 to run: off under them)
+            let checking = client::native::vertex::check::on() || client::native::state::on();
+            client::native::vertex::set_gpu(!checking && !std::env::args().any(|a| a == "--exact-gs"));
             let gn = g.clone();
             self.pipe.gs.native_hook = Some(Box::new(move |ctx, d, mem, clut| {
                 let t = std::time::Instant::now();
