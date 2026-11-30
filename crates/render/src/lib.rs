@@ -121,6 +121,41 @@ struct Buf {
     /// (lane gpuperf) per pixel its memory address as pa32 (words) / pa16 (halfwords) give it, made at the first GPU
     /// write-back or merge (wb.wgsl's `amap`)
     amap: Option<wgpu::TextureView>,
+    /// (lane r1) for a buffer a GPU decode reads (`gpu_texture`'s sources): [`Track`]
+    track: Option<Box<Track>>,
+}
+
+/// (lane r1) What a decode source's blocks last received: the draws (a log of sequence numbers and drawn
+/// rectangles, a rectangle inside the last one only moving its number; past 64 entries folded into one), the
+/// sequence number memory's bytes were last put in each GS block (`upload`), and each block's pixel box.
+struct Track {
+    log: Vec<(u64, [i32; 4])>,
+    merged: Vec<u64>,
+    boxes: Vec<[i32; 4]>,
+}
+
+impl Track {
+    fn drawn(&mut self, seq: u64, r: [i32; 4]) {
+        if let Some(l) = self.log.last_mut()
+            && l.1[0] <= r[0]
+            && l.1[1] <= r[1]
+            && l.1[2] >= r[2]
+            && l.1[3] >= r[3]
+        {
+            l.0 = seq;
+            return;
+        }
+        self.log.push((seq, r));
+        if self.log.len() > 64 {
+            let u = self.log.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |a, (_, r)| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]);
+            self.log = vec![(seq, u)];
+        }
+    }
+    /// Whether block `k` holds memory's bytes: put there after every draw whose rectangle meets its pixels.
+    fn current(&self, k: usize) -> bool {
+        let (m, b) = (self.merged[k], self.boxes[k]);
+        self.log.iter().all(|&(s, r)| s < m || r[0] > b[2] || r[2] < b[0] || r[1] > b[3] || r[3] < b[1])
+    }
 }
 
 /// (lane gpuperf) wb.wgsl's pipelines and their buffers
@@ -311,8 +346,8 @@ struct GpuTex {
     /// pixel, [0, byte address | sub << 24] for one out of memory (vmem)
     map_for: Vec<(usize, u64, [i32; 4])>,
     /// what the last decode read: each source's draws, the texture's blocks' generations, the CLUT, and (lane r1)
-    /// a hash of the blocks' bytes
-    last: Option<(Vec<(usize, u64)>, Vec<u32>, Vec<u32>, u64)>,
+    /// a hash of the blocks' bytes and whether every source held memory's bytes under the texture
+    last: Option<(Vec<(usize, u64)>, Vec<u32>, Vec<u32>, u64, bool)>,
 }
 
 #[repr(C)]
@@ -424,6 +459,8 @@ pub struct GpuGs {
     tex_hit: HashMap<((u32, u32, u32, u32, u32), usize), (u64, bool)>,
     /// (lane vujit3) moved whenever a buffer's dirtiness, drawn blocks or area move; per texture the buffers it meets
     epoch: u64,
+    /// (lane r1) [`Buf::track`]'s sequence
+    track_seq: u64,
     tex_hits: HashMap<(u32, u32, u32, u32, u32), (u64, Vec<usize>)>,
     /// (lane r1) [`Self::texture_memo`]'s last answer: the context, memory's generation, the epoch
     /// (held, so the pointer is never another context's)
@@ -840,6 +877,7 @@ impl GpuGs {
             epoch: 0,
             tex_hits: HashMap::default(),
             tex_memo: HashMap::default(),
+            track_seq: 0,
             area_version: 0,
             own_serial: 1 << 48,
             seen_fb_epoch: 0,
@@ -956,6 +994,7 @@ impl GpuGs {
             alias_seen: Vec::new(),
             ov: (u64::MAX, Vec::new()),
             amap: None,
+            track: None,
         };
         self.bufs.push(buf);
         let i = self.bufs.len() - 1;
@@ -999,6 +1038,17 @@ impl GpuGs {
     /// A buffer's pixels out of memory: all of them, or those in `only`'s blocks.
     fn upload(&mut self, mem: &LocalMem, i: usize, only: Option<&[bool]>) {
         let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        let b = &mut self.bufs[i];
+        if let Some(t) = b.track.as_mut() {
+            self.track_seq += 1;
+            let seq = self.track_seq;
+            let area = &b.area;
+            for k in 0..t.merged.len() {
+                if area[k] && only.is_none_or(|o| o[k]) {
+                    t.merged[k] = seq;
+                }
+            }
+        }
         match only {
             // (lane gpuperf) a merge on the GPU, out of memory's copy there
             Some(o) if wb_takes(self.bufs[i].kind, self.bufs[i].psm) => self.gpu_merge(mem, i, o),
@@ -2448,7 +2498,7 @@ impl GpuGs {
         let e = &self.gtex[t];
         if e.last
             .as_ref()
-            .is_some_and(|(ld, lg, lc, _)| *ld == draws && *lg == gens && *lc == cl)
+            .is_some_and(|(ld, lg, lc, _, _)| *ld == draws && *lg == gens && *lc == cl)
         {
             return Some(e.serial);
         }
@@ -2463,14 +2513,52 @@ impl GpuGs {
             }
             h.finish()
         };
-        let same = e.last.as_ref().is_some_and(|(ld, _, lc, _)| *ld == draws && *lc == cl);
+        // (lane r1) every source holding memory's bytes under the texture (each of its blocks put there after the
+        // last draw that may have touched it: M51's SEAL textures, loaded each frame under the 256x256 target the
+        // post effect draws into): the decode reads memory alone, and the draws do not matter
+        let mem_cur = src.iter().all(|&j| {
+            self.bufs[j].track.as_ref().is_some_and(|t| {
+                blocks.iter().all(|&k| {
+                    let k = k as usize & (gs::mem::NBLOCKS - 1);
+                    !self.bufs[j].area[k] || t.current(k)
+                })
+            })
+        });
+        let same = e.last.as_ref().is_some_and(|(ld, _, lc, _, lm)| *lc == cl && (*ld == draws || (*lm && mem_cur)));
         if same
-            && let Some((_, _, _, lh)) = &e.last
+            && let Some((_, _, _, lh, _)) = &e.last
             && *lh == hash
         {
             let serial = e.serial;
-            self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl, hash));
+            self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl, hash, mem_cur));
+            if verify() {
+                // (the kept decode held to the write-back's answer, as a new one is)
+                self.verify_texture(mem, clut, t, src);
+            }
             return Some(serial);
+        }
+        // a source not tracked yet: from now on (its blocks count as drawn until memory's are put there)
+        for &j in src {
+            if self.bufs[j].track.is_none() {
+                self.track_seq += 1;
+                let seq = self.track_seq;
+                let b = &self.bufs[j];
+                let mut boxes = vec![[i32::MAX, i32::MAX, i32::MIN, i32::MIN]; gs::mem::NBLOCKS];
+                let mut y = 0;
+                while y < b.rows as i32 {
+                    let mut x = 0;
+                    while x < b.w as i32 {
+                        let k = LocalMem::block_of(b.psm, b.bp, b.bw, x, y) as usize & (gs::mem::NBLOCKS - 1);
+                        let bx = &mut boxes[k];
+                        *bx = [bx[0].min(x), bx[1].min(y), bx[2].max(x + 7), bx[3].max(y + 7)];
+                        x += 8;
+                    }
+                    y += 8;
+                }
+                // (everything drawn until memory's bytes are put there)
+                let all = [0, 0, b.w as i32 - 1, b.rows as i32 - 1];
+                self.bufs[j].track = Some(Box::new(Track { log: vec![(seq, all)], merged: vec![0; gs::mem::NBLOCKS], boxes }));
+            }
         }
         let serial = e.serial;
         self.flush();
@@ -2505,7 +2593,7 @@ impl GpuGs {
             p.end(&mut enc, ts);
         }
         self.queue.submit([enc.finish()]);
-        self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl, hash));
+        self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl, hash, mem_cur));
         if verify() {
             self.verify_texture(mem, clut, t, src);
         }
@@ -2803,6 +2891,10 @@ impl GpuGs {
         for bi in [ci, zi] {
             if bi == zi && !zwrite {
                 continue;
+            }
+            if let Some(t) = self.bufs[bi].track.as_mut() {
+                self.track_seq += 1;
+                t.drawn(self.track_seq, r);
             }
             let b = &mut self.bufs[bi];
             if !b.dirty {
