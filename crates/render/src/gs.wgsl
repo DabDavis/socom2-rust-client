@@ -252,6 +252,17 @@ struct NIn {
     @location(5) flags: u32,
 };
 
+// a * b rounded toward zero (VU1's: the MXCSR's RZ), from the round-to-nearest product and its exact error
+// (fma): a product rounded away from zero steps one ulp back. Normal results only (VU1 flushes the rest).
+fn mul_rtz(a: f32, b: f32) -> f32 {
+    let p = a * b;
+    let e = fma(a, b, -p);
+    if p != 0.0 && e != 0.0 && (e < 0.0) != (p < 0.0) {
+        return bitcast<f32>(bitcast<u32>(p) - 1u);
+    }
+    return p;
+}
+
 fn qf(i: u32) -> vec4<f32> {
     return bitcast<vec4<f32>>(nobj.q[i]);
 }
@@ -263,13 +274,8 @@ fn vs_native(i: NIn) -> VOut {
     let tags = info.x;
     let p = bitcast<vec4<f32>>(i.p);
     let u = bitcast<vec4<f32>>(i.u);
-    // tag 6: (eye - the face's first vertex) . its normal, not negative: drawn
-    var fl = i.flags;
-    if (tags & 1u) != 0u {
-        let m = (qf(4u) - bitcast<vec4<f32>>(i.p0)) * bitcast<vec4<f32>>(i.fnrm);
-        let sum = (m.x + m.y) + m.z;
-        fl = (fl & 32766u) | select(1u, 0u, sum < 0.0);
-    }
+    // the record's flags (tag 6's back-face test applied on the CPU)
+    let fl = i.flags;
     if (fl & 1u) == 0u || ((fl & 2u) == 0u && info.z == 0u) {
         // not drawn: the triangle's three vertices (the same face words) collapse to one point, clipped
         o.pos = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -278,12 +284,19 @@ fn vs_native(i: NIn) -> VOut {
     // tag 8
     let pp = qf(0u) * p.x + qf(1u) * p.y + qf(2u) * p.z + qf(3u);
     let q = 1.0 / pp.w;
-    var st = vec3<f32>(u.x * q, u.y * q, q);
-    // a detail layer's draw: ST.xy scaled by the layers' scales (obj[17].w; 0: none)
-    if info.w != 0u {
-        st = vec3<f32>(st.xy * bitcast<f32>(info.w), st.z);
+    // the projected STQ: the CPU's (VU1's arithmetic), a detail layer's scales applied in order as VU1 scales it
+    // in place (qw 51.yzw, 0: none), each product rounded toward zero as VU1's
+    var st = bitcast<vec4<f32>>(i.p0).xyz;
+    let sc = nobj.q[51];
+    for (var k = 1u; k < 4u; k = k + 1u) {
+        if sc[k] != 0u {
+            let f = bitcast<f32>(sc[k]);
+            st = vec3<f32>(mul_rtz(st.x, f), mul_rtz(st.y, f), st.z);
+        }
     }
-    let xyz = pp.xyz * q;
+    // the projected place: the CPU's, in VU1's arithmetic (client::native::vertex::vert_words; later draws
+    // depth-test against it, so an f32 ulp here shows)
+    let xyz = bitcast<vec4<f32>>(i.fnrm).xyz;
     var fog = 255.0;
     let vcol = bitcast<vec4<f32>>(i.c);
     var col = vcol;
@@ -321,6 +334,11 @@ fn vs_native(i: NIn) -> VOut {
         let dd = (p.xyz - e.xyz) * k.xyz;
         // (pos - 28) . 29: tag 16 sums the products through ACC (x, y, z) -- not a squared length
         fog = t * clamp((dd.x + dd.y) + dd.z, 0.0, 1.0);
+    }
+    // a specular or shadow map's draw (qw 51.x 3): its STQ and colour computed on the CPU, as given
+    if nobj.q[51].x == 3u {
+        st = u.xyz;
+        col = vcol;
     }
     // tag 40 and the GIF's fields
     let lens = qf(5u);

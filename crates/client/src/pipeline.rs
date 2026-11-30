@@ -722,47 +722,104 @@ impl VifHost for ToGs<'_> {
         }
         let mut items: Vec<Item> = vec![];
         // qw 39.w as the launch leaves it (VU1 memory keeps it for later launches)
-        let mut all_after = o.all;
+        let all_after;
         if gpu {
-            let Ok(obj) = nv::gpu_obj(&b, &list, &o) else { return false };
-            let layers = nv::detail_layers(&list);
+            let Ok(mut obj) = nv::gpu_obj(&b, &list, &o) else { return false };
+            if list.iter().any(|c| c[0] & 0xFFFF == 64) {
+                // tag 64's colour scale and bias: vf20 as tag 8 left it (the back-face flags as tag 6 wrote them)
+                let back = list.iter().any(|c| c[0] & 0xFFFF == 6);
+                let flags: Vec<u32> = if back {
+                    let _rtz = vu::float::hw::Rtz::new();
+                    nv::back_flags(&b, &o)
+                } else {
+                    b.tris.iter().map(|t| t.flags).collect()
+                };
+                obj[5] = nv::lens64(&b, &vu.mem, &flags, back);
+            }
+            let Ok(passes) = nv::pass_draws(&list, o.all) else { return false };
             let mem_kick = |at: u32| -> Vec<[u32; 4]> {
                 let n = vu::kick_length(&vu.mem, at);
                 (0..n).map(|i| { let a = ((at + i) % 1024) as usize * 4; [vu.mem[a], vu.mem[a + 1], vu.mem[a + 2], vu.mem[a + 3]] }).collect()
             };
             if list.iter().any(|c| c[0] & 0xFFFF == 2) {
-                let Ok((state, words, tris, all)) = nv::gpu_clip(&b, &list, &o, &vu.mem) else { return false };
+                // the clip path: each draw's polygons chosen on the CPU (39.w as each polygon's commands leave it)
+                let Ok((state, draws, seq, all)) = nv::gpu_clip(&b, &list, &o, &vu.mem) else { return false };
                 all_after = all;
-                items.extend(state.into_iter().map(Item::Kick));
-                if tris > 0 {
-                    let words = std::sync::Arc::new(words);
-                    let draw = |obj: Vec<[u32; 4]>| gs::gs::NativeDraw { key: 0, verts: Some(words.clone()), tris, obj: std::sync::Arc::new(obj) };
-                    items.push(Item::Draw(prim_of(b.gif0), draw(obj.clone())));
-                    for &(sel, sc) in &layers {
-                        items.push(Item::Kick(mem_kick(sel)));
-                        items.push(Item::Kick(mem_kick(423)));
-                        items.push(Item::Draw(prim_of(b.gif0), draw(nv::with_scale(&obj, sc))));
+                if !passes.is_empty() {
+                    // VU1's order, by groups of polygons none of which overlaps another (gpu_clip): the
+                    // group's strips (after the polygon's state kicks), then each pass's select and strips
+                    let mut obj0 = obj.clone();
+                    obj0[17][2] = 1;
+                    for g in &seq {
+                        for &(k, first, n) in g {
+                            if k == 0 {
+                                items.extend(state.iter().cloned().map(Item::Kick));
+                            } else {
+                                items.extend(passes[k - 1].0.iter().map(|&s| Item::Kick(mem_kick(s))));
+                            }
+                            items.push(Item::Kick(mem_kick(423)));
+                            let w = &draws[k].0[(first as usize * 3 * nv::VERT_WORDS)..((first + n) as usize * 3 * nv::VERT_WORDS)];
+                            let ob = if k == 0 { obj0.clone() } else { nv::with_pass(&obj0, &passes[k - 1].1, 1) };
+                            items.push(Item::Draw(prim_of(b.gif0), gs::gs::NativeDraw { key: 0, verts: Some(std::sync::Arc::new(w.to_vec())), tris: n, obj: std::sync::Arc::new(ob) }));
+                        }
+                    }
+                    // a pass none of whose polygons drew still kicks its select (per polygon left by the clip)
+                    for (k, (sels, _, _)) in passes.iter().enumerate() {
+                        if draws[k + 1].1 == 0 && !state.is_empty() {
+                            items.extend(sels.iter().map(|&s| Item::Kick(mem_kick(s))));
+                        }
                     }
                 } else {
-                    for &(sel, _) in &layers {
-                        items.push(Item::Kick(mem_kick(sel)));
+                items.extend(state.into_iter().map(Item::Kick));
+                let draw = |words: &Vec<u32>, tris: u32, obj: Vec<[u32; 4]>| {
+                    (tris > 0).then(|| {
+                        let d = gs::gs::NativeDraw { key: 0, verts: Some(std::sync::Arc::new(words.clone())), tris, obj: std::sync::Arc::new(obj) };
+                        Item::Draw(prim_of(b.gif0), d)
+                    })
+                };
+                // (the polygons' words are flagged drawn: 39.w is not the shader's to test here)
+                let mut obj0 = obj.clone();
+                obj0[17][2] = 1;
+                items.extend(draw(&draws[0].0, draws[0].1, obj0.clone()));
+                for ((sels, p, _), (words, tris)) in passes.iter().zip(&draws[1..]) {
+                    let sel_kicks: Vec<_> = sels.iter().map(|&s| mem_kick(s)).collect();
+                    items.extend(sel_kicks.into_iter().map(Item::Kick));
+                    if *tris > 0 {
+                        items.push(Item::Kick(mem_kick(423)));
                     }
+                    items.extend(draw(words, *tris, nv::with_pass(&obj0, p, 1)));
+                }
                 }
             } else {
-                let Some(key) = nv::raw_key(&vu.mem, top, first) else { return false };
                 // the state kicks before the first triangle (tag 100's re-kick)
                 let pre = &list[..list.iter().position(|c| c[0] & 0xFFFF == 8).unwrap_or(0)];
                 let Ok((all, false, _)) = nv::launch_all(&b, pre, &o, &vu.mem) else { return false };
+                items.extend(all.into_iter().map(|k| Item::Kick(k.2)));
                 // the whole list's 39.w (114/116 after the triangles)
                 let Ok((_, false, a)) = nv::launch_all(&b, &list, &o, &vu.mem) else { return false };
                 all_after = a;
-                items.extend(all.into_iter().map(|k| Item::Kick(k.2)));
-                let verts = nv::first_send(key).then(|| std::sync::Arc::new(nv::gpu_verts(&b)));
-                let draw = |verts, obj: Vec<[u32; 4]>| gs::gs::NativeDraw { key, verts, tris: b.tris.len() as u32, obj: std::sync::Arc::new(obj) };
-                items.push(Item::Draw(prim_of(b.gif), draw(verts, obj.clone())));
-                for &(sel, sc) in &layers {
-                    items.push(Item::Kick(mem_kick(sel)));
-                    items.push(Item::Draw(prim_of(b.gif), draw(None, nv::with_scale(&obj, sc))));
+                // tag 64 (the shadow map's render) kicks behind qw 26's GIF tag
+                let gif = if list.iter().any(|c| c[0] & 0xFFFF == 64) {
+                    [vu.mem[104], vu.mem[105], vu.mem[106], vu.mem[107]]
+                } else {
+                    b.gif
+                };
+                let back = list.iter().any(|c| c[0] & 0xFFFF == 6);
+                let words = std::sync::Arc::new(nv::gpu_words(&b, &o, back, None));
+                let tris = b.tris.len() as u32;
+                let draw = |words: &std::sync::Arc<Vec<u32>>, obj: Vec<[u32; 4]>| {
+                    Item::Draw(prim_of(gif), gs::gs::NativeDraw { key: 0, verts: Some(words.clone()), tris, obj: std::sync::Arc::new(obj) })
+                };
+                items.push(draw(&words, obj.clone()));
+                for (sels, p, all) in &passes {
+                    items.extend(sels.iter().map(|&s| Item::Kick(mem_kick(s))));
+                    if let nv::PassDraw::Map(t, data) = p {
+                        // a specular or shadow map: its STQ and colour from the CPU (mode 3)
+                        let w = std::sync::Arc::new(nv::gpu_words(&b, &o, back, Some((*t, &nv::map_data(data)))));
+                        items.push(draw(&w, nv::with_pass(&obj, p, *all)));
+                    } else {
+                        items.push(draw(&words, nv::with_pass(&obj, p, *all)));
+                    }
                 }
             }
         } else {
