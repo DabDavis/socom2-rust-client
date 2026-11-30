@@ -100,9 +100,10 @@ impl VifHost for Host<'_> {
         } else if pc == 873 {
             // a geometry batch, no VU1 run: the kicks its list makes before the triangles, in order -- tag 10's of the
             // clipped polygon's GIF tag (423), tag 100's re-kick of the select (330)
-            let list = (0..32).map(|i| vu.mem[(340 + i) * 4] & 0xFFFF).take_while(|&t| t != 66);
+            // (the list walked as VU1 walks it: a detail pass's inline data is not a command)
+            let list = super::vertex::commands(&super::vertex::read_list(&vu.mem));
             let draw = |t: &u32| matches!(t, 40 | 42 | 44 | 64);
-            for t in list.take_while(|t| !draw(t)) {
+            for t in list.iter().map(|c| c.0).take_while(|t| !draw(t)) {
                 match t {
                     10 => kick(self.gs, &vu.mem, 423),
                     100 => kick(self.gs, &vu.mem, 330),

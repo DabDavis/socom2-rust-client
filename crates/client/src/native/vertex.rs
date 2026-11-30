@@ -245,6 +245,57 @@ pub fn clip(o: &Obj, tri: [VQ; 3]) -> Vec<VQ> {
     poly
 }
 
+/// A command list's quadwords from qw 340 as VU1's dispatch walks them, the commands' inline data included (a
+/// detail pass, 48/50, carries eight quadwords a layer -- `.z` layers -- after it: `vi14` stepped past them), to
+/// its end command (66, kept out). A command whose data length is not known here ends the walk: the consumers
+/// refuse it by name.
+pub fn read_list(mem: &[u32]) -> Vec<Q4> {
+    let q = |a: usize| [mem[a * 4], mem[a * 4 + 1], mem[a * 4 + 2], mem[a * 4 + 3]];
+    let mut out = vec![];
+    let mut a = 340usize;
+    while a < 400 {
+        let c = q(a);
+        let t = c[0] & 0xFFFF;
+        if t == 66 {
+            break;
+        }
+        let n = 1 + match t {
+            48 | 50 => 8 * (c[2] & 0xFFFF) as usize,
+            104 | 112 | 6 | 100 | 8 | 10 | 2 | 76 | 16 | 18 | 84 | 86 | 24 | 26 | 32 | 34 | 40 | 42 | 64 | 114 | 116 | 12 | 20 | 72
+            | 4 | 44 | 78 | 88 | 28 => 0,
+            _ => {
+                out.push(c);
+                break;
+            }
+        };
+        for k in 0..n {
+            out.push(q(a + k));
+        }
+        a += n;
+    }
+    out
+}
+
+/// A list's commands (tag, its quadword, the index of its first data quadword), its data stepped over.
+pub fn commands(list: &[Q4]) -> Vec<(u32, Q4, usize)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < list.len() {
+        let c = list[i];
+        let t = c[0] & 0xFFFF;
+        out.push((t, c, i + 1));
+        i += 1 + if matches!(t, 48 | 50) { 8 * (c[2] & 0xFFFF) as usize } else { 0 };
+    }
+    out
+}
+
+/// A detail pass's layers (`maps::detail`, 1112-1141): per layer its select (the GIF packet at the layer's first
+/// data quadword, `340 + vi14`) and its UV scale (the layer's +7.x).
+fn layers(list: &[Q4], tag: u32, arg: Q4, data: usize) -> Vec<(usize, u32)> {
+    let _ = tag;
+    (0..(arg[2] & 0xFFFF) as usize).map(|l| (340 + data + 8 * l, list.get(data + 8 * l + 7).map_or(0, |q| q[0]))).collect()
+}
+
 /// What a kick sends: GS state (a select's re-kick at 330, the empty tag at 423) or triangles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KickKind {
@@ -305,20 +356,30 @@ fn mem_kick(mem: &[u32], at: u32) -> Vec<Q4> {
 /// batch's +0, .w the record's bit 1; kicked when that or 39.w is non-zero). `mem` is VU1's memory at the launch
 /// (the select and the tag at 423). The flag: the list went on into the map passes after the main pass (R3's).
 pub fn launch(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec<(u32, KickKind, Vec<Q4>)>, bool), Refusal> {
+    launch_all(b, list, o, mem).map(|(k, p, _)| (k, p))
+}
+
+/// [`launch`], and qw 39.w as the launch leaves it (tag 114 writes 0, tag 116 2: the switch the kicks read, which
+/// VU1 memory keeps for later launches).
+pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec<(u32, KickKind, Vec<Q4>)>, bool, u32), Refusal> {
+    let all = std::cell::Cell::new(o.all);
     if b.kind != Kind::Tris {
         return Err(Refusal::Lines);
     }
     match list.first().map(|c| c[0] & 0xFFFF) {
         Some(104 | 112) => {}
         Some(t) => return Err(Refusal::Tag(t)),
-        None => return Ok((vec![], false)),
+        None => return Ok((vec![], false, o.all)),
     }
     let _rtz = hw::Rtz::new();
     let vs = vqs(b);
     let mut flags: Vec<u32> = b.tris.iter().map(|t| t.flags).collect();
-    let cmds: Vec<(u32, Q4)> = list[1..].iter().map(|c| (c[0] & 0xFFFF, *c)).collect();
+    let cl = commands(list);
+    let cmds: Vec<(u32, Q4)> = cl[1..].iter().map(|c| (c.0, c.1)).collect();
+    let datas: Vec<usize> = cl[1..].iter().map(|c| c.2).collect();
     let mut kicks: Vec<(u32, KickKind, Vec<Q4>)> = vec![];
     let (acc, scale) = kick_consts(o);
+    let scale_c = scale;
     let back = |flags: &mut Vec<u32>| {
         for (k, t) in b.tris.iter().enumerate() {
             flags[k] = backface(o, vs[t.v[0] as usize][0], t.normal.map(f32::to_bits), flags[k]);
@@ -335,10 +396,11 @@ pub fn launch(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec
         let end = cmds[ci + 1..].iter().position(|c| c.0 == 76).ok_or(Refusal::Tag(2))? + ci + 1;
         let poly_cmds = &cmds[ci + 1..end];
         for &(t, _) in poly_cmds {
-            if !matches!(t, 10 | 100 | 18 | 86 | 34 | 26 | 42) {
+            if !matches!(t, 10 | 100 | 18 | 86 | 34 | 26 | 42 | 50 | 114 | 116) {
                 return Err(Refusal::Tag(t));
             }
         }
+        let poly_datas = &datas[ci + 1..end];
         for (k, tri) in b.tris.iter().enumerate() {
             let f = flags[k];
             if f & 1 == 0 {
@@ -349,15 +411,40 @@ pub fn launch(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec
                 continue;
             }
             let mut outs: Vec<Out> = vec![];
-            for &(t, _) in poly_cmds {
+            for (pi, &(t, arg)) in poly_cmds.iter().enumerate() {
                 match t {
+                    114 => all.set(all.get() & !0xFFFF),
+                    116 => all.set((all.get() & !0xFFFF) | 2),
+                    50 => {
+                        // the detail layers on the polygon (`maps::pass50`): per layer its select kicked, the
+                        // polygon's ST.xy scaled in place, the strip re-kicked (tag 42's body: 847)
+                        for (sel, scale) in layers(list, 50, arg, poly_datas[pi]) {
+                            kicks.push((sel as u32, KickKind::State, mem_kick(mem, sel as u32)));
+                            for q in outs.iter_mut() {
+                                let r = hw::mul4(q[0], [scale; 4]);
+                                q[0][0] = r[0];
+                                q[0][1] = r[1];
+                            }
+                            if f & 2 == 0 && all.get() & 0xFFFF == 0 {
+                                continue;
+                            }
+                            let mut pk = vec![[(poly.len() as u32 + 32767 + 1) & 0xFFFF, b.gif0[1], b.gif0[2], f & 2]];
+                            for q in &outs {
+                                pk.push(hw::add4(q[0], [0; 4]));
+                                pk.push(hw::ftoi4(hw::madd4(acc, q[1], scale_c), 0));
+                                pk.push(hw::ftoi4(q[2], 4));
+                            }
+                            kicks.push((423, KickKind::State, mem_kick(mem, 423)));
+                            kicks.push((112, KickKind::Draw, pk));
+                        }
+                    }
                     10 => {
                         kicks.push((423, KickKind::State, mem_kick(mem, 423)));
                         outs = poly.iter().map(|v| project(o, v)).collect();
                     }
                     100 => kicks.push((330, KickKind::State, mem_kick(mem, 330))),
                     42 => {
-                        if f & 2 == 0 && o.all & 0xFFFF == 0 {
+                        if f & 2 == 0 && all.get() & 0xFFFF == 0 {
                             continue;
                         }
                         let mut pk = vec![[(poly.len() as u32 + 32767 + 1) & 0xFFFF, b.gif0[1], b.gif0[2], f & 2]];
@@ -378,10 +465,30 @@ pub fn launch(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec
                 }
             }
         }
-        return Ok((kicks, false));
+        return Ok((kicks, false, all.get()));
     }
     // without the clip path
     let mut out: Vec<Out> = vec![];
+    // tag 40's kick (and its body's, the detail layers' re-kick): each drawn record's three vertices
+    let tri_kicks = |out: &Vec<Out>, flags: &Vec<u32>, kicks: &mut Vec<(u32, KickKind, Vec<Q4>)>| -> Result<(), Refusal> {
+        let mut gif = b.gif;
+        gif[0] = 32771;
+        for (k, tri) in b.tris.iter().enumerate() {
+            let f = flags[k];
+            if f & 1 == 0 || (f & 2 == 0 && all.get() & 0xFFFF == 0) {
+                continue;
+            }
+            let mut kq = vec![gif];
+            for &v in &tri.v {
+                let p = out.get(v as usize).ok_or(Refusal::Tag(8))?;
+                kq.push(p[0]);
+                kq.push(hw::ftoi4(hw::madd4(acc, p[1], scale), 0));
+                kq.push(hw::ftoi4(p[2], 4));
+            }
+            kicks.push((290, KickKind::Draw, kq));
+        }
+        Ok(())
+    };
     for (i, &(t, arg)) in cmds.iter().enumerate() {
         match t {
             6 => back(&mut flags),
@@ -392,30 +499,28 @@ pub fn launch(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec
                     per_vertex(o, &[(t, arg)], &vs[k], q)?;
                 }
             }
-            40 => {
-                let mut gif = b.gif;
-                gif[0] = 32771;
-                for (k, tri) in b.tris.iter().enumerate() {
-                    let f = flags[k];
-                    if f & 1 == 0 || (f & 2 == 0 && o.all & 0xFFFF == 0) {
-                        continue;
+            40 => tri_kicks(&out, &flags, &mut kicks)?,
+            114 => all.set(all.get() & !0xFFFF),
+            116 => all.set((all.get() & !0xFFFF) | 2),
+            48 => {
+                // the detail layers (`maps::pass48`): per layer its select kicked, every projected vertex's ST.xy
+                // scaled in place, the triangles re-kicked (tag 40's body: 752)
+                for (sel, sc) in layers(list, 48, arg, datas[i]) {
+                    kicks.push((sel as u32, KickKind::State, mem_kick(mem, sel as u32)));
+                    for q in out.iter_mut() {
+                        let r = hw::mul4(q[0], [sc; 4]);
+                        q[0][0] = r[0];
+                        q[0][1] = r[1];
                     }
-                    let mut kq = vec![gif];
-                    for &v in &tri.v {
-                        let p = out.get(v as usize).ok_or(Refusal::Tag(8))?;
-                        kq.push(p[0]);
-                        kq.push(hw::ftoi4(hw::madd4(acc, p[1], scale), 0));
-                        kq.push(hw::ftoi4(p[2], 4));
-                    }
-                    kicks.push((290, KickKind::Draw, kq));
+                    tri_kicks(&out, &flags, &mut kicks)?;
                 }
             }
-            // the map passes: after the main pass's triangles (R3's)
-            114 | 116 | 48..=62 | 118 | 120 if i > 0 && !out.is_empty() => return Ok((kicks, true)),
+            // the other map passes: after the main pass's triangles (R3's)
+            52..=62 | 118 | 120 if i > 0 && !out.is_empty() => return Ok((kicks, true, all.get())),
             t => return Err(Refusal::Tag(t)),
         }
     }
-    Ok((kicks, false))
+    Ok((kicks, false, all.get()))
 }
 
 /// The batch's triangle kicks (tag 40's: every other kick left out) -- [`launch`] for a list without the clip
@@ -454,6 +559,7 @@ pub mod check {
         equal: u64,
         partial: u64,
         clipped: u64,
+        lists: std::collections::BTreeMap<String, u64>,
         tris: u64,
         differ: u64,
         refused: std::collections::BTreeMap<Refusal, u64>,
@@ -472,8 +578,7 @@ pub mod check {
         }
         let mut g = ST.lock().unwrap();
         let s = g.get_or_insert_with(St::default);
-        let q = |a: usize| [vu.mem[a * 4], vu.mem[a * 4 + 1], vu.mem[a * 4 + 2], vu.mem[a * 4 + 3]];
-        let list: Vec<[u32; 4]> = (340..372).map(q).take_while(|c| c[0] & 0xFFFF != 66).collect();
+        let list = read_list(&vu.mem);
         let Ok(b) = super::super::mesh::batch_at(&vu.mem, vu.state.top) else { return };
         let r = launch(&b, &list, &Obj::from_vu(&vu.state.vf, &vu.mem), &vu.mem).map(|(k, p)| (k.into_iter().map(|x| x.2).collect(), p));
         s.pending = Some((r, list));
@@ -486,7 +591,13 @@ pub mod check {
         let Some((p, list)) = s.pending.take() else { return };
         s.batches += 1;
         match p {
-            Err(r) => *s.refused.entry(r).or_default() += 1,
+            Err(r) => {
+                if std::env::var_os("R1_REFUSED_LISTS").is_some() {
+                    let tags: Vec<u32> = commands(&list).iter().map(|c| c.0).collect();
+                    *s.lists.entry(format!("{r:?} {tags:?}")).or_default() += 1;
+                }
+                *s.refused.entry(r).or_default() += 1
+            }
             Ok((ours, part)) => {
                 let mut theirs: Vec<&Vec<[u32; 4]>> = k.iter().map(|(_, d)| d).collect();
                 if part {
@@ -534,6 +645,11 @@ pub mod check {
         if let Some(f) = &s.first {
             eprintln!("[native]   first difference: {f}");
         }
+        let mut l: Vec<_> = s.lists.iter().collect();
+        l.sort_by_key(|x| std::cmp::Reverse(*x.1));
+        for (k, n) in l.iter().take(12) {
+            eprintln!("[native]   refused {n:>6}  {k}");
+        }
     }
 }
 
@@ -559,7 +675,7 @@ pub fn first_send(key: u64) -> bool {
 pub const VERT_WORDS: usize = 21;
 
 /// The per-draw quadwords `vs_native` reads (`obj`): 0-3 vf01-04, 4 the eye (30), 5 the lens (38), 6 qw 327, 7/8
-/// the fog (28/29), 9-11 vf05-07, 12-15 vf09-12, 16 qw 27, 17 (tags, lights, 39.w, homogeneous), 18.. the lights.
+/// the fog (28/29), 9-11 vf05-07, 12-15 vf09-12, 16 qw 27, 17 (tags, lights, 39.w, a detail layer's UV scale), 18.. the lights.
 pub const OBJ_QWS: usize = 18 + 2 * MAX_LIGHTS;
 pub const MAX_LIGHTS: usize = 16;
 /// `obj[17].x`'s bits: which commands the list runs.
@@ -596,10 +712,10 @@ pub fn gpu_obj(b: &Batch, list: &[[u32; 4]], o: &Obj) -> Result<Vec<[u32; 4]>, R
     }
     // the clip path: the CPU clips (gpu_clip) and has applied the back-face test; the per-polygon commands are
     // the vertex shader's
-    let clip = list.iter().any(|c| c[0] & 0xFFFF == 2);
+    let cmds = commands(list);
+    let clip = cmds.iter().any(|c| c.0 == 2);
     let (mut tags, mut nl, mut drawn) = (0u32, 0usize, false);
-    for (i, c) in list.iter().enumerate() {
-        let t = c[0] & 0xFFFF;
+    for (i, &(t, c, _)) in cmds.iter().enumerate() {
         match t {
             104 | 112 if i == 0 => {}
             6 => {
@@ -619,6 +735,10 @@ pub fn gpu_obj(b: &Batch, list: &[[u32; 4]], o: &Obj) -> Result<Vec<[u32; 4]>, R
                 }
             }
             40 | 42 => drawn = true,
+            // the detail layers: drawn again by the caller with their scale (`with_scale`)
+            48 | 50 if drawn => {}
+            // the passes' open and close: 39.w (gpu_clip's per-polygon test; the draws' own `all`)
+            114 | 116 => {}
             t => return Err(Refusal::Tag(t)),
         }
     }
@@ -646,11 +766,15 @@ pub fn gpu_obj(b: &Batch, list: &[[u32; 4]], o: &Obj) -> Result<Vec<[u32; 4]>, R
 /// clipped on the CPU as VU1 clips them ([`clip`]), each polygon a fan from its first vertex: the triangle-vertex
 /// words (flags 3: drawn, the back-face test done) and the triangles' count; and the state kicks a polygon makes
 /// before its fan (tag 10's and tag 42's of 423, tag 100's of 330), once.
-pub fn gpu_clip(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec<Vec<[u32; 4]>>, Vec<u32>, u32), Refusal> {
+pub fn gpu_clip(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(Vec<Vec<[u32; 4]>>, Vec<u32>, u32, u32), Refusal> {
     let _rtz = hw::Rtz::new();
     let vs = vqs(b);
-    let back = list.iter().take_while(|c| c[0] & 0xFFFF != 2).any(|c| c[0] & 0xFFFF == 6);
-    let rekick = list.iter().skip_while(|c| c[0] & 0xFFFF != 2).any(|c| c[0] & 0xFFFF == 100);
+    let cmds = commands(list);
+    let back = cmds.iter().take_while(|c| c.0 != 2).any(|c| c.0 == 6);
+    let rekick = cmds.iter().skip_while(|c| c.0 != 2).any(|c| c.0 == 100);
+    // 39.w through the polygon loop: a polygon's kicks read it as the polygons before left it (114: 0, 116: 2)
+    let loop_tags: Vec<u32> = cmds.iter().skip_while(|c| c.0 != 2).map(|c| c.0).collect();
+    let mut all = o.all;
     let mut words = vec![];
     let mut tris = 0u32;
     let mut any = false;
@@ -667,7 +791,15 @@ pub fn gpu_clip(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(V
             continue;
         }
         any = true;
-        if f & 2 == 0 && o.all & 0xFFFF == 0 {
+        let drawn = f & 2 != 0 || all & 0xFFFF != 0;
+        for &t in &loop_tags {
+            match t {
+                114 => all &= !0xFFFF,
+                116 => all = (all & !0xFFFF) | 2,
+                _ => {}
+            }
+        }
+        if !drawn {
             continue;
         }
         for i in 1..poly.len().saturating_sub(1) {
@@ -688,7 +820,32 @@ pub fn gpu_clip(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<(V
             state.push(mem_kick(mem, 330));
         }
     }
-    Ok((state, words, tris))
+    Ok((state, words, tris, all))
+}
+
+/// The per-draw quadwords of a detail layer's draw: `obj` with its UV scale (`obj[17].w`, the layers' scales so
+/// far multiplied: each layer scales the projected ST in place).
+pub fn with_scale(obj: &[[u32; 4]], scale: u32) -> Vec<[u32; 4]> {
+    let mut v = obj.to_vec();
+    v[17][3] = scale;
+    v
+}
+
+/// The detail layers of a list (48 or 50): each its select's address and its scale multiplied into those before
+/// (in VU1's arithmetic).
+pub fn detail_layers(list: &[[u32; 4]]) -> Vec<(u32, u32)> {
+    let _rtz = hw::Rtz::new();
+    let mut acc = ONE;
+    let mut out = vec![];
+    for (t, c, d) in commands(list) {
+        if matches!(t, 48 | 50) {
+            for (sel, sc) in layers(list, t, c, d) {
+                acc = hw::mul(acc, sc);
+                out.push((sel as u32, acc));
+            }
+        }
+    }
+    out
 }
 
 /// A batch's triangle-vertex words ([`VERT_WORDS`] a vertex, three a triangle, in record order).

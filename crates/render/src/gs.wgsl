@@ -278,7 +278,11 @@ fn vs_native(i: NIn) -> VOut {
     // tag 8
     let pp = qf(0u) * p.x + qf(1u) * p.y + qf(2u) * p.z + qf(3u);
     let q = 1.0 / pp.w;
-    let st = vec3<f32>(u.x * q, u.y * q, q);
+    var st = vec3<f32>(u.x * q, u.y * q, q);
+    // a detail layer's draw: ST.xy scaled by the layers' scales (obj[17].w; 0: none)
+    if info.w != 0u {
+        st = vec3<f32>(st.xy * bitcast<f32>(info.w), st.z);
+    }
     let xyz = pp.xyz * q;
     var fog = 255.0;
     let vcol = bitcast<vec4<f32>>(i.c);
@@ -327,17 +331,11 @@ fn vs_native(i: NIn) -> VOut {
     o.z = f32((bitcast<u32>(i32(clamp(xyz.z * 16.0, -2147483648.0, 2147483520.0))) >> 4u) & 0xFFFFFFu);
     o.fog = f32((u32(i32(fog * 16.0)) >> 4u) & 0xFFu);
     o.uvq = vec3<f32>(st.x * f32(1u << ctx.tw), st.y * f32(1u << ctx.th), st.z);
+    // the GS's own place, as a kick's vertex (emit: (x - ofx) / 16 + 0.5); the clip path's polygons are clipped
+    // on the CPU first (client::native::vertex::gpu_clip), so every vertex here is in front and in range
     let ofs = nobj.q[50];
-    if info.w == 0u {
-        // the GS's own place, as a kick's vertex (emit: (x - ofx) / 16 + 0.5)
-        let px = vec2<f32>((x12 - f32(ofs.x)) / 16.0 + 0.5, (y12 - f32(ofs.y)) / 16.0 + 0.5);
-        let ndc = px / ctx.size * 2.0 - 1.0;
-        o.pos = vec4<f32>(ndc.x, -ndc.y, 0.5, 1.0);
-    } else {
-        // the clip path's batch: homogeneous (before the divide), the GPU clips
-        let a = pp.x - (f32(ofs.x) / 16.0 - 0.5) * pp.w;
-        let b = pp.y - (f32(ofs.y) / 16.0 - 0.5) * pp.w;
-        o.pos = vec4<f32>(a / ctx.size.x * 2.0 - pp.w, -(b / ctx.size.y * 2.0 - pp.w), 0.5 * pp.w, pp.w);
-    }
+    let px = vec2<f32>((x12 - f32(ofs.x)) / 16.0 + 0.5, (y12 - f32(ofs.y)) / 16.0 + 0.5);
+    let ndc = px / ctx.size * 2.0 - 1.0;
+    o.pos = vec4<f32>(ndc.x, -ndc.y, 0.5, 1.0);
     return o;
 }
