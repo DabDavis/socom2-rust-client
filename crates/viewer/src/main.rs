@@ -13,6 +13,11 @@
 //! cargo run --release -p viewer -- MP1 --bench 60       # headless: 60 frames timed
 //! ```
 //!
+//! The world's geometry is drawn by the native renderer (`client::native`, render's `vs_native`: the batches
+//! VU1 would transform, transformed and drawn without it -- within 8 of the exact path on every map, 26 of 34
+//! identical); `--exact-gs` draws every batch through VU1 and the GS model instead (the path the image test and
+//! `identity.sh` hold to the port).
+//!
 //! The frame is RenderWorld's whole (`Pipeline::world_frame`, held to op 17: the grid's cells and
 //! clutter, the entities in ring order from the camera, the landmarks, the alpha pass in depth order
 //! with its own texture list). The disc: `$SOCOM_ISO`, else `run/socom.iso`. `VIEW_OP15=1`: op 15's
@@ -328,6 +333,8 @@ impl Scene {
         unsafe { self.pipe.set_vu_threaded(std::env::var("VIEW_VU_THREAD").is_ok_and(|v| v == "1")) };
         let g = self.gpu.clone();
         if self.grey {
+            // (no native hook here: every batch through VU1)
+            client::native::vertex::set_gpu(false);
             // TME off, the context otherwise as drawn (one copy per context the GS resolves)
             let mut last: Option<(Arc<gs::DrawCtx>, Arc<gs::DrawCtx>)> = None;
             self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
@@ -350,7 +357,9 @@ impl Scene {
         } else {
             // (lane r0) textures over the GPU's buffers decoded by the GPU back end, not first on the CPU by the GS
             self.pipe.gs.gpu_fb_textures = true;
-            // (lane r1) NATIVE_GPU=1: the native renderer's draws to the same GPU back end, in the stream's order
+            // (lane r1) the native renderer's draws (the world's geometry without VU1, docs/native-render-scope.md) to
+            // the same GPU back end, in the stream's order; `--exact-gs` leaves every batch to VU1 and the GS path
+            client::native::vertex::set_gpu(!std::env::args().any(|a| a == "--exact-gs"));
             let gn = g.clone();
             self.pipe.gs.native_hook = Some(Box::new(move |ctx, d, mem, clut| {
                 let t = std::time::Instant::now();

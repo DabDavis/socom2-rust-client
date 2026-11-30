@@ -11,7 +11,12 @@
 # read out, one 10-frame run with only its last frame synced (the window's path), and MP1 from
 # inside the map; each frame's PNG and GS memory's FNV-1a hash after each read-out
 # (`--shot --seq`). The disc: $SOCOM_ISO.
+#
+# The frames are the exact path's (`--exact-gs`: every batch through VU1 and the GS model, what the references
+# made before the native renderer hold); IDENTITY_ARGS replaces that flag (`IDENTITY_ARGS= identity.sh ref ...`:
+# a set on the native renderer, held to its own references).
 set -e
+X=${IDENTITY_ARGS---exact-gs}
 mode=$1; V=$2
 case $mode in bench) DIR=${4:-$HOME/.cache/socom-view/perf-ref} ;; *) DIR=${3:-$HOME/.cache/socom-view/perf-ref} ;; esac
 C=$DIR/cams
@@ -26,11 +31,11 @@ render() { # VIEWER OUT
   mkdir -p "$o"
   for m in MP2 M51 MP1 M62 MP9 M53; do
     for c in a b; do
-      "$v" $m --shot "$C/$c.json" "$o/${m}_$c.png" --seq 6 --spin 4 --step 3 >/dev/null 2>&1 || echo "FAIL $m $c"
+      "$v" $m --shot "$C/$c.json" "$o/${m}_$c.png" --seq 6 --spin 4 --step 3 $X >/dev/null 2>&1 || echo "FAIL $m $c"
     done
-    "$v" $m --shot "$C/a.json" "$o/${m}_ns.png" --seq 10 --spin 9 --step 6 --nosync >/dev/null 2>&1 || echo "FAIL $m ns"
+    "$v" $m --shot "$C/a.json" "$o/${m}_ns.png" --seq 10 --spin 9 --step 6 --nosync $X >/dev/null 2>&1 || echo "FAIL $m ns"
   done
-  "$v" MP1 --shot "$C/mp1in.json" "$o/MP1_in.png" --seq 6 --spin 5 --step 4 >/dev/null 2>&1 || echo "FAIL MP1 in"
+  "$v" MP1 --shot "$C/mp1in.json" "$o/MP1_in.png" --seq 6 --spin 5 --step 4 $X >/dev/null 2>&1 || echo "FAIL MP1 in"
 }
 case $mode in
   ref) rm -rf "$DIR/ref"; render "$V" "$DIR/ref"; ls "$DIR/ref" | wc -l ;;
@@ -48,7 +53,7 @@ case $mode in
     for m in MP2:mp2in M51:m51in MP1:mp1in MP2:a M51:a MP1:a; do
       for b in "$V" "$N" "$V" "$N"; do
         echo -n "${m%:*} ${m#*:} $(basename "$b"): "
-        "$b" ${m%:*} --bench 60 --nosync --cam "$C/${m#*:}.json" 2>&1 | grep "frames/s" | sed 's/60 frames, //; s/ over [0-9.]* s; per frame://'
+        "$b" ${m%:*} --bench 60 --nosync --cam "$C/${m#*:}.json" $X 2>&1 | grep "frames/s" | sed 's/60 frames, //; s/ over [0-9.]* s; per frame://'
       done
     done ;;
   *) echo "identity.sh ref|check VIEWER [DIR] | bench BASE NEW [DIR]"; exit 2 ;;

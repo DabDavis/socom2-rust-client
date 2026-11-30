@@ -717,6 +717,37 @@ recording suite 9/9. **M51 `--play` 18.7 -> 30.0 fps.** The census (`VU1_TAGS=1`
 native dispatch, the GPU back end's buffers, as `[census]` lines) over the 34 maps and M51 `--play` is in
 claude-socom's docs/native-render-scope.md, the plan for drawing natively (option C, the user's choice).
 
+**Lane r1: the native renderer (R1-R4 of docs/native-render-scope.md) -- the world's geometry without VU1.**
+`client::native`: `mesh` (a batch at TOP decoded as tags 104/112 convert it, the line batches, the skinned mesh's
+last launch: `skin_batch`), `state` (the GS state a batch draws with, without its VU1 program), `vertex` (every
+kick a batch's launch makes, computed on the CPU in VU1's arithmetic -- `vu::float::hw` under RTZ/FTZ/DAZ: the
+projection, back faces, fog, fill, lit and local lights, the clip path's five-plane clipper, the detail layers
+(48/50), the specular and shadow maps (52/54, 60/62), the shadow map's render (64), 114/116's 39.w, and the
+skinned mesh's 82/102). `Pipeline`'s VIF host takes a batch's launch (`VifHost::skip_launch`: an MSCNT at 873, or
+at 1656 after a skinned mesh's last bone -- its bones stay on VU1) and hands the GS what VU1 would have sent it, in
+order: the state kicks, and the triangles as native draws (`Gs::native` -> `GpuGs::draw_native` -> render's
+`vs_native`). The CPU computes each vertex's projected XYZ, STQ and back-face flag exactly (later draws depth-test
+against them: an f32 ulp speckled M51's grass), a specular or shadow map's STQ and colour; the shader keeps the
+lighting, fog and colour, a detail layer's ST scale an RTZ multiply (fma). The clip path's polygons with map passes
+are drawn in VU1's order by groups none of which overlaps another (an exact SAT on the screen places). The viewer
+draws this way by default; `--exact-gs` leaves every batch to VU1 (identity.sh passes it: its references are the
+exact path's). Only the line batches (~4 a frame) still run on VU1 as geometry.
+- Held bit for bit on the CPU (`NATIVE_VTX=1`: the computed kicks fed to the GS instead of VU1's):
+  `NATIVE_VERTEX_CHECK=1` (each launch's kicks against VU1's; `NATIVE_VERTEX_LISTS=1` names refused lists) on the
+  34 maps 41,802 / 43,068 batches equal (the rest line batches), 0 differ; M51 `--play` 300 frames 145,066 /
+  145,066 (3.4 M kicks); `NATIVE_STATE_CHECK=1` every batch's GS registers equal; `NATIVE_MESH_CHECK=1` the
+  decode; identity.sh 103/103 and the M51 `--play` frame byte-identical under `NATIVE_VTX=1`.
+- The GPU path against the exact one: every map 100% within 8 (26 of 34 identical, the worst pixel 3 off); M51
+  `--play` frame 300 99.99% exact; `SOCOM_GPU_VERIFY=1` 2,693 checks 0 differ (kept decodes included).
+- GS/back end, for every path: contexts cached by what `setup` reads (the registers but RGBAQ/ST/UV/FOG, the watch
+  epoch, `fb_watch_gen`); `GpuGs::texture_memo` (a context's texture answer while memory's `mem_gen`, the epoch and
+  the met buffers' draws stand); a GPU decode kept when its blocks' bytes hash the same, and when its sources hold
+  memory's bytes under the texture (`Track`: drawn rectangles' log and per-block merge sequence) whatever their
+  draws -- M51's SEAL textures under the 256x256 shadow target, decoded every frame before.
+- Speed (RX 580, M51 `--play --full-pad --skip-cam --bench 300`, alternated): **30 -> 44 fps** (the exact path
+  31-33 -> 34.5); GS thread 16.6 ms a frame (left: ~130 kicks of the HUD and particles with ~4.6 decodes and their
+  flushes, the flush's encode ~3 ms, the native draws ~2.7 ms, merges ~1.3 ms); VU1 thread ~7 ms.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10

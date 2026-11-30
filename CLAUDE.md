@@ -557,6 +557,26 @@ that cannot fail will lie).
   - An unknown syscall or RPC is an error naming itself, never a silent 0: that is how each
     stand-in was found, one at a time.
 
+- **The native renderer** (`client::native`, lane r1; README's row). Its traps:
+  - **The command list carries data**: a detail pass's 8 quadwords a layer (`.z` layers), a specular map's 11 a
+    pass, a shadow map's 14 sit inline after the command (VU1's cursor vi14 steps past them). Walk it
+    (`vertex::read_list`/`commands`), never `take_while(!= 66)`: the data's low halves read as tags.
+  - **`vf00` is (0, 0, 0, 1)**: `addx.w vfR, vf00, ..` adds 1.0, not 0 (the specular map's alpha was off by one;
+    the projection's F is 1 + 254 = 255). Compute every `vf00 + x` with `hw` (DAZ and -0 change bits).
+  - **Tag 114 clears 39.w before a map pass, 116 sets it after**: a pass redraws only bit-1 records, and VU1 memory
+    keeps 39.w for later launches (the native launch writes it back). On the clip path it changes per polygon.
+  - **Tag 64 skips tag 40's `lq vf20, 38`**: its colour scale and ACC are vf20 as tag 8's software pipeline left it
+    -- the position quadword loaded past the last vertex (n + 2), or a record whose flags tag 6 rewrote.
+  - **A skinned mesh is one launch a bone** (82 ends at the E bit; MSCNT resumes at 1656 with the LAST bone's flags
+    in vi05): only the launch after bit 2 is native; vi09 (the first bone's count) is its vertex count.
+  - **The GPU's f32 is not exact enough where later draws compare**: the projected XYZ (depth tests: grass rooted in
+    terrain speckled), large ST over repeating textures (the specular and shadow maps): those come from the CPU in
+    VU1's arithmetic. Lighting/fog/colour on the GPU land within a unit.
+  - **VU1 draws the clip path per polygon** (its strip, then each pass's): all strips then all passes differs where
+    polygons overlap (M51's rock); group by an exact interior-overlap test.
+  - **Never grow a whole-buffer per-draw cost**: the main colour buffer is a texture source too (the post effect),
+    so per-draw block marking went 3 -> 12 ms; `render::Track` logs rectangles and answers per block lazily.
+
 ## The GS (`crates/gs`, `crates/render`)
 
 Held to socom2-native-port's gs.c on fields recorded from the port (its gs-record branch:

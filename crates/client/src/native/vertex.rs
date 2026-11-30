@@ -857,11 +857,18 @@ pub mod check {
 
 // ---- (lane r1, R1d step 3) the GPU's draw ------------------------------------------------------------
 
-/// `NATIVE_GPU=1`: the batches [`gpu_draw`] takes are drawn by the native renderer's vertex shader (render's
-/// `vs_native`), not VU1.
+static GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the batches the native renderer takes are drawn by its vertex shader (render's `vs_native`), not
+/// VU1: off unless a GS with a native hook set it ([`set_gpu`]; the viewer does with its GPU back end, unless
+/// `--exact-gs`). A GS without the hook would drop the draws.
 pub fn gpu_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("NATIVE_GPU").is_some_and(|v| v != "0"))
+    GPU.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The native renderer on or off ([`gpu_on`]).
+pub fn set_gpu(on: bool) {
+    GPU.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The words each triangle vertex carries to `vs_native` (render's layout): the vertex's position quadword (w

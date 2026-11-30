@@ -699,7 +699,7 @@ impl VifHost for ToGs<'_> {
         }
     }
     fn skip_launch(&mut self, vu: &mut Vu1, pc: u32) -> bool {
-        // (lane r1) a geometry batch (an MSCNT at 873) drawn without VU1: NATIVE_GPU=1 by the native renderer
+        // (lane r1) a geometry batch (an MSCNT at 873) drawn without VU1: by the native renderer (`native::vertex::gpu_on`)
         // (render's vs_native; the clip path clipped on the CPU first; a detail layer drawn again with its scale
         // after its select), NATIVE_VTX=1 by the CPU path (native::vertex::launch: every kick VU1 makes, bit for
         // bit). The GS gets what VU1 would have sent it, in order, the native draws in the triangles' places.
