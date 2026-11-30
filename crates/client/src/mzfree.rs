@@ -1749,7 +1749,6 @@ impl Free {
             self.snooze_time += dt;
             if !(self.snooze_time <= 1.0) {
                 self.snooze_time = 0.0;
-                crate::particles::tag(3000);
                 self.snooze_check(&c, rand);
             }
         }
@@ -1797,7 +1796,6 @@ impl Free {
                     mk.and_then(|x| x.refused.clone()),
                 )
             });
-            crate::particles::tag(2000 + i as i64);
             seat(Some(i));
             let Some(k) = self.ctls[i].as_mut() else { continue };
             if k.refused.is_some() {

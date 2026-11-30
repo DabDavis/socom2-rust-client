@@ -284,7 +284,6 @@ impl Scene {
                     (Err(a), Err(b)) => Err(format!("{a}; {b}")),
                 }
             }, &|i| views.get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())));
-            client::particles::tag(7000);
             // (lane ai28) the pursuits' func_0060A5B0 on the own targets
             if let Some(f) = m.free.as_mut() {
                 let ups = std::mem::take(&mut f.last_pos_updates);

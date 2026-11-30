@@ -964,9 +964,6 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
 }
 
 /// newlib's rand (stdlib/rand.c): the 64-bit LCG, Knuth's multiplier.
-/// lane rand1's diagnostic (deleted at merge)
-pub static RAND1_BT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lcg(pub u64);
 
@@ -975,11 +972,6 @@ impl Lcg {
         Lcg(seed as u64)
     }
     pub fn rand(&mut self) -> i32 {
-        if RAND1_BT.load(std::sync::atomic::Ordering::Relaxed) {
-            let bt = format!("{}", std::backtrace::Backtrace::force_capture());
-            let fns: Vec<&str> = bt.lines().map(|l| l.trim()).filter(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit()) && (l.contains("sim::") || l.contains("viewer::"))).take(8).collect();
-            eprintln!("[orbt-lcg] {fns:?}");
-        }
         self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         ((self.0 >> 32) & 0x7fff_ffff) as i32
     }

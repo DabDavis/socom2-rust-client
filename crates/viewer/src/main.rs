@@ -1018,7 +1018,6 @@ impl Scene {
             && let (Some(m), Some(w)) = (self.mz.as_mut(), self.world.as_mut())
             && m.free.is_some()
         {
-            client::particles::tag(9000);
             m.particle_tick(&mut w.tree, dt);
         }
         let seen = if paused0 { None } else { self.collide_seen(&mut p.player, p.child, &p.setup.mats) };
@@ -1107,11 +1106,6 @@ impl Scene {
                 while g.0 != p.player.rand.0 && n < 4096 {
                     v.push(g.rand());
                     n += 1;
-                }
-                if client::particles::trace_on() {
-                    for x in &v {
-                        eprintln!("[or] {} player:{at} {x}", client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed));
-                    }
                 }
                 if std::env::var("PP19_RAND_LOG").is_ok_and(|v| v == "1") && n > 0 {
                     eprintln!("[pp19] frame {}: the player's {at} drew {v:?} after {} draws", play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed), m.ps.rand.draws);
@@ -1427,9 +1421,6 @@ impl Scene {
             && m.free.is_some()
             && let Some(n) = m.noise_pixels
         {
-            if client::particles::trace_on() {
-                eprintln!("[or] {} overlay {n}", client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed));
-            }
             m.ps.rand.state = client::tick::lcg_jump(m.ps.rand.state, n);
             m.ps.rand.draws += n;
         }
@@ -3890,7 +3881,6 @@ fn main() {
                         Some([sim::machine::Draws::of(v, 0), tick])
                     };
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
-                    client::particles::TRACE_FRAME.store(k as i64, std::sync::atomic::Ordering::Relaxed);
                     // the record's harness lift at this frame's start (the port's PLAT_SIM_LIFT, NOT the game)
                     if let Some(&h) = r.lifts.get(&k) {
                         let mut q = p.player.pos;

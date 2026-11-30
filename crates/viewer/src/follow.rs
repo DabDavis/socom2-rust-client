@@ -303,7 +303,6 @@ impl Scene {
                 if let Some((pj, d)) = seat.replace((j, now)) {
                     sense_n[pj] = now - d;
                 }
-                client::particles::tag(1000 + j as i64);
                 if !awake.contains(&j) {
                     // (lane aibody25) PreTick's suspended arm returns before EventTick
                     if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
@@ -1491,11 +1490,8 @@ impl Scene {
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.tick_dt = self.replay_dt.then_some(self.sn4_dt);
-            client::particles::tag(5000 + x.idx as i64);
             shared_rand_in(&self.mz, &mut x.play);
-            sim::ai::RAND1_BT.store(std::env::var_os("RAND1_BTL").is_some() && client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed) == 0, std::sync::atomic::Ordering::Relaxed);
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
-            sim::ai::RAND1_BT.store(false, std::sync::atomic::Ordering::Relaxed);
             shared_rand_out(&mut self.mz, &x.play);
             if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
                 && self.ab.frame_said.insert(x.idx)
@@ -1594,7 +1590,6 @@ impl Scene {
                 }
                 Ok(())
             };
-            client::particles::tag(6000 + x.idx as i64);
             shared_rand_in(&self.mz, &mut x.play);
             x.play.resume(w, &self.engine.assets, None, &mut hook);
             shared_rand_out(&mut self.mz, &x.play);
@@ -1771,7 +1766,6 @@ impl Scene {
         let dt = if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 };
         for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
             let i = x.idx;
-            client::particles::tag(4000 + i as i64);
             let Some(Some(k)) = f.ctls.get_mut(i) else { continue };
             let slept = pre_sleep.get(i).copied().flatten().unwrap_or(k.asleep || k.snoozing);
             if k.refused.is_some() || slept || k.look.is_none() || !x.play.player.body.alive {
@@ -1983,10 +1977,7 @@ pub(crate) fn shared_rand_out(mz: &mut Option<client::mzanim::Mission>, p: &crat
         let mut g = sim::ai::Lcg(m.ps.rand.state);
         let mut n = 0u64;
         while g.0 != p.player.rand.0 && n < 4096 {
-            let v = g.rand();
-            if client::particles::trace_on() {
-                eprintln!("[or] {} follower#{} {v}", client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), client::particles::TRACE_TAG.load(std::sync::atomic::Ordering::Relaxed));
-            }
+            g.rand();
             n += 1;
         }
         m.ps.rand.state = p.player.rand.0;
