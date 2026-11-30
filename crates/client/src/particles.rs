@@ -102,11 +102,33 @@ pub struct Rand {
     pub draws: u64,
 }
 
+/// RAND1_TRACE (lane rand1's diagnostic, deleted at merge): every draw of the stream with its call site
+pub static TRACE_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+pub static TRACE_TAG: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+pub fn tag(t: i64) {
+    TRACE_TAG.store(t, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAND1_TRACE").is_some())
+}
+
 impl Rand {
+    #[track_caller]
     pub fn next(&mut self) -> i32 {
         self.state = self.state.wrapping_mul(crate::tick::LCG_A).wrapping_add(1);
         self.draws += 1;
-        ((self.state >> 32) & 0x7FFF_FFFF) as i32
+        let v = ((self.state >> 32) & 0x7FFF_FFFF) as i32;
+        if trace_on() {
+            let l = std::panic::Location::caller();
+            if std::env::var("RAND1_BT").ok().and_then(|x| x.parse::<i64>().ok()) == Some(TRACE_TAG.load(std::sync::atomic::Ordering::Relaxed)) && TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed) <= 1 {
+                let bt = format!("{}", std::backtrace::Backtrace::force_capture());
+                let fns: Vec<&str> = bt.lines().filter(|l| l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit())).map(|l| l.trim()).filter(|l| l.contains("sim::") || l.contains("client::") || l.contains("viewer::")).take(8).collect();
+                eprintln!("[orbt] {fns:?}");
+            }
+            eprintln!("[or] {} {}:{}#{} {v}", TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), l.file().rsplit('/').next().unwrap_or(""), l.line(), TRACE_TAG.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        v
     }
 }
 

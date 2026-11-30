@@ -29,6 +29,10 @@ pub struct Follower {
     pub stance: i32,
     pub asked: i32,
     pub m280: f32,
+    /// (lane rand1) PostTick's DoSetStance (m_280 run out): the body's desired state it sets is read by the NEXT frame's
+    /// body tick (PostTickAll after this frame's TickAll) -- handed out on the next frame's Out (cb-die-1: SEALs 3-5's
+    /// crouch at 61/65/69, the PostTick at 60/64/68)
+    pub posttick_stance: Option<i32>,
     /// m_aibit2 where known (SetAiBit2 under GetAiAware() >= 2: the alertness not computed -- a write of true
     /// makes it unknown, a write of false leaves it false either way)
     pub bit2: Option<bool>,
@@ -115,6 +119,7 @@ impl Follower {
             stance: 0,
             asked: 0,
             m280: 0.0,
+            posttick_stance: None,
             bit2: Some(false),
             bit3: false,
             here: None,
@@ -1057,7 +1062,7 @@ pub fn frame(
         0..=2 => body.state,
         _ => f.stance,
     };
-    let mut stance = None;
+    let stance = f.posttick_stance.take();
     if f.stance != f.asked && f.asked != -1 {
         f.m280 -= dt;
         if f.m280 < 0.0 {
@@ -1070,7 +1075,7 @@ pub fn frame(
             f.m280 = 0.0;
             f.stance = s;
             f.asked = -1;
-            stance = Some(s);
+            f.posttick_stance = Some(s);
         }
     }
     Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: fudge, fudge_w: fudge_w.unwrap_or([0.0; 3]) })

@@ -101,6 +101,7 @@ impl Scene {
         self.followers = fl;
         // lane sense4: UpdateTargetList at PreTickAll over m_list (the turrets, then the census), the places as above
         let mut aws_out = None;
+        let mut ledger_out: Option<Vec<u64>> = None;
         // (lane ai20) the controllers' goals AttackTick left, written back with the alertness
         let mut goals_out: Vec<(usize, sim::goal::Goal)> = vec![];
         let mut pushes_out: (Vec<(usize, bool)>, u32) = (vec![], 0);
@@ -291,7 +292,18 @@ impl Scene {
             }
             // CSealCtrlAi::PreTick for each AI in the census's (entity) order: a dozing or sleeping AI's EventTick alone
             // (PreTick's own branch), an awake one's SensorPreTick (AttackTick, the callout, EventTick, the sightings)
+            // (lane rand1) each AI's SensorPreTick draws counted (`Mission::ai_ledger`): in the game each AI's whole PreTick
+            // runs in turn (SensorPreTick, then StateTick and the mode's tick), so an AI's state draws sit between its own
+            // sensing draws and the next AI's -- the walk's `ai_tick` seats each AI's after its sensing share
+            let base_rand = rnd.borrow().as_ref().map(|r| r.state);
+            let mut sense_n: Vec<u64> = vec![0; f.seals.len()];
+            let mut seat: Option<(usize, u64)> = None;
             for j in 0..f.seals.len() {
+                let now = rnd.borrow().as_ref().map_or(0, |r| r.draws);
+                if let Some((pj, d)) = seat.replace((j, now)) {
+                    sense_n[pj] = now - d;
+                }
+                client::particles::tag(1000 + j as i64);
                 if !awake.contains(&j) {
                     // (lane aibody25) PreTick's suspended arm returns before EventTick
                     if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
@@ -641,12 +653,19 @@ impl Scene {
             // (lane aibody8) EnemyCallout's share is applied at the call (Live::share_target); `told` kept for the bench
             pushes_out = (std::mem::take(&mut live.target_pushes), live.frames as u32);
             reloads_out = std::mem::take(&mut live.reload_pushes);
-            aws_out = Some((aws, rnd.into_inner(), std::mem::take(&mut heard)));
+            if let Some((pj, d)) = seat {
+                sense_n[pj] = rnd.borrow().as_ref().map_or(0, |r| r.draws) - d;
+            }
+            // the stream's place handed back at the AIs' start (the draws counted): the walk's ai_tick seats them
+            let rnd = rnd.into_inner().map(|r| client::particles::Rand { state: base_rand.unwrap_or(r.state), draws: r.draws });
+            ledger_out = Some(sense_n);
+            aws_out = Some((aws, rnd, std::mem::take(&mut heard)));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
         if let (Some((aws, rnd, heard)), Some(m)) = (aws_out, self.mz.as_mut()) {
             if let Some(r) = rnd {
                 m.ps.rand = r;
+                m.ai_ledger = ledger_out.take();
             }
             if let Some(f) = m.free.as_mut() {
                 // (lane aibody14) the controllers the EventTicks worked on (their alertness the pass's, put back below)
@@ -1032,6 +1051,9 @@ impl Scene {
         });
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
         let (held, sleep) = (pre.0, pre.1);
+        // (lane rand1) CSealCtrlAi::Tick (ScanTick's draw) runs on the frame's m_doPostTick -- PreTick's answer, not the
+        // walk's SLEEP after it: frame 0's Tick scans every AI (cb-die-1: 36 ScanTick draws, ours 10)
+        let scan_sleep = sleep.clone();
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let steps: std::collections::HashMap<usize, Option<bool>> = self.followers.iter().map(|x| (x.idx, self.lod_steps(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
@@ -1469,7 +1491,12 @@ impl Scene {
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.tick_dt = self.replay_dt.then_some(self.sn4_dt);
+            client::particles::tag(5000 + x.idx as i64);
+            shared_rand_in(&self.mz, &mut x.play);
+            sim::ai::RAND1_BT.store(std::env::var_os("RAND1_BTL").is_some() && client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed) == 0, std::sync::atomic::Ordering::Relaxed);
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+            sim::ai::RAND1_BT.store(false, std::sync::atomic::Ordering::Relaxed);
+            shared_rand_out(&mut self.mz, &x.play);
             if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
                 && self.ab.frame_said.insert(x.idx)
             {
@@ -1567,7 +1594,10 @@ impl Scene {
                 }
                 Ok(())
             };
+            client::particles::tag(6000 + x.idx as i64);
+            shared_rand_in(&self.mz, &mut x.play);
             x.play.resume(w, &self.engine.assets, None, &mut hook);
+            shared_rand_out(&mut self.mz, &x.play);
             if let (Some(cb), Some(h)) = (self.combat.as_mut(), x.play.player.body.fall_health) {
                 cb.set_victim_health(x.idx, h);
             }
@@ -1709,7 +1739,7 @@ impl Scene {
                 );
             }
         }
-        self.scan_ticks(&mut fl);
+        self.scan_ticks(&mut fl, &scan_sleep);
         for x in fl.iter().filter(|x| x.refused.is_none()) {
             if let Some(ch) = self.chars.as_mut()
                 && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == x.play.child)
@@ -1734,15 +1764,17 @@ impl Scene {
     /// (`LookState::seal_set_look_dir`: CanHeadLook, CLook::SetLookDir), SetGoalDir(1) on the controller's goal, the
     /// draws on the game's stream, the shared side data_00650DD0. ai_slice0 is not carried: a look whose flags are 0
     /// (ScanTick then runs only on the slice's turn) refuses.
-    fn scan_ticks(&mut self, fl: &mut [Follower]) {
+    fn scan_ticks(&mut self, fl: &mut [Follower], pre_sleep: &[Option<bool>]) {
         let Some(m) = self.mz.as_mut() else { return };
         let Some(f) = m.free.as_mut() else { return };
         let Some(sk) = f.scan else { return };
         let dt = if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 };
         for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
             let i = x.idx;
+            client::particles::tag(4000 + i as i64);
             let Some(Some(k)) = f.ctls.get_mut(i) else { continue };
-            if k.refused.is_some() || k.asleep || k.snoozing || k.look.is_none() || !x.play.player.body.alive {
+            let slept = pre_sleep.get(i).copied().flatten().unwrap_or(k.asleep || k.snoozing);
+            if k.refused.is_some() || slept || k.look.is_none() || !x.play.player.body.alive {
                 continue;
             }
             let r = (|| -> Result<sim::scan::Out, String> {
@@ -1934,4 +1966,30 @@ pub(crate) struct AbCounts {
 /// (lane aibody2) the AI controllers awake and not refused now (the sightings' candidates).
 fn f_awake(s: &Scene) -> usize {
     s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.ctls.iter().filter(|k| matches!(k, Some(k) if !k.asleep && k.refused.is_none())).count())
+}
+
+/// (lane rand1) A follower body's live `rand()` (PickVariant's weighted picks, HandleLanding's) is the game's one stream:
+/// taken from the mission's at the body's place in the frame and handed back after (main.rs's `rand_in`/`rand_out` for
+/// the player). Before, each body drew from its own `Lcg::srand(1)`: cb-die-1 frame 0's three teammates' picks (the
+/// record's PickVariant after each one's ScanTick) were off the stream.
+pub(crate) fn shared_rand_in(mz: &Option<client::mzanim::Mission>, p: &mut crate::play::Play) {
+    if let Some(m) = mz.as_ref().filter(|m| m.free.is_some()) {
+        p.player.rand = sim::ai::Lcg(m.ps.rand.state);
+    }
+}
+
+pub(crate) fn shared_rand_out(mz: &mut Option<client::mzanim::Mission>, p: &crate::play::Play) {
+    if let Some(m) = mz.as_mut().filter(|m| m.free.is_some()) {
+        let mut g = sim::ai::Lcg(m.ps.rand.state);
+        let mut n = 0u64;
+        while g.0 != p.player.rand.0 && n < 4096 {
+            let v = g.rand();
+            if client::particles::trace_on() {
+                eprintln!("[or] {} follower#{} {v}", client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), client::particles::TRACE_TAG.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            n += 1;
+        }
+        m.ps.rand.state = p.player.rand.0;
+        m.ps.rand.draws += n;
+    }
 }

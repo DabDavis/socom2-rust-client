@@ -10,6 +10,15 @@ impl Scene {
     /// The mission's ZAnim with no record (CMission::ZAnimLoad / Start as `mz_start` does, no front-end valves), the
     /// SEALs from the computed start (`teams`: each SEAL's team mask and whether it is the player), the stream's state
     /// after the start's draws (`rand`). Whether it started.
+    /// noise50.tif's pixel count (`CWorld::GetTexHandle("noise50.tif")`): RandomizeOverlay's and BitmapReticule::Init's
+    /// draws (one a pixel).
+    pub(crate) fn noise_pixels(&self) -> Option<u64> {
+        let a = &self.engine.assets;
+        let h = a.find_texture(b"noise50.tif")?;
+        let t = a.libs.get((h >> 16) as usize)?.texdata.get((h & 0xFFFF) as usize)?;
+        Some(t.width as u64 * t.height as u64)
+    }
+
     pub(crate) fn world_start(&mut self, db: &str, seals: &[crate::mission::Seal], teams: &[(u32, bool)], rand: u64) -> bool {
         let (Some(mz), Some(cz)) = (
             ui::zanim::load(&mut self.files, &format!("/run/sp/{db}/mzanim.zar")),
@@ -86,7 +95,20 @@ impl Scene {
             })
             .collect();
         let n = free.len();
+        // (lane rand1) CCoreState::Init after LoadVehicles: CHUD::Init's BitmapReticule::Init fills noise50.tif's pixels
+        // with rand() (one draw a pixel; HUD on: gopt[0]), OnMissionStart draws none, then SetOverlayTexture(noise50.tif)
+        // runs RandomizeOverlay over the same texture -- the frame-0 stream starts 2 x 64 x 64 draws on (cb-die-1:
+        // BitmapReticule 4,096 then RandomizeOverlay 4,096 between LoadVehicles' last draw and the first frame's)
+        let noise = self.noise_pixels();
+        let rand = match noise {
+            Some(px) => client::tick::lcg_jump(rand, 2 * px),
+            None => {
+                eprintln!("[rand1] noise50.tif not loaded: CCoreState::Init's draws not taken (the stream parts)");
+                rand
+            }
+        };
         m.start_free(free, maps, rand);
+        m.noise_pixels = noise;
         // lane pworld12: CMission::LoadVehicles' CTurret::LoadTurrets and CVehicle::LoadVehicles (ai_turrets.rdr's and
         // ai_vehicles.rdr's definitions hooked up over the landmarks and the world), so RefreshTeamValves counts them
         let t = gamez::chars::read_rdr(&mut self.files, b"ai_turrets.rdr");
@@ -262,6 +284,7 @@ impl Scene {
                     (Err(a), Err(b)) => Err(format!("{a}; {b}")),
                 }
             }, &|i| views.get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())));
+            client::particles::tag(7000);
             // (lane ai28) the pursuits' func_0060A5B0 on the own targets
             if let Some(f) = m.free.as_mut() {
                 let ups = std::mem::take(&mut f.last_pos_updates);

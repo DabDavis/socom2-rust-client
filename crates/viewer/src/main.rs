@@ -1100,6 +1100,11 @@ impl Scene {
                     v.push(g.rand());
                     n += 1;
                 }
+                if client::particles::trace_on() {
+                    for x in &v {
+                        eprintln!("[or] {} player:{at} {x}", client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+                    }
+                }
                 if std::env::var("PP19_RAND_LOG").is_ok_and(|v| v == "1") && n > 0 {
                     eprintln!("[pp19] frame {}: the player's {at} drew {v:?} after {} draws", play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed), m.ps.rand.draws);
                 }
@@ -1405,6 +1410,20 @@ impl Scene {
             let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
             let w = self.world.as_ref().unwrap();
             p.finish(w, &self.engine.assets, effects);
+        }
+        // (lane rand1) CCoreState::Tick after RenderWorld: `if (running && !m_hud->PauseGame())` RandomizeOverlay -- a
+        // draw a pixel of noise50.tif on the game's one stream, after the frame's scheduler and render (the wind's), before
+        // CHUD::Tick (CleanupCamera's SetAiEnabled draws come after it: cb-die-1 frame 33)
+        if !p.paused()
+            && let Some(m) = self.mz.as_mut()
+            && m.free.is_some()
+            && let Some(n) = m.noise_pixels
+        {
+            if client::particles::trace_on() {
+                eprintln!("[or] {} overlay {n}", client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            m.ps.rand.state = client::tick::lcg_jump(m.ps.rand.state, n);
+            m.ps.rand.draws += n;
         }
         // (lane pplayer18) CHUD::Tick after the frame's scheduler: the film's HudTick (CZHudMissionCams: the cross's skip,
         // CleanupCamera) on this frame's cross, so the next frame's PreTick reads what it left (`Mission::film_hud_tick`;
@@ -3863,6 +3882,7 @@ fn main() {
                         Some([sim::machine::Draws::of(v, 0), tick])
                     };
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
+                    client::particles::TRACE_FRAME.store(k as i64, std::sync::atomic::Ordering::Relaxed);
                     // the record's harness lift at this frame's start (the port's PLAT_SIM_LIFT, NOT the game)
                     if let Some(&h) = r.lifts.get(&k) {
                         let mut q = p.player.pos;

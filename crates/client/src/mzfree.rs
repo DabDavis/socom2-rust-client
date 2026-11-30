@@ -1726,6 +1726,7 @@ impl Free {
         sense: &dyn Fn(usize) -> Result<(), String>,
         target: &dyn Fn(usize) -> Result<TargetView, String>,
         rand: &mut dyn FnMut() -> i32,
+        seat: &mut dyn FnMut(Option<usize>),
     ) {
         let Some(c) = self.ai_consts else { return };
         // (lane aiframe1) OnMissionStart's ActivateEx(1, true): the start anim activated AND PushAiState(AI_STATE_SCRIPT, 1)
@@ -1748,6 +1749,7 @@ impl Free {
             self.snooze_time += dt;
             if !(self.snooze_time <= 1.0) {
                 self.snooze_time = 0.0;
+                crate::particles::tag(3000);
                 self.snooze_check(&c, rand);
             }
         }
@@ -1795,6 +1797,8 @@ impl Free {
                     mk.and_then(|x| x.refused.clone()),
                 )
             });
+            crate::particles::tag(2000 + i as i64);
+            seat(Some(i));
             let Some(k) = self.ctls[i].as_mut() else { continue };
             if k.refused.is_some() {
                 // lane aigoto: a refused enemy's frame is not run -- its last out is not this frame's
@@ -2507,6 +2511,7 @@ impl Free {
             // lane aibody6: a band's weapon kind taken there (func_0057D710 inside Tick): its GetScript draws now
             k.draw_takes(rand);
         }
+        seat(None);
         self.apply_seq(z);
     }
 
@@ -3769,8 +3774,28 @@ impl crate::mzanim::Mission {
                 f.set_ai_enabled(en, &mut || r.next());
             }
             f.ai_enabled = en;
-            let r = &mut self.ps.rand;
-            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, target, &mut || r.next());
+            // (lane rand1) each AI's state draws seated after its own SensorPreTick share (`ai_ledger`, the sensing pass
+            // counted it and left the stream at the AIs' start): AI i's at start + sum over k < i of (sense_k + state_k)
+            // + sense_i; the stream left past every AI's
+            let ledger = self.ai_ledger.take();
+            let r = std::cell::RefCell::new(&mut self.ps.rand);
+            let mut cur: Option<(u64, u64, u64)> = None; // (the state at the AIs' start, the AI's slot start, draws then)
+            let mut next = 0usize; // the sensing shares not yet passed
+            let mut seat = |i: Option<usize>| {
+                let Some(l) = ledger.as_ref() else { return };
+                let mut rr = r.borrow_mut();
+                let (s0, mut at) = match cur {
+                    Some((s0, slot, d)) => (s0, slot + (rr.draws - d)),
+                    None => (rr.state, 0),
+                };
+                // the sensing shares up to this AI's (past the last AI: every one left)
+                let upto = i.map_or(l.len(), |i| i + 1);
+                at += l.iter().take(upto).skip(next).sum::<u64>();
+                next = next.max(upto);
+                rr.state = crate::tick::lcg_jump(s0, at);
+                cur = Some((s0, at, rr.draws));
+            };
+            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, target, &mut || r.borrow_mut().next(), &mut seat);
         }
     }
 
