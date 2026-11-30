@@ -25,6 +25,11 @@ pub trait VifHost {
     fn after_launch(&mut self, _vu: &mut Vu1, _result: Result<RunResult, VuError>) {}
     /// DIRECT's words (PATH2), as they arrive.
     fn direct(&mut self, _words: &[u32]) {}
+    /// (lane r1) After `before_launch`: true when the host did the launch's work itself (the native renderer),
+    /// so VU1 is not run (nor `after_launch` called). TPC is then left at `resume_pc`'s answer.
+    fn skip_launch(&mut self, _vu: &mut Vu1, _pc: u32) -> bool {
+        false
+    }
 }
 
 /// A host that keeps nothing.
@@ -346,7 +351,7 @@ impl Vif1 {
         vu.state.itop = self.itop;
         let pc = pc.unwrap_or(vu.state.tpc) & 2047;
         host.before_launch(vu, pc);
-        if self.no_run {
+        if self.no_run || host.skip_launch(vu, pc) {
             return;
         }
         let r = vu.run(pc);

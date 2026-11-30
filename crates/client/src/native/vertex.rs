@@ -277,6 +277,12 @@ pub fn kicks(b: &Batch, list: &[[u32; 4]], o: &Obj) -> Result<(Vec<Kick>, bool),
     Ok((kicks, false))
 }
 
+/// `NATIVE_VTX=1`: the pipeline runs the batches this computes here instead of on VU1 (`ToGs::skip_launch`).
+pub fn on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("NATIVE_VTX").is_some_and(|v| v != "0"))
+}
+
 /// (`NATIVE_VERTEX_CHECK=1`) Each batch launch's triangle kicks computed here (from VU1 as the launch finds it)
 /// against the kicks VU1 made from tag 40's buffers (290/300), word for word.
 pub mod check {

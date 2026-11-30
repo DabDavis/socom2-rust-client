@@ -201,6 +201,8 @@ pub struct FrameStats {
     pub refused: Option<String>,
     /// VU1 errors (the launch's packets up to it dropped).
     pub vu_errors: u32,
+    /// (lane r1) geometry batches drawn by the native vertex path instead of VU1 (`NATIVE_VTX=1`)
+    pub native_batches: u32,
     /// RenderWorld's return: the frame parity its character sets left (CCoreState::Tick's
     /// data_00408C08, which picks the HUD's second buffer TexPhase[13][it]).
     pub world_result: i32,
@@ -692,6 +694,39 @@ impl VifHost for ToGs<'_> {
                 None => q.extend(r.kicks.into_iter().map(|p| GsCmd::Kick(p.data))),
             },
         }
+    }
+    fn skip_launch(&mut self, vu: &mut Vu1, pc: u32) -> bool {
+        // (lane r1) NATIVE_VTX=1: a geometry batch the CPU vertex path computes (bit for bit VU1's kicks:
+        // native::vertex) is not run on VU1; its kicks go to the GS as VU1's would
+        if pc != 873 || !crate::native::vertex::on() {
+            return false;
+        }
+        let q = |a: usize| [vu.mem[a * 4], vu.mem[a * 4 + 1], vu.mem[a * 4 + 2], vu.mem[a * 4 + 3]];
+        let list: Vec<[u32; 4]> = (340..372).map(q).take_while(|c| c[0] & 0xFFFF != 66).collect();
+        let Ok(b) = crate::native::mesh::batch_with(&vu.mem, vu.state.top, list.first().map_or(0, |c| c[0] & 0xFFFF)) else {
+            return false;
+        };
+        let Ok((kicks, false)) = crate::native::vertex::kicks(&b, &list, &crate::native::vertex::Obj::from_vu(&vu.state.vf, &vu.mem)) else {
+            return false;
+        };
+        // every run ends at 873 (the E bit's delay slot): the next MSCNT resumes there
+        vu.state.tpc = 873;
+        self.st.launches += 1;
+        self.st.native_batches += 1;
+        for k in &kicks {
+            self.st.xgkicks += 1;
+            self.st.gif_qw += k.len() as u64;
+        }
+        match &mut self.gs {
+            Sink::Gs(gs) => {
+                for k in &kicks {
+                    gs.path1_kick();
+                    gs.gif_feed(1, k.as_flattened());
+                }
+            }
+            Sink::Queue(qu) => qu.extend(kicks.iter().map(|k| GsCmd::Kick(k.to_vec()))),
+        }
+        true
     }
     fn direct(&mut self, words: &[u32]) {
         self.st.direct_words += words.len() as u64;
