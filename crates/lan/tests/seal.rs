@@ -9,8 +9,10 @@
 //! H-blank more (the port's per-read clock cost) take the record's dT, counted.
 //!
 //! The maps: ~/.cache/socom-netjoin's records are VIGILANCE (MP51: the only MP map with ground under both spawns),
-//! ~/.cache/socom-netkill2's FROSTFIRE (MP2). Each record's run ends at the round's restart (major state 5:
-//! RemoteRespawn / ReCreate, not written) or at the first refusal, said.
+//! ~/.cache/socom-netkill2's FROSTFIRE (MP2); ~/.cache/socom-n5 holds lane n5's replays of both with the console's
+//! rand() traced (PLAT_RAND_TRACE=2 PLAT_RAND_STATE=1: `replay.log`, its callers named in `callers.txt`), where the
+//! remote's draws are made from the traced stream and checked. The round's restart is RemoteRespawn
+//! (`lan::seal::Remote::respawn`); a run ends at the first refusal, said.
 
 use net::recv::{Event, Feed};
 use std::collections::BTreeMap;
@@ -382,7 +384,8 @@ fn remote_body_held() {
     assert_eq!(total_draws, total_draws_same, "a remote SEAL's draw from the traced stream differs");
     assert!(total > 0);
     assert_eq!(refusals, 0, "a remote SEAL's body refused a frame");
-    // the run-free hold as this lane left it (ref-quiet both sides and ref-combat's host whole, the kill joiner to the
-    // round's restart; ref-combat's joiner to 10851, the kill host to 13088: 26,201 frames)
-    assert!(total_held >= 26_201, "the remote SEALs' bodies held whole for {total_held} frames (lane n4: 26,201)");
+    // the run-free hold as lane n5 left it over the default set (n4's 26,201 on its 17 run logs): ref-quiet both sides,
+    // ref-combat's host whole; ref-combat's joiner to 11550 on the traced replay (10851 on the untraced logs); the kill
+    // host to 14884, the kill joiner to 14885 (the first frame after the round's restart)
+    assert!(total_held >= 42_111, "the remote SEALs' bodies held whole for {total_held} frames (lane n5: 42,111)");
 }
