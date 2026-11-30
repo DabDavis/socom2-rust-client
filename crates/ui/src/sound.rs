@@ -23,8 +23,20 @@ struct Ref {
     stop_on_exit: bool,
 }
 
+/// (lane snd6) A walk's sound call made in a task at or past CSnd::PostTick's priority (11): run
+/// after the frame's PostTick, as the scheduler orders them.
+#[derive(Clone, Debug)]
+pub enum Late {
+    /// zAnimSoundTick: the anim, the command, its place
+    Zanim { a: usize, pc: usize, place: Option<[f32; 3]> },
+    /// CTSound's play: the name, the place, the id, sitrep, flat
+    Ai { name: Vec<u8>, at: Option<[f32; 3]>, id: u32, sitrep: bool, flat: bool },
+}
+
 pub struct Sounds {
     pub game: Game,
+    /// (lane snd6) the walk's calls due after PostTick
+    pub late: Vec<Late>,
     refs: HashMap<(Vec<u8>, usize), Ref>,
     /// The menu state's TtySoundString, BackSoundString and SELECTION (uisounds.rdr).
     pub tty: Option<Vec<u8>>,
@@ -54,6 +66,7 @@ impl Sounds {
         let ui = crate::assets::RdrArchives::front_end(files).read("uisounds.rdr");
         Sounds {
             game,
+            late: Vec::new(),
             refs: HashMap::new(),
             tty: ui_string(ui.as_ref(), b"TELETYPE"),
             back: ui_string(ui.as_ref(), b"BACK"),
@@ -297,8 +310,8 @@ impl Sounds {
             } else if placed {
                 r.inst = self.game.play_3d(s, pos, vol, pitch, None, 255);
             } else if self.game.sounds[s].hq || self.game.sounds[s].vq {
-                // func_003428F0: the headset's voice queue
-                self.refused += 1;
+                // func_003428F0(sound, 255, 0, 30, 1): the vocal queue
+                self.game.vocal_add(s, 255, None, 30.0, 1.0);
             } else {
                 r.inst = self.game.play(s, vol, pan, pitch, None, 255);
             }
@@ -380,18 +393,16 @@ impl Sounds {
             self.game.sounds[s].mode = 2;
         }
         let snd = &self.game.sounds[s];
-        if snd.hq || snd.vq {
-            // func_003428F0: the headset's voice queue
-            self.refused += 1;
-            return;
-        }
+        let queued = snd.hq || snd.vq;
         match (flat, at) {
+            (false, Some(p)) if queued => self.game.vocal_add(s, id, Some(p), 30.0, 1.0),
             (false, Some(p)) => {
                 self.game.play_3d(s, p, 1.0, 0, None, id);
             }
+            // the broadcast with no SEAL plays as PlaySound(0, 0), never queued
+            (true, Some(_)) if queued => self.game.vocal_add(s, id, None, 30.0, 1.0),
             _ => {
-                let o = self.game.sounds[s].oneshot;
-                self.game.play_as(s, o, 1.0, -1, 0, None, id);
+                self.game.play(s, 1.0, -1, 0, None, id);
             }
         }
     }

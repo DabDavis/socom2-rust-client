@@ -646,7 +646,12 @@ impl Scene {
         // (lane snd6) the mission's sound, when asked for (VIEW_SND_PORT / VIEW_SOUND / VIEW_SOUND_WAV)
         if let Some(mz) = self.mz.as_mut() {
             let iso = std::env::var_os("SOCOM_ISO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("run/socom.iso"));
-            self.msound = msound::MissionSound::attach(&iso, &db, mz);
+            let mission = (|| {
+                let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+                let z = gamez::zar::Zar::open(&f, 0, 1)?;
+                z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
+            })();
+            self.msound = msound::MissionSound::attach(&iso, &db, mission, mz);
         }
         Ok(p)
     }

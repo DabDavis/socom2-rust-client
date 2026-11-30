@@ -208,6 +208,9 @@ pub struct Game {
     pub listener: Option<[[f32; 4]; 4]>,
     listener_inv: [[f32; 4]; 4],
     listener_valid: bool,
+    /// (lane snd6) `data_003DFFA8`: set with the listener's validity by PostTick, never cleared (a
+    /// dialog stream needs it or PD).
+    listener_ever: bool,
     /// Calls this side refused to make (what it cannot answer), counted by kind.
     pub refused: HashMap<&'static str, u32>,
     /// (lane snd6) zsnd_positions.cpp: every record (`data_0049E230`), those in hearing range
@@ -221,6 +224,54 @@ pub struct Game {
     pub reverbs_out: Vec<(i32, i32)>,
     pub room_in: i32,
     pub room_out: i32,
+    /// (lane snd6) The headset (zsnd_headset.cpp, offline: no USB device, `theHeadsetState` 2).
+    pub headset: Headset,
+    /// (lane snd6) The vocal queue (`data_0048DEE0`, CSndVocalQueue over CSndQueue).
+    pub vocal: VocalQueue,
+}
+
+/// (lane snd6) `Headset` as the offline game drives it (DisconnectedTick: no device is ever found,
+/// so a queued sound streams through the speakers on a voice of its own): the 20 entries (the
+/// channel, the sound, the volume), the free indices taken from the back, the queue, `m_b`, the
+/// request's state (3 idle, 1 playing), its voice (`m_34`), `m_stop`, and the entry playing
+/// (`m_c`, `m_sound`, `m_vol`).
+#[derive(Clone, Debug)]
+pub struct Headset {
+    pub entries: [(u32, usize, i32); 20],
+    pub free: Vec<usize>,
+    pub queue: Vec<usize>,
+    pub b: bool,
+    pub state: i32,
+    pub inst: Option<usize>,
+    pub stop: bool,
+    pub c: u32,
+    pub sound: Option<usize>,
+    pub vol: i32,
+}
+
+impl Default for Headset {
+    fn default() -> Headset {
+        Headset { entries: [(0, 0, 0); 20], free: (0..20).collect(), queue: vec![], b: true, state: 3, inst: None, stop: false, c: 0, sound: None, vol: 0 }
+    }
+}
+
+/// (lane snd6) A vocal queue entry (`CSndVocalQueueEntry`).
+#[derive(Clone, Debug)]
+pub struct VocalEntry {
+    pub sound: usize,
+    pub delay: f32,
+    pub vol: f32,
+    pub id: u32,
+    pub pos: Option<[f32; 3]>,
+}
+
+/// (lane snd6) `CSndVocalQueue`: the queue, the voice playing (`m_instance`), its sound and channel.
+#[derive(Clone, Debug, Default)]
+pub struct VocalQueue {
+    pub queue: Vec<VocalEntry>,
+    pub inst: Option<usize>,
+    pub sound: Option<usize>,
+    pub id: i32,
 }
 
 /// The sounds file (`zrdr_read("sounds.rdr")`): RUN/SOUNDRDR.ZAR's, else the run's reader archives.
@@ -316,6 +367,7 @@ impl Game {
             listener: None,
             listener_inv: [[0.0; 4]; 4],
             listener_valid: false,
+            listener_ever: false,
             refused: HashMap::new(),
             positions: Vec::new(),
             pos_in_range: Vec::new(),
@@ -324,6 +376,8 @@ impl Game {
             reverbs_out: Vec::new(),
             room_in: -1,
             room_out: -1,
+            headset: Headset::default(),
+            vocal: VocalQueue { id: -1, ..Default::default() },
         }
     }
 
@@ -626,8 +680,8 @@ impl Game {
         }
         let v = (self.master_vol * (1024.0f32 * vol * snd.vol)) as i32;
         if snd.hs {
-            // the headset's queue (offline: data_0045A0C1 0): not modelled
-            *self.refused.entry("headset queue").or_default() += 1;
+            // offline (theNetwork's byte 1 is 0): the headset's queue
+            self.headset_queue(entity, s, (1024.0f32 * vol) as i32);
             return None;
         }
         if snd.oneshot && !snd.streamed {
@@ -738,7 +792,7 @@ impl Game {
             self.remove(entity, true, true, false);
         }
         if snd.hs {
-            *self.refused.entry("headset queue").or_default() += 1;
+            self.headset_queue(entity, s, iv.wrapping_mul(1024));
             return None;
         }
         let v = (self.master_vol * (iv as f32 * snd.vol)) as i32;
@@ -792,7 +846,7 @@ impl Game {
         }
         // a dialog stream offline: allowed by data_003DFFA8 (the listener made valid: 1 once
         // PostTick ran) or the sound's PD
-        if snd.soundmode == MODE_DIALOG && !self.listener_valid && !snd.pd {
+        if snd.soundmode == MODE_DIALOG && !self.listener_ever && !snd.pd {
             return false;
         }
         let music = snd.soundmode == SOUNDMODE_MUSIC;
@@ -899,6 +953,7 @@ impl Game {
         self.auto_reverb(2, 0, 240, 3);
         self.reverb_depth = 0;
         self.positions_clear();
+        self.headset_reset();
     }
 
     /// `CSnd::UnloadAllSounds`: every voice stopped, every loaded bank unloaded, every sound
@@ -1224,6 +1279,7 @@ impl Game {
     /// (between the voices and the held stream).
     pub fn post_tick(&mut self, dt: f32, jukebox: &mut dyn FnMut(&mut Game)) {
         self.listener_valid = true;
+        self.listener_ever = true;
         if self.fade_time > 0.0 && self.fade_time != 1e9 {
             self.fade_time -= dt;
         } else if self.fade_restore < 1.0 && self.fade_time <= 0.0 {
@@ -1383,6 +1439,7 @@ impl Game {
     /// here.
     pub fn post_tick_world(&mut self, dt: f32, w: &World, jukebox: &mut dyn FnMut(&mut Game)) {
         self.listener_valid = true;
+        self.listener_ever = true;
         if let Some(m) = w.listener {
             self.room_reverb(w.room, w.inside);
             self.set_listener(Some(m));
@@ -1421,6 +1478,225 @@ impl Game {
             };
             self.music_depth((255.0f32 * f) as f64);
         }
+        self.vocal_tick(dt);
+        self.headset_tick();
+    }
+
+    /// `Headset::Queue(id, sound, vol)`: the sound queued in the last free entry; a mode-2 or 3
+    /// sound drops the channel's older entries.
+    pub fn headset_queue(&mut self, id: u32, s: usize, vol: i32) -> bool {
+        let h = &mut self.headset;
+        if h.free.is_empty() {
+            return false;
+        }
+        let (mode, bit6) = (self.sounds[s].mode, self.sounds[s].pd);
+        if !h.b && mode != 3 && !bit6 {
+            return true;
+        }
+        let idx = h.free.pop().unwrap();
+        h.entries[idx] = (id, s, vol);
+        h.queue.push(idx);
+        if mode == 2 {
+            self.headset_remove(id, true, false);
+        } else if mode == 3 {
+            self.headset_remove(id, true, true);
+        }
+        true
+    }
+
+    /// `Headset::Remove(id, a, b)`.
+    pub fn headset_remove(&mut self, id: u32, a: bool, b: bool) {
+        let sounds = &self.sounds;
+        let h = &mut self.headset;
+        let mut k = 0;
+        while k < h.queue.len() {
+            let idx = h.queue[k];
+            let (eid, es, _) = h.entries[idx];
+            let m = sounds.get(es).map_or(0, |x| x.mode);
+            if eid == id && ((a && m == 1) || (b && m == 2)) {
+                h.queue.remove(k);
+                h.free.push(idx);
+            } else {
+                k += 1;
+            }
+        }
+        let m = h.sound.and_then(|x| sounds.get(x)).map(|x| x.mode);
+        if h.c == id && ((a && m == Some(1)) || (b && m == Some(2))) && matches!(h.state, 0..=2) {
+            h.stop = true;
+        }
+    }
+
+    /// `Headset::IsQueued(sound)` (a sound group's members not kept here).
+    pub fn headset_is_queued(&self, s: Option<usize>) -> bool {
+        let Some(s) = s else { return false };
+        let h = &self.headset;
+        h.queue.iter().any(|&i| h.entries[i].1 == s) || (h.sound == Some(s) && matches!(h.state, 0..=2))
+    }
+
+    /// `Headset::Flush` (CCinematicState::Init): offline, the queue emptied and `m_b` set.
+    pub fn headset_flush(&mut self) {
+        let h = &mut self.headset;
+        while !h.queue.is_empty() {
+            let idx = h.queue.remove(0);
+            let (c, s, v) = h.entries[idx];
+            h.c = c;
+            h.sound = Some(s);
+            h.vol = v;
+            h.free.push(idx);
+        }
+        h.b = true;
+    }
+
+    /// `Headset::Reset` (CSnd::Close's).
+    pub fn headset_reset(&mut self) {
+        let h = &mut self.headset;
+        h.inst = None;
+        h.stop = false;
+        h.b = true;
+        h.state = 3;
+        h.c = 0;
+        h.sound = None;
+        h.vol = 0;
+    }
+
+    /// `Headset::DisconnectedTick`: the voice of a finished or stopped request let go; once idle the
+    /// next entry dequeued and -- no device is found offline -- streamed on a voice of its own
+    /// (StreamSoundVolPan(vol, 0, voice, 0)).
+    pub fn headset_tick(&mut self) {
+        let mut ready = false;
+        if self.headset.state == 4 {
+            self.headset.inst = None;
+            self.headset.state = 3;
+        }
+        if self.headset.state == 3 {
+            ready = true;
+        } else if self.headset.state == 1 {
+            if let Some(i) = self.headset.inst
+                && self.headset.stop
+            {
+                self.stop(i);
+                self.release(i);
+                self.headset.inst = None;
+                self.headset.stop = false;
+                self.headset.state = 3;
+            } else if let Some(i) = self.headset.inst
+                && self.insts[i].handle == 0
+            {
+                self.release(i);
+                self.headset.inst = None;
+                self.headset.state = 3;
+            }
+        }
+        if !ready || self.headset.queue.is_empty() {
+            return;
+        }
+        let idx = self.headset.queue.remove(0);
+        self.headset.free.push(idx);
+        let (c, s, v) = self.headset.entries[idx];
+        self.headset.c = c;
+        self.headset.sound = Some(s);
+        self.headset.vol = v;
+        let (mode, bit6) = (self.sounds[s].mode, self.sounds[s].pd);
+        if !self.headset.b && mode != 3 && !bit6 {
+            self.headset.state = 3;
+            self.headset.inst = None;
+            return;
+        }
+        let i = self.acquire(PENDING, s);
+        self.headset.inst = Some(i);
+        if !self.stream(s, v, 0, i, false) {
+            self.insts[i].handle = 0;
+            self.release(i);
+            self.headset.inst = None;
+            self.headset.state = 3;
+            return;
+        }
+        self.headset.state = 1;
+    }
+
+    /// `func_003428F0(sound, id, pos, delay, vol)`: an entry on the vocal queue.
+    pub fn vocal_add(&mut self, s: usize, id: u32, pos: Option<[f32; 3]>, delay: f32, vol: f32) {
+        if self.vocal.queue.len() >= 80 {
+            return;
+        }
+        self.vocal.queue.push(VocalEntry { sound: s, delay, vol, id, pos });
+    }
+
+    /// `CSndVocalQueue::Remove(id)`.
+    pub fn vocal_remove(&mut self, id: i32) {
+        if self.vocal.id == id {
+            self.vocal_stop();
+        }
+        self.vocal.queue.retain(|e| e.id as i32 != id);
+    }
+
+    /// `CSndVocalQueue::Stop`.
+    pub fn vocal_stop(&mut self) {
+        if let Some(i) = self.vocal.inst.take() {
+            self.stop(i);
+        }
+        self.vocal.sound = None;
+        self.vocal.id = -1;
+    }
+
+    fn vocal_play_next(&mut self) {
+        loop {
+            let Some(e) = self.vocal.queue.first().cloned() else { return };
+            let can = match e.pos {
+                Some(p) => self.calc_vol_pan(e.sound, p, 1.0).0 != 0,
+                None => true,
+            };
+            if e.delay <= 0.0 || !can {
+                self.vocal.queue.remove(0);
+                continue;
+            }
+            let inst = match e.pos {
+                Some(p) => self.play_3d_as(e.sound, p, false, e.vol, 0, None, e.id),
+                None => self.play(e.sound, e.vol, -1, 0, None, e.id),
+            };
+            self.vocal.inst = inst;
+            self.vocal.sound = None;
+            self.vocal.queue.remove(0);
+            if inst.is_some() || self.headset_is_queued(Some(e.sound)) {
+                self.vocal.id = e.id as i32;
+                self.vocal.sound = Some(e.sound);
+                return;
+            }
+        }
+    }
+
+    /// `CSndQueue::Tick(dT)`.
+    pub fn vocal_tick(&mut self, dt: f32) {
+        if let Some(i) = self.vocal.inst {
+            if self.insts[i].handle == 0 {
+                self.release(i);
+                self.vocal.inst = None;
+                self.vocal.sound = None;
+            }
+        } else if !self.vocal.queue.is_empty() && !self.headset_is_queued(self.vocal.sound) {
+            self.vocal_play_next();
+        }
+        for e in self.vocal.queue.iter_mut() {
+            e.delay -= dt;
+            if e.delay < 0.0 {
+                e.delay = 0.0;
+            }
+        }
+    }
+
+    /// `PlaySound3D(pos, oneShot, vol, pitch, inst, id)`: the one-shot flag overridden for the call.
+    pub fn play_3d_as(&mut self, s: usize, pos: [f32; 3], oneshot: bool, vol: f32, pitch: i32, inst: Option<usize>, entity: u32) -> Option<usize> {
+        let old = self.sounds[s].oneshot;
+        self.sounds[s].oneshot = oneshot;
+        let r = self.play_3d(s, pos, vol, pitch, inst, entity);
+        self.sounds[s].oneshot = old;
+        r
+    }
+
+    /// `data_003DFFA8` as the menus' PostTicks leave it (1): for a mission started without the
+    /// front end's frames run here.
+    pub fn menus_ticked(&mut self) {
+        self.listener_ever = true;
     }
 
     /// `CSnd::m_listenerIsValid = false` (CMission::Start, after CSnd::Open; CMission::Close).

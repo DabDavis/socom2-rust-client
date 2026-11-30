@@ -3275,7 +3275,17 @@ impl TaskHost<'_> {
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
-    fn sound_play(&mut self, s: Option<usize>, name: &[u8], sitrep: bool, flat: bool) {
+    fn sound_play(&mut self, s: Option<usize>, name: &[u8], sitrep: bool, flat: bool, unknown_max: Option<u8>) {
+        if std::env::var_os("MSND_DBG").is_some() {
+            eprintln!("[msnd-dbg] sound_play {:?} seal {s:?} max {unknown_max:?} band {:?}", String::from_utf8_lossy(name), s.and_then(|k| self.ctls.get(k)).map(|c| c.as_ref().map(|c| c.aware.band())));
+        }
+        // (lane snd6) GetAiAware not known to the task: the controller's own band (read, not changed)
+        if let (Some(k), Some(max)) = (s, unknown_max) {
+            match self.ctls.get(k).and_then(|c| c.as_ref()) {
+                Some(c) if c.aware.band() <= max => {}
+                _ => return,
+            }
+        }
         self.sounds.push((s, name.to_vec(), sitrep, flat));
     }
     fn own_target_seal(&mut self, s: usize) -> Option<Result<Option<usize>, String>> {
@@ -3716,12 +3726,20 @@ impl MHost<'_> {
         };
         // (lane snd6) the task's sounds, at the SEAL's place (its body's, else the census's) with its id
         let played = std::mem::take(&mut h.sounds);
+        if ty == sim::aitask::SOUND && std::env::var_os("MSND_DBG").is_some() {
+            eprintln!("[msnd-dbg] ai SOUND step {step} played {played:?} r {r:?}");
+        }
         z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
         if let Some(snd) = self.sound.as_deref_mut() {
             for (seal, name, sitrep, flat) in played {
+                // `at` is the SEAL's place (None: the broadcast with no SEAL)
                 let at = seal.map(|k| f.follow.bodies.get(&k).map_or(f.seals[k].pos, |b| b.pos));
                 let id = seal.map_or(0, |k| k as u32 + 2);
-                snd.ai_sound(&name, at, id, sitrep, flat);
+                if self.task_prio.is_some_and(|p| p >= crate::mzanim::SOUND_POST_TICK) {
+                    snd.late.push(ui::sound::Late::Ai { name, at, id, sitrep, flat });
+                } else {
+                    snd.ai_sound(&name, at, id, sitrep, flat);
+                }
             }
         }
         apply_routes(&mut f.ctls, &mut f.follow, &f.seals, self.aimaps.as_deref());

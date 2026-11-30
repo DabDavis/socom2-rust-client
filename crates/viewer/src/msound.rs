@@ -35,11 +35,15 @@ pub struct MissionSound {
     said: bool,
 }
 
+/// The differing frames the report details.
+const SHOW_FRAMES: usize = 12;
+
 fn port_calls(text: &str) -> (Vec<(usize, Rec)>, Vec<Rec>) {
     let mut out = vec![];
     let mut start = vec![];
     let mut frame: Option<usize> = None;
     let mut in_load = false;
+    let mut last: Option<Rec> = None;
     for l in text.lines() {
         if let Some(r) = l.strip_prefix("[sim] F ") {
             frame = r.split(' ').next().and_then(|x| x.parse().ok());
@@ -54,10 +58,19 @@ fn port_calls(text: &str) -> (Vec<(usize, Rec)>, Vec<Rec>) {
             continue;
         }
         let kind = l.split(' ').nth(2);
-        if matches!(kind, Some("V") | Some("R")) {
+        if kind == Some("V") {
             continue;
         }
-        let Ok(rs) = snd::trace::parse(&format!("{l}\n")) else { continue };
+        let rs = if kind == Some("R") {
+            // the line before, repeated
+            let n: usize = l.split(' ').nth(3).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+            let Some(r) = last.clone() else { continue };
+            vec![r; n]
+        } else {
+            let Ok(rs) = snd::trace::parse(&format!("{l}\n")) else { continue };
+            last = rs.last().cloned();
+            rs
+        };
         for r in rs {
             if matches!(r, Rec::Mix { .. } | Rec::Cmd { no: 54 | 56, .. }) {
                 continue;
@@ -77,7 +90,7 @@ impl MissionSound {
     /// `VIEW_SOUND_WAV`): booted as the front end leaves it (CSnd::Init, the tuners, the menus'
     /// banks), the mission's start sent (`Sounds::mission_start`) and CMission::Start's tail; handed
     /// to the walk.
-    pub fn attach(iso: &std::path::Path, db: &str, mz: &mut client::mzanim::Mission) -> Option<MissionSound> {
+    pub fn attach(iso: &std::path::Path, db: &str, mission: Option<gamez::rdr::Value>, mz: &mut client::mzanim::Mission) -> Option<MissionSound> {
         let port = std::env::var_os("VIEW_SND_PORT").map(|p| {
             let t = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("VIEW_SND_PORT {}: {e}", std::path::Path::new(&p).display()));
             port_calls(&t)
@@ -93,13 +106,10 @@ impl MissionSound {
         };
         let mut s = ui::sound::Sounds::new(iop, &mut files);
         s.boot();
+        // the menus' frames are not run here: what their PostTicks leave set
+        s.game.menus_ticked();
         s.game.logging = port.is_some();
         let from = s.game.log.len();
-        let mission = (|| {
-            let f = files.open(&format!("run/sp/{db}/readerm.zar"))?;
-            let z = gamez::zar::Zar::open(&f, 0, 1)?;
-            z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
-        })();
         s.mission_start(db);
         s.mission_begin(mission.as_ref());
         let start = s.game.log[from..].to_vec();
@@ -114,6 +124,7 @@ impl MissionSound {
                 elevation.1 = v[0];
             }
         }
+        eprintln!("[msnd] mission.rdr {}: reverbs indoor {:?} outdoor {:?}", mission.is_some(), s.game.reverbs_in, s.game.reverbs_out);
         mz.sound = Some(Box::new(s));
         eprintln!("[msnd] the mission's sound ({}): elevation {elevation:?}", if port.is_some() { "held to VIEW_SND_PORT, the stand-in server" } else { "the live server" });
         Some(MissionSound { port, start, audio, elevation, films: 0, cams: 0, cleanups: 0, cam_vol: None, jb: Default::default(), frame: 0, said: false })
@@ -169,6 +180,9 @@ impl MissionSound {
             inside: cam.is_some_and(|c| c.inside) || mz.player_inside,
             elevation: self.elevation,
         };
+        if std::env::var_os("MSND_DBG").is_some() {
+            eprintln!("[msnd-dbg] frame {} world {:?}", self.frame, world);
+        }
         let events = mz.jukebox.as_mut().map(|j| j.drain_events()).unwrap_or_default();
         let jb = &mut self.jb;
         g.post_tick_world(dt, &world, &mut |g| {
@@ -203,6 +217,13 @@ impl MissionSound {
                 }
             }
         });
+        // the walk's calls in tasks past PostTick's priority
+        for l in std::mem::take(&mut s.late) {
+            match l {
+                ui::sound::Late::Zanim { a, pc, place } => s.zanim_sound_placed(&mut mz.z, a, pc, Some(place)),
+                ui::sound::Late::Ai { name, at, id, sitrep, flat } => s.ai_sound(&name, at, id, sitrep, flat),
+            }
+        }
         // a film the walk pushed
         let films = mz.mpeg.as_ref().map_or(0, |m| m.films.len());
         while self.films < films {
@@ -211,6 +232,7 @@ impl MissionSound {
             if s.game.max_vags != 0 && s.game.initialized {
                 s.game.stop_all_streams();
             }
+            s.game.headset_flush();
             s.movie_start();
             s.movie_stop();
             s.game.resume_all();
@@ -248,6 +270,9 @@ impl MissionSound {
         let mut t = String::new();
         let se = pstart.iter().zip(&self.start).take_while(|(a, b)| kk(a) == kk(b)).count();
         let _ = writeln!(t, "[msnd] the mission's start: {} port calls, {} ours, {se} lead equal", pstart.len(), self.start.len());
+        if se < pstart.len().max(self.start.len()) {
+            let _ = writeln!(t, "[msnd]   start port {:?}\n[msnd]   start rust {:?}", pstart.get(se), self.start.get(se));
+        }
         let _ = writeln!(t, "[msnd] frames 0..{frames}: {} port calls, {} ours, {eq} lead equal (frame, command, words, result)", port.len(), ours.len());
         if let Some(i) = first {
             self.said = true;
@@ -256,6 +281,47 @@ impl MissionSound {
                 let _ = writeln!(t, "[msnd]   {j:5} port {:?}", port.get(j).map(|(f, r)| (f, r)));
                 let _ = writeln!(t, "[msnd]   {j:5} rust {:?}", ours.get(j));
             }
+        }
+        // frame by frame: each frame's calls in order (their longest common run), the frames equal whole
+        if last {
+            let mut by: std::collections::BTreeMap<usize, (Vec<_>, Vec<_>)> = Default::default();
+            for (f, r) in &port {
+                by.entry(*f).or_default().0.push(kk(r));
+            }
+            for (f, r) in &ours {
+                by.entry(*f).or_default().1.push(kk(r));
+            }
+            let (mut fe, mut common, mut shown) = (0usize, 0usize, 0usize);
+            for (f, (p, o)) in &by {
+                let mut d = vec![vec![0usize; o.len() + 1]; p.len() + 1];
+                for i in (0..p.len()).rev() {
+                    for j in (0..o.len()).rev() {
+                        d[i][j] = if p[i] == o[j] { d[i + 1][j + 1] + 1 } else { d[i + 1][j].max(d[i][j + 1]) };
+                    }
+                }
+                common += d[0][0];
+                if p == o {
+                    fe += 1;
+                } else if shown < SHOW_FRAMES {
+                    shown += 1;
+                    let (mut i, mut j) = (0, 0);
+                    let mut miss = vec![];
+                    while i < p.len() || j < o.len() {
+                        if i < p.len() && j < o.len() && p[i] == o[j] {
+                            i += 1;
+                            j += 1;
+                        } else if j >= o.len() || (i < p.len() && d[i + 1][j] >= d[i][j + 1]) {
+                            miss.push(format!("-port {:?}", p[i]));
+                            i += 1;
+                        } else {
+                            miss.push(format!("+rust {:?}", o[j]));
+                            j += 1;
+                        }
+                    }
+                    let _ = writeln!(t, "[msnd] frame {f}: {} port, {} ours: {}", p.len(), o.len(), miss.iter().take(6).cloned().collect::<Vec<_>>().join("; "));
+                }
+            }
+            let _ = writeln!(t, "[msnd] frames whole equal: {fe} of {} with calls; calls in common (per frame, in order): {common} of {} port / {} ours", by.len(), port.len(), ours.len());
         }
         let mut kinds: std::collections::BTreeMap<i32, (usize, usize)> = Default::default();
         for (_, r) in &port {
