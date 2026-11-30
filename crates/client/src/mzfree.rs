@@ -1973,12 +1973,14 @@ impl Free {
                         dt,
                         rand,
                         k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)),
+                        Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) }),
                     ) {
                         k.refused.get_or_insert(e);
                     }
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
-                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look))) {
+                    let cg = Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) });
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg) {
                         k.refused.get_or_insert(e);
                     }
                 }
@@ -2791,6 +2793,7 @@ fn follow_frame(
     dt: f32,
     rand: &mut dyn FnMut() -> i32,
     look: Option<(&mut sim::goal::Look, &sim::goal::LookConsts)>,
+    ctl_goal: Option<sim::followai::CtlGoal<'_>>,
 ) -> Result<(), String> {
     let maps = maps.ok_or("the follow: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
@@ -2917,7 +2920,7 @@ fn follow_frame(
         None => &mut f.snake,
         Some((a, _)) => &mut f.ai_masters.get_mut(&a.idx).ok_or("the AI master's words not made")?.snake,
     };
-    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt, look);
+    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt, look, ctl_goal);
     match r {
         Ok(o) => {
             f.outs.insert(i, o);

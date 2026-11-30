@@ -616,6 +616,50 @@ fn cell_dist(a: Loc, b: Loc) -> i32 {
     (a.x as i32 - b.x as i32).abs() + (a.y as i32 - b.y as i32).abs()
 }
 
+/// (lane ai1) The controller's own goal (`m_goal`: ScanTick's SetGoalDir(1) the writer live) as the follow's
+/// CreepTick reads it, with what CSealCtrlAi::ComputeTurnThrottle reads (m_aware's value, the look mode AIL_DEPLOY).
+pub struct CtlGoal<'a> {
+    pub goal: &'a mut crate::goal::Goal,
+    pub aware: f32,
+    pub look9: bool,
+}
+
+/// (lane ai1) CSealCtrlAi::CreepTick(dT, false) (seal_ai.cpp 0x566F50's body) on the controller's goal where the follow
+/// holds no hide point of its own: no valid part, StopThrottles(false); else CSealCtrl::CreepTick (`crate::ai::creep`,
+/// no walk) and the goal's valid bits as it leaves them -- none left, ClearGoal(kind) (SetAiMode(1) only from mode 4:
+/// the follow's is 6). Answers the throttle goals the creep set (none: stopped). A goal not carried (`None`): the stop,
+/// as before (no writer of the goal known for that follower).
+fn creep_ctl(c: &Consts, f: &mut Follower, g: Option<&mut CtlGoal<'_>>, body: &Body, dt: f32) -> Option<[f32; 3]> {
+    let Some(g) = g.filter(|g| g.goal.pos_valid || g.goal.dir_valid) else {
+        f.thr = [0.0; 4];
+        return None;
+    };
+    let ci = crate::ai::CreepIn {
+        pos_valid: g.goal.pos_valid,
+        dir_valid: g.goal.dir_valid,
+        goal_pos: g.goal.pos,
+        goal_dir: g.goal.dir,
+        tolerance: g.goal.tolerance,
+        speed: f.speed,
+        pos: body.pos,
+        face: [-body.row2[0], -body.row2[2]],
+        thr: [f.thr[0], f.thr[1]],
+        walk: false,
+        mode: 6,
+        alert: g.aware,
+        look_mode: if g.look9 { 9 } else { 0 },
+        navy_seal: f.navy,
+    };
+    let o = crate::ai::creep(c.ai, &ci, dt);
+    g.goal.pos_valid = o.pos_valid;
+    g.goal.dir_valid = o.dir_valid;
+    if !g.goal.pos_valid && !g.goal.dir_valid {
+        let k = g.goal.kind;
+        crate::goal::clear_goal(g.goal, k);
+    }
+    Some(o.goal.unwrap_or(f.thg))
+}
+
 /// One frame of the follower `f` after its master (the player). `occupied`: the map's occupied cells (each
 /// SEAL's cell); `rand`: the game's one stream.
 #[allow(clippy::too_many_arguments)]
@@ -632,6 +676,7 @@ pub fn frame(
     rand: &mut dyn FnMut() -> i32,
     dt: f32,
     ctl_look: Option<(&mut crate::goal::Look, &crate::goal::LookConsts)>,
+    mut ctl_goal: Option<CtlGoal<'_>>,
 ) -> Result<Out, String> {
     // lane aigoto2: CheckMaster's flag 8 -- a Navy SEAL behind an AI master asks ClosingIn(m_master) (not written);
     // anyone else clears it (SetFlag(8, false)), as behind the player
@@ -711,9 +756,16 @@ pub fn frame(
             Some(_) => {}
         }
     }
+    if f.goal.is_some() && ctl_goal.as_ref().is_some_and(|g| g.goal.pos_valid || g.goal.dir_valid) {
+        return Err("the follow's CreepTick: the controller's goal (ScanTick's SetGoalDir(1)) and the hide point at once (one m_goal in the game: not merged here)".into());
+    }
     if alert_r {
         match f.goal {
-            None => f.thr = [0.0; 4],
+            None => {
+                if let Some(g) = creep_ctl(c, f, ctl_goal.as_mut(), body, dt) {
+                    goal = g;
+                }
+            }
             Some((gp, tol)) => {
                 let o = crate::ai::creep(c.ai, &creep_in(f, gp, tol, false), dt);
                 if let Some(g) = o.goal {
@@ -728,8 +780,14 @@ pub fn frame(
         // func_005FAE70's creep: CreepTick(dT, m_goal_pos_valid && MasterSees(f, ai, false))
         match f.goal {
             None => {
-                // CSealCtrlAi::CreepTick with no goal: StopThrottles(false)
-                f.thr = [0.0; 4];
+                // CSealCtrlAi::CreepTick on the controller's goal (none valid: StopThrottles(false)); a goal point there
+                // is walked when the master sees (func_0056A130's line walk on m_goal: not written here)
+                if ctl_goal.as_ref().is_some_and(|g| g.goal.pos_valid) {
+                    return Err("the follow's creep (m_7c): a controller goal point (CreepTick's line walk when MasterSees) not written".into());
+                }
+                if let Some(g) = creep_ctl(c, f, ctl_goal.as_mut(), body, dt) {
+                    goal = g;
+                }
             }
             Some((gp, tol)) => {
                 // MasterSees: an AI master answers true (its tests are the player's)
@@ -861,7 +919,11 @@ pub fn frame(
                 f.st.m6c |= 2;
                 hide = true;
                 match f.goal {
-                    None => f.thr = [0.0; 4],
+                    None => {
+                        if let Some(g) = creep_ctl(c, f, ctl_goal.as_mut(), body, dt) {
+                            goal = g;
+                        }
+                    }
                     Some((gp, tol)) => {
                         let o = crate::ai::creep(c.ai, &creep_in(f, gp, tol, false), dt);
                         if let Some(g) = o.goal {
@@ -874,8 +936,11 @@ pub fn frame(
             }
         }
     } else {
-        // CreepTick(dT, false) with no goal: StopThrottles (crate::follow::creep_stops)
-        f.thr = [0.0; 4];
+        // CreepTick(dT, false): (lane ai1) on the controller's goal -- Road2 behind Road1 turns to ScanTick's
+        // SetGoalDir(1) the frame after the follow's push (cb-shoot-3 frame 35: thg[2] 2); none valid, StopThrottles
+        if let Some(g) = creep_ctl(c, f, ctl_goal.as_mut(), body, dt) {
+            goal = g;
+        }
     }
     f.thg = goal;
     // SetDoAiMapCollide(hide): the body's AI-map collision (not modelled by the body: said) -- the dispatch's, after
@@ -921,7 +986,11 @@ pub fn frame(
                 f.m280 = 0.25 + (1.2 - 0.25) * r;
                 f.asked = s;
             }
-            f.thr = [0.0; 4];
+            // (lane ai1) CreepTick(dT, false) on the controller's goal: none valid, StopThrottles(false); else the
+            // throttle goals set (the throttles kept: the body ticks on them -- Road2's turn at its follow's start)
+            if let Some(g) = creep_ctl(c, f, ctl_goal.as_mut(), body, dt) {
+                f.thg = g;
+            }
         }
         followtick::Front::PointMode => return Err("the point-out's look not written".into()),
         followtick::Front::Goal { close, near, in_path } => {
