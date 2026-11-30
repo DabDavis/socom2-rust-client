@@ -1158,12 +1158,6 @@ impl Scene {
                 p.step_with(pad, 0.0, w, &self.engine.assets, effects, &mut hook);
             }
         }
-        // (lane snd6) the mission's sound after the walk: the cameras', CSnd::PostTick, a film's
-        if walked
-            && let (Some(ms), Some(mz)) = (self.msound.as_mut(), self.mz.as_mut())
-        {
-            ms.after_walk(mz, p.cam.as_ref().map(|c| &c.0), dt);
-        }
         if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
             if cb.player_health().is_some_and(|o| o.ffc != h.ffc) {
                 eprintln!("[play] tick {}: a landing's damage at speed {} (HandleFallingDamage): {:?} health {} alive {}", p.ticks, p.player.body.fall.speed, h.ffc, h.health, h.alive);
@@ -1487,6 +1481,13 @@ impl Scene {
         // (the camera the next walk reads: this frame's)
         if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
             m.last_cam = Some(cam);
+        }
+        // (lane snd6) the mission's sound for the frame: the cameras' PlayCamera, CSnd::PostTick (the listener this
+        // frame's world camera), the walk's late calls, CleanupCamera's, a film's
+        if walked
+            && let (Some(ms), Some(mz)) = (self.msound.as_mut(), self.mz.as_mut())
+        {
+            ms.after_walk(mz, cam, p.cam.as_ref().map(|c| &c.0), dt);
         }
         // (lane ai12) AI12_CAM=1: a DEBUG view, not the game's -- from above and behind the player, looking at the
         // middle of the player and the followers (the walk still reads the game's camera, above); AI12_CAM_UP and

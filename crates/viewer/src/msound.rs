@@ -31,6 +31,7 @@ pub struct MissionSound {
     /// The jukebox's voices (its own: `None`) as this side's instances.
     jb: std::collections::HashMap<Option<(usize, usize, usize)>, usize>,
     pub frame: usize,
+    prev_cam: Option<[f32; 16]>,
     /// The first difference already said (frames compared so far).
     said: bool,
 }
@@ -127,7 +128,7 @@ impl MissionSound {
         eprintln!("[msnd] mission.rdr {}: reverbs indoor {:?} outdoor {:?}", mission.is_some(), s.game.reverbs_in, s.game.reverbs_out);
         mz.sound = Some(Box::new(s));
         eprintln!("[msnd] the mission's sound ({}): elevation {elevation:?}", if port.is_some() { "held to VIEW_SND_PORT, the stand-in server" } else { "the live server" });
-        Some(MissionSound { port, start, audio, elevation, films: 0, cams: 0, cleanups: 0, cam_vol: None, jb: Default::default(), frame: 0, said: false })
+        Some(MissionSound { port, start, audio, elevation, films: 0, cams: 0, cleanups: 0, cam_vol: None, jb: Default::default(), frame: 0, prev_cam: None, said: false })
     }
 
     /// The record frame `k` begins: the calls made from here are its.
@@ -143,20 +144,11 @@ impl MissionSound {
     /// (UIPlayMPEG's cinematic state: CCinematicState::Init's PauseAllSounds and WaitForCDRead, the
     /// film's movie sound opened and closed -- the port's film ends at once -- and its exit's
     /// ResumeAllSounds).
-    pub fn after_walk(&mut self, mz: &mut client::mzanim::Mission, cam: Option<&sim::camera::Camera>, dt: f32) {
+    pub fn after_walk(&mut self, mz: &mut client::mzanim::Mission, listener: [f32; 16], cam: Option<&sim::camera::Camera>, dt: f32) {
         let Some(mut s) = mz.sound.take() else { return };
         let g = &mut s.game;
         // the mission cameras
         if let Some(f) = mz.film.as_ref() {
-            while self.cleanups < f.cleanups {
-                self.cleanups += 1;
-                // CleanupCamera: the music volume put back, the jukebox's music (its events), the
-                // dialogue voices continued
-                if let Some(v) = self.cam_vol.take() {
-                    g.set_master_volume(1, v);
-                }
-                g.resume_mode(snd::game::MODE_DIALOG);
-            }
             while self.cams < f.played.len() {
                 self.cams += 1;
                 // PlayCamera: EndGroupVolTemp, the music volume kept (768 at most), the camera's music
@@ -171,11 +163,9 @@ impl MissionSound {
             }
         }
         // CSnd::PostTick
+        let listener = if std::env::var_os("MSND_CAMLAG").is_some() { self.prev_cam.replace(listener).unwrap_or(listener) } else { listener };
         let world = snd::game::World {
-            listener: cam.map(|c| {
-                let m = c.matrix;
-                std::array::from_fn(|r| std::array::from_fn(|k| m[r * 4 + k]))
-            }),
+            listener: Some(std::array::from_fn(|r| std::array::from_fn(|k| listener[r * 4 + k]))),
             room: cam.map_or(0, |c| c.above_flag27 as i32),
             inside: cam.is_some_and(|c| c.inside) || mz.player_inside,
             elevation: self.elevation,
@@ -220,6 +210,16 @@ impl MissionSound {
                 ui::sound::Late::Zanim { a, pc, place } => s.zanim_sound_placed(&mut mz.z, a, pc, Some(place)),
                 ui::sound::Late::Ai { task, name, at, id, sitrep, flat } => s.ai_sound(task, &name, at, id, sitrep, flat),
             }
+        }
+        // HudTick's CleanupCamera (after the frame's tasks): the music volume put back, the jukebox's
+        // music (its events), the dialogue voices continued
+        let cleanups = mz.film.as_ref().map_or(0, |f| f.cleanups);
+        while self.cleanups < cleanups {
+            self.cleanups += 1;
+            if let Some(v) = self.cam_vol.take() {
+                s.game.set_master_volume(1, v);
+            }
+            s.game.resume_mode(snd::game::MODE_DIALOG);
         }
         // a film the walk pushed
         let films = mz.mpeg.as_ref().map_or(0, |m| m.films.len());

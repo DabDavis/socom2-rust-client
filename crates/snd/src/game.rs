@@ -228,6 +228,11 @@ pub struct Game {
     pub headset: Headset,
     /// (lane snd6) The vocal queue (`data_0048DEE0`, CSndVocalQueue over CSndQueue).
     pub vocal: VocalQueue,
+    /// (lane snd6) 989snd.c's `gCaching` (snd_StartCaching: PlaySound3D's, CSndInstance::PostTick's) and the
+    /// play commands' callbacks it holds back -- the voice's handle written when the cache is sent and
+    /// flushed at the end of CSndInstance::PostTick (the port's IOP answers at once).
+    pub caching: bool,
+    held_handles: Vec<(usize, i32)>,
 }
 
 /// (lane snd6) `Headset` as the offline game drives it (DisconnectedTick: no device is ever found,
@@ -378,6 +383,8 @@ impl Game {
             room_out: -1,
             headset: Headset::default(),
             vocal: VocalQueue { id: -1, ..Default::default() },
+            caching: false,
+            held_handles: Vec::new(),
         }
     }
 
@@ -711,7 +718,7 @@ impl Game {
         }
         let b = self.banks[snd.bank as usize].handle;
         let h = self.send(17, &[b, snd.id, v as u32, pan as u32, pitch as u32, 0]);
-        self.insts[i].handle = h as u32;
+        self.callback_handle(i, h);
         Some(i)
     }
 
@@ -788,6 +795,7 @@ impl Game {
         if snd.oneshot && iv == 0 {
             return None;
         }
+        self.caching = true;
         if snd.mode == MODE_DIALOG {
             self.remove(entity, true, true, false);
         }
@@ -830,7 +838,7 @@ impl Game {
         }
         let b = self.banks[snd.bank as usize].handle;
         let h = self.send(17, &[b, snd.id, v as u32, ipan as u32, pitch as u32, 0]);
-        self.insts[i].handle = h as u32;
+        self.callback_handle(i, h);
         if snd.ambient {
             self.position_add(i);
             return None;
@@ -910,7 +918,7 @@ impl Game {
             flags,
         ];
         let h = self.send(44, &words);
-        self.insts[inst].handle = h as u32;
+        self.callback_handle(inst, h);
         true
     }
 
@@ -1247,6 +1255,22 @@ impl Game {
             if let Some(k) = self.ilist.iter().position(|&j| j == i) {
                 self.ilist.remove(k);
             }
+        }
+        // snd_SendCache, then snd_FlushSoundCommands: the held callbacks
+        self.caching = false;
+        for (i, h) in std::mem::take(&mut self.held_handles) {
+            self.insts[i].handle = h as u32;
+        }
+    }
+
+    /// A play command's callback (CSndInstance::PlaySoundCallback): the voice's handle, held back
+    /// while the commands are cached.
+    fn callback_handle(&mut self, i: usize, h: i32) {
+        if self.caching {
+            self.insts[i].handle = PENDING;
+            self.held_handles.push((i, h));
+        } else {
+            self.insts[i].handle = h as u32;
         }
     }
 
