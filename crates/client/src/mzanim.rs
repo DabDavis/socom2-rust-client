@@ -2634,10 +2634,6 @@ impl Host for MHost<'_> {
         if self.sound.is_some() {
             let place = ui::sound::zanim_sound_place(z, self, a, pc);
             let late = self.task_prio.is_some_and(|p| p >= SOUND_POST_TICK);
-            if std::env::var_os("MSND_DBG").is_some() {
-                let b = &z.anims[a].seq;
-                eprintln!("[msnd-dbg] SOUND {:?} pc {pc} flags {:#x} name {:?} place {place:?} prio {:?}", z.anim_name(a).map(String::from_utf8_lossy), u16::from_le_bytes([b[pc + 4], b[pc + 5]]), z.name(a, b[pc + 6] as usize).map(String::from_utf8_lossy), self.task_prio);
-            }
             if let Some(s) = self.sound.as_deref_mut() {
                 if late {
                     s.late.push(ui::sound::Late::Zanim { a, pc, place });

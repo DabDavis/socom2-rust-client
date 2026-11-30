@@ -180,9 +180,6 @@ impl MissionSound {
             inside: cam.is_some_and(|c| c.inside) || mz.player_inside,
             elevation: self.elevation,
         };
-        if std::env::var_os("MSND_DBG").is_some() {
-            eprintln!("[msnd-dbg] frame {} world {:?}", self.frame, world);
-        }
         let events = mz.jukebox.as_mut().map(|j| j.drain_events()).unwrap_or_default();
         let jb = &mut self.jb;
         g.post_tick_world(dt, &world, &mut |g| {
@@ -221,7 +218,7 @@ impl MissionSound {
         for l in std::mem::take(&mut s.late) {
             match l {
                 ui::sound::Late::Zanim { a, pc, place } => s.zanim_sound_placed(&mut mz.z, a, pc, Some(place)),
-                ui::sound::Late::Ai { name, at, id, sitrep, flat } => s.ai_sound(&name, at, id, sitrep, flat),
+                ui::sound::Late::Ai { task, name, at, id, sitrep, flat } => s.ai_sound(task, &name, at, id, sitrep, flat),
             }
         }
         // a film the walk pushed
@@ -281,6 +278,11 @@ impl MissionSound {
                 let _ = writeln!(t, "[msnd]   {j:5} port {:?}", port.get(j).map(|(f, r)| (f, r)));
                 let _ = writeln!(t, "[msnd]   {j:5} rust {:?}", ours.get(j));
             }
+        }
+        // MSND_DUMP=path: ours, a line a call (frame, command, words, result)
+        if last && let Some(path) = std::env::var_os("MSND_DUMP") {
+            let text: String = ours.iter().map(|(f, r)| format!("{f} {:?}\n", kk(r))).collect();
+            let _ = std::fs::write(path, text);
         }
         // frame by frame: each frame's calls in order (their longest common run), the frames equal whole
         if last {

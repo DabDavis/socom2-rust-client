@@ -30,13 +30,15 @@ pub enum Late {
     /// zAnimSoundTick: the anim, the command, its place
     Zanim { a: usize, pc: usize, place: Option<[f32; 3]> },
     /// CTSound's play: the name, the place, the id, sitrep, flat
-    Ai { name: Vec<u8>, at: Option<[f32; 3]>, id: u32, sitrep: bool, flat: bool },
+    Ai { task: (usize, usize), name: Vec<u8>, at: Option<[f32; 3]>, id: u32, sitrep: bool, flat: bool },
 }
 
 pub struct Sounds {
     pub game: Game,
     /// (lane snd6) the walk's calls due after PostTick
     pub late: Vec<Late>,
+    /// (lane snd6) CTSound's `m_inst` by its command (the anim, the command's offset)
+    pub task_insts: HashMap<(usize, usize), usize>,
     refs: HashMap<(Vec<u8>, usize), Ref>,
     /// The menu state's TtySoundString, BackSoundString and SELECTION (uisounds.rdr).
     pub tty: Option<Vec<u8>>,
@@ -67,6 +69,7 @@ impl Sounds {
         Sounds {
             game,
             late: Vec::new(),
+            task_insts: HashMap::new(),
             refs: HashMap::new(),
             tty: ui_string(ui.as_ref(), b"TELETYPE"),
             back: ui_string(ui.as_ref(), b"BACK"),
@@ -387,23 +390,42 @@ impl Sounds {
     /// (lane snd6) CTSound::Tick's play (seal_tasks.cpp): the sound by name -- sitrep makes its mode
     /// 2 -- played flat (broadcast, or the player's) as PlaySound(0, id), else at the SEAL's place as
     /// PlaySound3D(pos, 1, 0, 0, id); the headset's queue (a sound with HQ or VQ) refused.
-    pub fn ai_sound(&mut self, name: &[u8], at: Option<[f32; 3]>, id: u32, sitrep: bool, flat: bool) {
+    pub fn ai_sound(&mut self, task: (usize, usize), name: &[u8], at: Option<[f32; 3]>, id: u32, sitrep: bool, flat: bool) {
         let Some(s) = self.game.by_name(name) else { return };
         if sitrep {
             self.game.sounds[s].mode = 2;
         }
         let snd = &self.game.sounds[s];
         let queued = snd.hq || snd.vq;
-        match (flat, at) {
-            (false, Some(p)) if queued => self.game.vocal_add(s, id, Some(p), 30.0, 1.0),
-            (false, Some(p)) => {
-                self.game.play_3d(s, p, 1.0, 0, None, id);
+        let inst = match (flat, at) {
+            (false, Some(p)) if queued => {
+                self.game.vocal_add(s, id, Some(p), 30.0, 1.0);
+                None
             }
+            (false, Some(p)) => self.game.play_3d(s, p, 1.0, 0, None, id),
             // the broadcast with no SEAL plays as PlaySound(0, 0), never queued
-            (true, Some(_)) if queued => self.game.vocal_add(s, id, None, 30.0, 1.0),
-            _ => {
-                self.game.play(s, 1.0, -1, 0, None, id);
+            (true, Some(_)) if queued => {
+                self.game.vocal_add(s, id, None, 30.0, 1.0);
+                None
             }
+            _ => self.game.play(s, 1.0, -1, 0, None, id),
+        };
+        match inst {
+            Some(i) => {
+                self.task_insts.insert(task, i);
+            }
+            None => {
+                self.task_insts.remove(&task);
+            }
+        }
+    }
+
+    /// (lane snd6) CTSound::Begin (`end` false: `m_inst` forgotten) and End (true: its voice let finish).
+    pub fn ai_sound_end(&mut self, task: (usize, usize), end: bool) {
+        if let Some(i) = self.task_insts.remove(&task)
+            && end
+        {
+            self.game.terminate_on_finish(i);
         }
     }
 }
