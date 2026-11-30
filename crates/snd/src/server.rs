@@ -238,6 +238,28 @@ impl<D: Disc> Server<D> {
         self.started
     }
 
+    /// The voices sounding now, with their SPU2 start address, pitch and the stream or sound owning
+    /// them (for naming the voice behind a difference).
+    pub fn voices_on(&self) -> Vec<String> {
+        (0..NVOICE)
+            .filter(|&i| self.spu.voice_on(i / 24, i % 24))
+            .map(|i| {
+                let v = &self.voices[i];
+                let owner = match v.h {
+                    Some(h) => format!("sound {:#x} (bank {:#x} rec {:#x})", self.handlers[h].handle,
+                        self.banks[self.handlers[h].bank].handle, self.handlers[h].rec),
+                    None => match self.streams.iter().find(|s| s.used && s.voice[..s.nch].contains(&i)) {
+                        Some(s) => format!("stream {:#x} at sector {}", s.handle, s.lsn),
+                        None => "none".into(),
+                    },
+                };
+                format!("voice {i}: ssa {:#x} nax {:#x} pitch {:#06x} group {} {owner}",
+                    self.spu.get_addr(i / 24, i % 24, Addr::Ssa), self.spu.get_addr(i / 24, i % 24, Addr::Nax),
+                    self.spu.get_param(i / 24, i % 24, Param::Pitch), v.group)
+            })
+            .collect()
+    }
+
     /// The samples mixed so far.
     pub fn mixed(&self) -> u64 {
         self.mixed

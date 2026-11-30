@@ -62,6 +62,14 @@ fn replay_equals_port_wav() {
     }
     if let Some(i) = first {
         let field = (i as u64 * 60000 / (48000 * 1001)) as u32;
+        // the voices sounding there: the replay again, up to the field's mix
+        let cut = recs.iter().position(|r| matches!(r, snd::trace::Rec::Mix { field: f } if *f > field + 1)).unwrap_or(recs.len());
+        let mut again = snd::Server::new(iso::Iso::open(&iso_path).unwrap());
+        snd::replay(&mut again, &recs[..cut]).unwrap();
+        again.mix_to(snd::trace::field_sample(field + 1), &mut Vec::new());
+        for v in again.voices_on() {
+            eprintln!("  the voices sounding at field {}'s end: {v}", field + 1);
+        }
         panic!(
             "first difference at frame {i} (field {field}): replay {:?}, port {:?}",
             &out.samples[2 * i..2 * i + 2],
