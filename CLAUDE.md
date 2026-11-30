@@ -576,6 +576,12 @@ that cannot fail will lie).
     polygons overlap (M51's rock); group by an exact interior-overlap test.
   - **Never grow a whole-buffer per-draw cost**: the main colour buffer is a texture source too (the post effect),
     so per-draw block marking went 3 -> 12 ms; `render::Track` logs rectangles and answers per block lazily.
+  - **A skipped launch leaves VU1's registers as they were**: what later launches read must be written back by hand
+    -- qw 39.w (114/116) and vi08 (the line clipper's first plane test reads the launch's ENTRY vi08: tag 6 leaves
+    1, the triangle clipper 76/40 by where the last polygon emptied). A new handler on the native path: list what
+    it leaves that a later launch reads.
+  - **The VU1-held checks need VU1 to run**: the viewer keeps the native renderer off under NATIVE_VERTEX_CHECK /
+    NATIVE_STATE_CHECK (with it on they silently compared against no kicks).
 
 ## The GS (`crates/gs`, `crates/render`)
 

@@ -762,6 +762,17 @@ the back-face test and 39.w on the CPU; a shared `Arc` of words sent once a flus
 `--play` 43.4 -> 46.8 fps** (interleaved with master's build), GS thread 16.9 -> 15.3 ms; left there: the native
 draws' per-draw setup (~550 a frame, 3 ms), the flushes' submit (~3 ms), kicks 2.9 ms, merges 1 ms.
 
+**Lane lines: every geometry batch without VU1.** The line batches (`[72, 4, (12, 20, 88, 28, 44), 78]`, 1,266 of
+the disc's 43,068) run on the CPU path (`native::vertex::launch_lines`: the line clipper with its stale-vi08 plane
+tests, the pair commands, 44's kicks) and, under the native renderer, their kicks go to the GS, which draws lines.
+`NATIVE_VERTEX_CHECK` on the 33 maps: 43,068 / 43,068 batches equal, nothing refused. vi08 crosses launches (the
+line clipper's first plane reads the launch's entry value), so every native launch leaves it as VU1 would (tag 6:
+1; the clip path: 76 or 40 by where the last clipped polygon emptied; a line batch: its clipper's last); the control
+without the write-back changed no picture measured. The viewer keeps the native renderer off under
+`NATIVE_VERTEX_CHECK` / `NATIVE_STATE_CHECK` (they compare with VU1's own run: since r1's default they compared
+against none). Gates: recsuite 9/9, identity.sh 103/103 (exact and NATIVE_VTX), NATIVE_VTX pictures byte-identical
+on 34 maps and M51 `--play`, image.rs, threaded.rs, SOCOM_GPU_VERIFY 2,502/0.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
