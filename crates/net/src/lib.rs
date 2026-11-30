@@ -7,6 +7,8 @@
 //! - [`voice`]: the voice library's group messages (its own endpoint, shared slot 1);
 //! - [`dme`]: DME's records (row 0 its own, row 2 the application's), object updates by [`schema`];
 //! - [`app`]: the game's application messages (Hit, Push Blend, the pickups, Game Signal ...) and the LAN lobby's.
+//! - [`send`]: the send side -- one console's outgoing datagrams generated from what its game handed the network and
+//!   what came in (the schedules, RT's ring and acks, the pings, the key exchange's answers, the seal).
 //!
 //! Bytes a sender never writes (struct padding, uninitialised members, the Hit's top three bits) are carried as
 //! [`wire::Pad`] and counted by `opaque()`; a datagram whose bytes are all named fields has `opaque() == 0`.
@@ -20,6 +22,7 @@ pub mod p2p;
 pub mod record;
 pub mod rt;
 pub mod schema;
+pub mod send;
 pub mod voice;
 pub mod wire;
 

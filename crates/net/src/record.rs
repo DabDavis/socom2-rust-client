@@ -9,7 +9,7 @@ pub enum Dir {
     In,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub field: u32,
     pub dir: Dir,
@@ -66,4 +66,84 @@ pub fn encrypt(line: &str) -> Option<Encrypt> {
     let plain = hex(rest.trim_end())?;
     let (field, client) = (field.parse().ok()?, client.parse().ok()?);
     (plain.len() == n.parse::<usize>().ok()?).then_some(Encrypt { field, client, plain })
+}
+
+/// What the game handed DME and RT, and when RT's socket ran: the `[net]` lines the send side is generated from
+/// (lane netsend; platform/net_trace.c names each).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// `field out OBJ class C n N HEX`: `func_0061A488`'s object update at its send -- each field due and changed,
+    /// its id then its bytes (the record's body after the class, count and index).
+    FieldOut { field: u32, index: u16, class: u8, n: u8, pairs: Vec<u8> },
+    /// `msg out NAME type T class C conn K to TO now|queued SIZE HEX`: `CZNetwork::zNetSendApplicationMessage`.
+    MsgOut { field: u32, ty: u8, class: u8, to: i32, now: bool, data: Vec<u8> },
+    /// `time net N`: DME's `NetGetTime` as `zNetUpdate` reads it last (`CurrentNetTime`, ms).
+    TimeNet { field: u32, time: u32 },
+    /// `call sceBInetRecvFrom(...) -> N`: RT took one datagram off the socket (N bytes; 0 none).
+    Recv { field: u32, n: usize },
+    /// `call rt_comm_send_to(ADDR:PORT, N bytes)`: RT put one datagram on the wire.
+    Send { field: u32, dst: String, n: usize },
+    /// A datagram as it left or reached the instance (`out` / `in`).
+    Datagram(Line),
+}
+
+impl Event {
+    pub fn field(&self) -> u32 {
+        match self {
+            Event::FieldOut { field, .. }
+            | Event::MsgOut { field, .. }
+            | Event::TimeNet { field, .. }
+            | Event::Recv { field, .. }
+            | Event::Send { field, .. } => *field,
+            Event::Datagram(l) => l.field,
+        }
+    }
+}
+
+/// One `[net]` line as an [`Event`], or `None` for any other.
+pub fn event(line: &str) -> Option<Event> {
+    if let Some(l) = datagram(line) {
+        return Some(Event::Datagram(l));
+    }
+    let rest = line.strip_prefix("[net] ")?;
+    let (field, rest) = rest.split_once(' ')?;
+    let field: u32 = field.parse().ok()?;
+    if let Some(r) = rest.strip_prefix("field out ") {
+        let w: Vec<&str> = r.split(' ').collect();
+        if w.len() != 6 || w[1] != "class" || w[3] != "n" {
+            return None;
+        }
+        return Some(Event::FieldOut {
+            field,
+            index: w[0].parse::<i32>().ok()? as u16,
+            class: w[2].parse().ok()?,
+            n: w[4].parse().ok()?,
+            pairs: hex(w[5])?,
+        });
+    }
+    if let Some(r) = rest.strip_prefix("msg out ") {
+        // the name may hold spaces: read from " type " on
+        let (_, r) = r.split_once(" type ")?;
+        let w: Vec<&str> = r.split(' ').collect();
+        if w.len() < 9 || w[1] != "class" || w[3] != "conn" || w[5] != "to" {
+            return None;
+        }
+        let size: usize = w[8].parse().ok()?;
+        let data = if size > 0 { hex(w.get(9)?)? } else { Vec::new() };
+        let (ty, class, to) = (w[0].parse().ok()?, w[2].parse::<i32>().ok()? as u8, w[6].parse().ok()?);
+        return (data.len() == size).then_some(Event::MsgOut { field, ty, class, to, now: w[7] == "now", data });
+    }
+    if let Some(r) = rest.strip_prefix("time net ") {
+        return Some(Event::TimeNet { field, time: r.split(' ').next()?.parse::<i64>().ok()? as u32 });
+    }
+    if let Some(r) = rest.strip_prefix("call sceBInetRecvFrom(") {
+        let (_, r) = r.split_once(") -> ")?;
+        return Some(Event::Recv { field, n: r.split(' ').next()?.parse().ok()? });
+    }
+    if let Some(r) = rest.strip_prefix("call rt_comm_send_to(") {
+        let (dst, r) = r.split_once(", ")?;
+        let (n, _) = r.split_once(" bytes)")?;
+        return Some(Event::Send { field, dst: dst.into(), n: n.parse().ok()? });
+    }
+    None
 }
