@@ -6,9 +6,8 @@
 //! port record's -- the record-driven comparison with the port's `PLAT_SND_WAV` is
 //! `cargo run -p ui --example fe_snd` (`ui/tests/snd_fe.rs`).
 //!
-//! After DEPLOY the mission's start is sent (`Sounds::mission_start`) and the mix runs on; the
-//! mission's own sounds (CSnd::Play from the simulation, the jukebox's streams, the ambient
-//! positions) are not wired yet.
+//! After DEPLOY the mission's start is sent (`Sounds::mission_start`) and the mix runs on. In
+//! `--play` the mission's own sounds are `crate::msound`'s (lane snd6).
 use std::sync::{Arc, Mutex};
 
 pub struct Audio {
