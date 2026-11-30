@@ -163,7 +163,11 @@ impl MissionSound {
             }
         }
         // CSnd::PostTick
-        let listener = if std::env::var_os("MSND_CAMLAG").is_some() { self.prev_cam.replace(listener).unwrap_or(listener) } else { listener };
+        // the camera node as PostTick (11.0) reads it: a film's camera as the walk (3.0) placed it this frame, else
+        // the world camera's last tick (the frame before's: CAppCamera's tick comes after the sound's)
+        let film = mz.film.as_ref().is_some_and(|f| !f.dynamics);
+        let prev = self.prev_cam.replace(listener);
+        let listener = if film { listener } else { prev.unwrap_or(listener) };
         let world = snd::game::World {
             listener: Some(std::array::from_fn(|r| std::array::from_fn(|k| listener[r * 4 + k]))),
             room: cam.map_or(0, |c| c.above_flag27 as i32),
