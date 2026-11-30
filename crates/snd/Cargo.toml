@@ -1,0 +1,9 @@
+[package]
+name = "snd"
+description = "989SND's server and the SPU2 voice model, held to the port's PLAT_SND_WAV on its PLAT_SND_TRACE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iso = { workspace = true }
