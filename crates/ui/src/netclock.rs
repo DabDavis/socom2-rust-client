@@ -30,13 +30,14 @@ pub struct Ev {
     pub sends: Vec<(i64, u8, u32, bool, u8)>,
     /// (lane n16) The record's datagrams carrying DME's and rt_p2p's own records (not pings, field updates or
     /// application messages): the clock at the send, RT's type, the records queued before tNow (DME's answers at
-    /// rt_p2p's poll) and after (the object pass's full updates).
-    pub own: Vec<(i64, u8, u32, u32)>,
-    /// (lane n16) DME's own records queued in this update (by [`own_queues`]): RT's type, before tNow.
-    pub own_q: Vec<(u8, bool)>,
+    /// rt_p2p's poll) and after (the object pass's full updates); (lane n18) each one's payload length, in order.
+    pub own: Vec<(i64, u8, Vec<usize>, Vec<usize>)>,
+    /// (lane n16) DME's own records queued in this update (by [`own_queues`]): RT's type, before tNow, (lane n18) the
+    /// payload's length (RT joins by it: `nMaxPacket`, [`net::rtconn::MAX_PACKET`]).
+    pub own_q: Vec<(u8, bool, usize)>,
     /// (lane n17) The datagrams of DME's own records queued in this update and sent in a later one (RT's type): a
-    /// taken update leaves them in the ring unsent.
-    pub own_later: Vec<u8>,
+    /// taken update leaves them in the ring unsent; (lane n18) with their payload's length.
+    pub own_later: Vec<(u8, usize)>,
     /// (lane n16) The object pass's payloads (`field out`): RT's type and length.
     pub post: Vec<(u8, usize)>,
     /// (lane n16) Application messages (`msg out`) in the interval.
@@ -72,25 +73,28 @@ pub fn rd_of(b: &[u8]) -> Rd {
 /// boot's gap).
 pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
     let mut sess = key.map(|k| net::rt::Session::new(k.clone()));
-    let mut kinds: VecDeque<(u8, u32, u32)> = VecDeque::new();
+    let mut kinds: VecDeque<(u8, Vec<usize>, Vec<usize>)> = VecDeque::new();
     // (lane n16) the out datagrams' kinds first (an `out` line prints a field after its send's `call` line)
     for d in log.lines().filter_map(net::record::datagram) {
             // (lane n16) what DME put in it (decoded with the key)
         if d.dir == net::record::Dir::Out {
-            let mut k = (0u8, 0u32, 0u32);
+            let mut k = (0u8, Vec::new(), Vec::new());
             if let Some(Ok(g)) = sess.as_mut().map(|s| s.decode(d.peer(), &d.bytes)) {
                 match &g.body {
                     net::rt::Body::Dme(recs) => {
                         for r in recs {
+                            // (lane n18) the record's bytes: what DME hands func_0063E928
+                            let mut w = Vec::new();
+                            let n = net::dme::write(std::slice::from_ref(r), &mut w).map(|_| w.len()).unwrap_or(0);
                             match r {
                                 net::dme::Record::Dme(net::dme::Dme::Ping(p)) => k.0 = if p.request != 0 { 1 } else { 2 },
-                                net::dme::Record::Dme(net::dme::Dme::FullUpdate(_)) => k.2 += 1,
+                                net::dme::Record::Dme(net::dme::Dme::FullUpdate(_)) => k.2.push(n),
                                 net::dme::Record::Dme(net::dme::Dme::FieldUpdate(_)) | net::dme::Record::App(_) => {}
-                                _ => k.1 += 1,
+                                _ => k.1.push(n),
                             }
                         }
                     }
-                    net::rt::Body::P2p(_) => k.1 += 1,
+                    net::rt::Body::P2p(_) => k.1.push(u16::from_le_bytes([d.bytes[2], d.bytes[3]]) as usize),
                     _ => {}
                 }
             }
@@ -148,7 +152,7 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                     // the key exchange's datagram (`0x408000`: 64 bytes, the shared byte's top bit): 3
                     let kind = if b.len() == 80 && b[1] & 0x80 != 0 { 3 } else { k.0 };
                     e.sends.push((ns, b[0], u32::from_le_bytes(b[8..12].try_into().unwrap()), true, kind));
-                    if k.1 + k.2 > 0 {
+                    if !k.1.is_empty() || !k.2.is_empty() {
                         e.own.push((ns, b[0] & 7, k.1, k.2));
                     }
                 }
@@ -200,15 +204,15 @@ pub fn own_queues(ev: &mut [Ev], census: &[Interval]) {
             // a full update sent before its update's tNow was queued by an earlier update's object pass
             let early = census.get(u).and_then(|c| c.tnow_ns).is_some_and(|t| ns < t);
             let qp = if early && u > 0 { read_before(ev, u - 1, ns) } else { q };
-            for _ in 0..pre {
-                ev[q].own_q.push((ty, true));
+            for &n in &pre {
+                ev[q].own_q.push((ty, true, n));
             }
-            for _ in 0..post {
-                ev[qp].own_q.push((ty, false));
+            for &n in &post {
+                ev[qp].own_q.push((ty, false, n));
             }
-            let at = if pre > 0 { q } else { qp };
+            let at = if !pre.is_empty() { q } else { qp };
             if at < u {
-                ev[at].own_later.push(ty);
+                ev[at].own_later.push((ty, pre.iter().chain(&post).sum()));
             }
         }
     }
@@ -431,8 +435,8 @@ impl Driver {
                 if c.conn_rt.is_some() && self.dme_up && !burst && iv.spins == 0 && e.msgs == 0 && other.iter().all(|(k, _)| soft(k)) {
                     let mut c2 = c.clone();
                     let mut post = e.post.clone();
-                    post.extend(e.own_q.iter().filter(|x| !x.1).map(|x| (x.0, 0)));
-                    let dispatch = e.own_q.iter().filter(|x| x.1).map(|x| (x.0, 0)).collect();
+                    post.extend(e.own_q.iter().filter(|x| !x.1).map(|x| (x.0, x.2)));
+                    let dispatch = e.own_q.iter().filter(|x| x.1).map(|x| (x.0, x.2)).collect();
                     let u = ConnUpdate { reads: e.rd.clone(), unc_sends: b.sends, post, pings: 0, dispatch };
                     let b2 = Between { sends: 0, ..b.clone() };
                     let (nt, mut round) = (self.nt.clone(), self.ping_round);
@@ -537,7 +541,7 @@ impl Driver {
                     }
                     // (lane n17) what DME queued here and the record sends later stays in the ring
                     if let Some(k) = c.conn_rt.as_mut() {
-                        for &ty in &e.own_later {
+                        for &(ty, len) in &e.own_later {
                             let ty = ty | 0x40;
                             let seq = if ty & 4 != 0 {
                                 let s = k.next_seq;
@@ -552,7 +556,7 @@ impl Driver {
                             if k.await_seq == 0 && ty & 4 != 0 {
                                 k.await_seq = seq;
                             }
-                            k.ring.push(net::rtconn::RtMsg { ty, seq, len: 0, sends: 0, stamp: (0, 0) });
+                            k.ring.push(net::rtconn::RtMsg { ty, seq, len, sends: 0, stamp: (0, 0) });
                         }
                     }
                     st

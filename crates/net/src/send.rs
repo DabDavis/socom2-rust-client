@@ -71,8 +71,10 @@ use crate::rt::{self, Body, Session};
 use crate::schema;
 use std::collections::{BTreeMap, VecDeque};
 
-/// RT's largest datagram payload (`func_0063DD18`'s default, rt_udp.c:373).
-pub const MAX_PACKET: usize = 1438;
+/// The largest payload a queued datagram grows to: `pUdp->nMaxPacket`, (lane n18) 512 -- DME's `func_00616C98` opens rt_p2p
+/// with `field_08 = 512`, which rt_p2p hands rt_udp as `nMaxPacket` (rt_udp.c:373's 1438 is only the default for 0).
+/// The joiner's 7803 (144 + 498 bytes) goes as two datagrams by it; no datagram of the records is longer than 525.
+pub const MAX_PACKET: usize = 512;
 
 /// A field's broadcast schedule, the LAN set (fts_remote.cpp:516-526): `rate` ms of DME's net time between sends
 /// (strictly more: `pnSent + nInterval >= CurrentNetTime` holds it back), the change it needs (`None`: any; a
@@ -1176,13 +1178,17 @@ impl Sender {
             }
         }
         let pass = if full && cl.pass_due() { cl.object_pass(now) } else { Vec::new() };
-        // the game's calls came before this update's reads: queued ahead of the acks those reads queued
+        // the game's calls came before this update's reads: queued ahead of the acks those reads queued -- and
+        // (lane n18) so did the object pass that follows them (the update's after tNow: the host's 7798 queues the
+        // ClientUpdates, the game object and persona, then the blather in a datagram of its own -- 307 + 498 bytes
+        // are past `nMaxPacket` -- and 7800's reads queue their ack behind both). With 1438 the blather joined the
+        // calls' datagram and the order never showed.
         let c = self.conns.get_mut(peer).unwrap();
         let k = c.ring.iter().rposition(|q| !(q.ty == 0x20 && q.sent == 0)).map_or(0, |k| k + 1);
         let acks = c.ring.split_off(k);
         self.enqueue_gen(peer, made);
-        self.conns.get_mut(peer).unwrap().ring.extend(acks);
         self.enqueue_gen(peer, pass);
+        self.conns.get_mut(peer).unwrap().ring.extend(acks);
     }
 
     /// Held updates (made before the peer's first): those before the first this datagram carries are dropped (the

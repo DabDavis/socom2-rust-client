@@ -25,8 +25,10 @@ use crate::census::{Census, elapsed_ms};
 
 /// The flush gate: `pUdp->x3C` (`func_0063DD18`'s default, rt_udp.c:375).
 pub const FLUSH_MS: u32 = 30;
-/// The largest payload a queued datagram grows to (rt_udp.c:373).
-pub const MAX_PACKET: usize = 1438;
+/// The largest payload a queued datagram grows to: `pUdp->nMaxPacket`, (lane n18) 512 -- DME's `func_00616C98` opens rt_p2p
+/// with `field_08 = 512`, which rt_p2p hands rt_udp as `nMaxPacket` (rt_udp.c:373's 1438 is only the default for 0).
+/// The joiner's 7803 (144 + 498 bytes) goes as two datagrams by it; no datagram of the records is longer than 525.
+pub const MAX_PACKET: usize = 512;
 
 /// One message in a connection's send ring.
 #[derive(Clone, Debug, PartialEq)]
