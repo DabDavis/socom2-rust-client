@@ -17,9 +17,11 @@
 
 pub mod app;
 pub mod client;
+pub mod clock;
 pub mod crypt;
 pub mod dme;
 pub mod lobby;
+pub mod mt;
 pub mod p2p;
 pub mod record;
 pub mod recv;
