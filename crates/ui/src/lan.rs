@@ -58,6 +58,85 @@ pub struct Lan {
     pub games: Vec<(net_game::RoomGame, bool)>,
     /// What the front end handed the network, in order ([`LanSend`]): the caller's to send.
     pub sent: Vec<LanSend>,
+    /// (lane n8) `data_00441650`: CMission::Init's missionlist.rdr.
+    pub missions: MissionList,
+    /// (lane n8) `data_0044FE10.m_info` as `CZLANLobby::CreateGame` left it (the hosted game).
+    pub host: Option<HostGame>,
+    /// (lane n8) `theMission.m_pNetGame` (CMission::Init news it, its constructor Initializes it).
+    pub net_game: NetGame,
+    /// (lane n8) `theLobby.m_MissionSequence` and `m_curr_seq_idx` (SetMissionSequence).
+    pub mission_seq: Option<([u8; 32], u8)>,
+    /// (lane n8) `theNetwork.m_bJoined`, `m_bSessionMaster`.
+    pub joined: bool,
+    pub session_master: bool,
+    /// (lane n8) The personas.
+    pub personas: Personas,
+    /// (lane n8) `theNetwork.m_bNetwork` (InitNetwork's zNetInit).
+    pub network: bool,
+}
+
+/// (lane n8) What `CZLANLobby::CreateGame` keeps of the menus in `m_info` (GetGameInfo brings the
+/// players, the mission, the lock and the rules up to date at each send; these stay).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostGame {
+    /// GAMENAMEVAR's text ("testgame" without one): CopyField's.
+    pub name: Vec<u8>,
+    /// MaxPlayersValve (8 without one) plus MaxSpectatorsValve.
+    pub max_players: i32,
+    /// MaxSpectatorsValve (the rules' byte 4 reads it at each send).
+    pub flags: i32,
+    /// `func_002EF9F0()`: respawns 2, friendly fire 1.
+    pub game_type: i32,
+}
+
+/// (lane n8) The net game (`CZNetGame`) as far as the menus read it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetGame {
+    /// `m_mp_major_game_state` (0 MP_MAJOR_UNKNOWN until the session's game object says).
+    pub major_state: u8,
+    /// `m_my_major_game_state`, `m_my_minor_game_state` (their valves beside them).
+    pub my_major: u8,
+    pub my_minor: u8,
+    pub late_joiner: bool,
+    /// `m_persona_created`.
+    pub persona_created: bool,
+    /// `m_ten_second_launch`.
+    pub ten_second_launch: bool,
+    /// `m_a8`.
+    pub a8: bool,
+    /// `m_chartype`: ChangeCharacterType's custom type (its number, from 1).
+    pub chartype: i32,
+}
+
+/// `TEAM_SEALS`, `TEAM_TERRORISTS` (fts_net_persona.cpp), the spectators' bit.
+pub const TEAM_SEALS: u32 = 0x8000_0100;
+pub const TEAM_TERRORISTS: u32 = 0x4000_0001;
+pub const TEAM_SPECTATORS: u32 = 0x10000;
+
+/// (lane n8) A persona (`CZPersonaState::m_PersonaList`'s entry, `PersonaData`) as the menus read it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Persona {
+    /// `m_44`: the client.
+    pub client: i32,
+    pub name: Vec<u8>,
+    pub team: u32,
+    /// `m_3e`: the slot.
+    pub slot: u8,
+    /// `m_40`, `m_41`: the persona's major and minor states.
+    pub major: u8,
+    pub minor: u8,
+}
+
+/// (lane n8) The personas and the sides' counts (`data_00441448` terrorists, `..50` SEALs, `..58`
+/// flagged, `..60` the rest), this client's team and slot (`data_00441470`, `data_00441468`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Personas {
+    pub list: Vec<Persona>,
+    pub sides: [u32; 4],
+    pub team: u32,
+    pub slot: u8,
+    /// `zNetGetMyGameClientIndex()`.
+    pub my_client: i32,
 }
 
 /// (lane n7) What the LAN front end hands the network.
@@ -66,6 +145,15 @@ pub enum LanSend {
     /// RefreshGameList's `func_00621EF8(cbLANInfoRequest)`: DME's LAN refresh (`func_00616DA0`), the
     /// broadcast asking every host for its game.
     Refresh,
+    /// (lane n8) UIHostLANGame's `DMEConnectToGameServer`: the hosting console made the DME world
+    /// (`func_0030D1B0` -> NetHostPeerToPeer, port 10075, the password's CRC in the flags).
+    Host,
+    /// (lane n8) UIJoinGameServer's `DMEJoinGameServer` (zNetJoin), then ftsNetworkGameInit: the
+    /// game's object (the session master's) and the persona's made.
+    Join,
+    /// (lane n8) `CZGameState::UpdateLocalGame`: the session master's game object written again (the
+    /// database, the clock, the flags, the mission sequence).
+    LocalGame,
 }
 
 /// The room's game as the menus read it (zNetMediusRoom.cpp's RoomGame: the info heard).
@@ -84,6 +172,8 @@ pub enum NetAnswer {
     /// CSMInitNetwork::WaitForNetwork's `func_0030BF20()`: the interface up (the IOP's ezNetCtl
     /// state reaching 3 -- the port's stand-in timing, eznetctl's status polls).
     LinkUp(bool),
+    /// (lane n8) DMEJoinGameServer's zNetJoin: whether this console came out the session master.
+    Joined { master: bool },
 }
 
 /// (lane n7) What the software keyboard (`zui/zui_skb*.cpp`) hands the menu. Its keys, cursor, scaling
@@ -238,6 +328,7 @@ impl crate::fe::Scene {
                     // the port's modules load)
                     z.valve_create(name, 2);
                     self.lan.init_network = true;
+                    self.lan.network = true;
                     false
                 } else if self.lan.init_finish {
                     // the machine finished last tick (CSimpleStateMachine::Finish): IsDone, deleted
@@ -297,6 +388,174 @@ impl crate::fe::Scene {
                 self.lan.sent.push(LanSend::Refresh);
                 true
             }
+            // (lane n8) UINetCensorText: Medius' censor, only off the LAN
+            b"NETCENSORTEXT" if self.lan_active(z) => true,
+            b"GETAVAILABLEMPMISSIONS" => {
+                let x = z.valve_create(b"mp_allow_respawn", 1);
+                let rows = self.lan.missions.available(z.valves[x].value == 1);
+                self.set_list(z, t, array(rows), UIVAR_SESSION);
+                true
+            }
+            // (lane n8) theNetwork.m_bNetwork (InitNetwork's) and m_bSessionMaster
+            b"ISSESSIONMASTER" => self.lan.joined && self.lan.session_master,
+            // (lane n8) dlgGameLobby
+            b"SETMENUSTATE" => {
+                // the voice chat's mode and channel (not modelled), our states MENUS and NOTREADY; the
+                // master's game in the menus, its object written (no slot held: no Game Signal)
+                self.my_major_state(z, 1);
+                self.my_minor_state(z, 1);
+                if self.lan.session_master {
+                    self.lan.net_game.major_state = 1;
+                    self.lan.sent.push(LanSend::LocalGame);
+                }
+                self.update_local_persona(z);
+                true
+            }
+            b"ISSWITCHTEAMSOK" => true, // no clan game: GetClanTeamSide 0
+            b"FORCEMEDIUSSTATUSREPORT" => {
+                // data_0066A5F8 = 1 (Medius' status report, not on the LAN); the master's game object
+                if self.lan.network && self.lan.session_master {
+                    self.lan.sent.push(LanSend::LocalGame);
+                }
+                true
+            }
+            b"CHARACTERPROFILE" => {
+                for n in [&b"primsel"[..], b"secsel", b"equip1sel", b"equip2sel", b"equip3sel", b"MpCharSet"] {
+                    z.valve_create(n, 2);
+                }
+                self.uivars.add_ci(b"LOBBY_HOST", None, UIVL_PERMANENT);
+                self.uivars.add_ci(b"LOBBY_PORT", None, UIVL_PERMANENT);
+                self.uivars.add_ci(b"PLAYERNAMEVAR", None, UIVAR_SESSION);
+                let op = z.ui_rec.get(0x10..0x14).map_or(0xFFFFFF, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                match op {
+                    // LOAD, SAVE, DELETE: the online lobby's only; EXISTS: false on the LAN
+                    0 | 1 | 7 | 0xFFFFFF if self.lan_active(z) => true,
+                    2 if self.lan_active(z) => false,
+                    _ => {
+                        z.refused.get_or_insert(format!("CharacterProfile op {op} (the online lobby's)"));
+                        true
+                    }
+                }
+            }
+            b"CHANGECHARACTERTYPE" => {
+                // the net game's m_chartype (the custom type's name) and the voice's figures: not read
+                // by the menus
+                self.lan.net_game.chartype = atoi(t);
+                true
+            }
+            b"ADVANCEMPMISSION" => {
+                if !self.lan.network {
+                    return Some(true);
+                }
+                if self.lan.session_master {
+                    let Some((seq, idx)) = self.lan.mission_seq.as_mut() else {
+                        z.refused.get_or_insert("AdvanceMPMission with no mission sequence".into());
+                        return Some(true);
+                    };
+                    // AdvanceMissionSequence
+                    let mut i = *idx as usize + 1;
+                    if i >= 32 || seq[i] == 0 {
+                        i = 0;
+                    }
+                    let mut index = seq[i] as i32;
+                    if index > 0 {
+                        *idx = i as u8;
+                    }
+                    let db = self.mission.clone().unwrap_or_default();
+                    if index == 254 {
+                        let cur = if db.len() > 2 { atoi(&db[2..]) } else { 0 };
+                        index = self.lan.missions.get_next(cur, true).unwrap_or(0);
+                    }
+                    if index == 255 {
+                        z.refused.get_or_insert("AdvanceMPMission: Random (GetRandom's draw)".into());
+                        return Some(true);
+                    }
+                    if index > 0 {
+                        self.mission = Some(format!("mp{index}").into_bytes());
+                    }
+                    self.lan.sent.push(LanSend::LocalGame);
+                }
+                let db = self.mission.clone().unwrap_or_default();
+                self.pre_open(z, &db);
+                true
+            }
+            // (lane n8) dlgCreateGame
+            b"CREATEMPGAME" if self.lan_active(z) => {
+                self.lan_create_game(z);
+                true
+            }
+            b"HOSTLANGAME" => {
+                self.net_game_initialize(z);
+                if self.lan_active(z) {
+                    // DMEConnectToGameServer: the DME world ours (the network's: no failure modelled)
+                    self.lan.sent.push(LanSend::Host);
+                    true
+                } else {
+                    false
+                }
+            }
+            b"SETMPMISSIONSEQ" => {
+                let i = self.uivars.add_ci(t, None, UIVAR_SESSION);
+                let twice = {
+                    let c = z.valve_create(b"CreateClanAffiliation", 1);
+                    z.valves[c].value == 4
+                };
+                let ids: Option<Vec<i32>> = match &self.uivars.vars[i].1 {
+                    UiValue::Rdr(r) if r.is_array() => Some(
+                        r.items()
+                            .iter()
+                            .map(|e| match &e.data {
+                                Data::Array(a) => a.first().map_or(0, |x| x.int()),
+                                _ => e.int(),
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                let Some(ids) = ids else {
+                    z.refused.get_or_insert("SetMPMissionSeq over a variable not an array (the stack's sequence)".into());
+                    return Some(true);
+                };
+                let Some(seq) = self.lan.missions.sequence(&ids, twice) else {
+                    z.refused.get_or_insert("SetMPMissionSeq: Random (GetRandom's draw)".into());
+                    return Some(true);
+                };
+                // SetMissionSequence(0, seq), ResetMissionSequence: the index the last mission's
+                let idx = (0..31).find(|&k| seq[k + 1] == 0).unwrap_or(0) as u8;
+                self.lan.mission_seq = Some((seq, idx));
+                true
+            }
+            b"JOINGAMESERVER" => {
+                if !self.lan.net_game.late_joiner {
+                    if !self.lan.joined {
+                        // DMEJoinGameServer: zNetJoin, the session master decided -- the hosting
+                        // console's DME world makes it the master (the joiner's: the network's)
+                        let master = match self.lan.answers.iter().position(|a| matches!(a, NetAnswer::Joined { .. })) {
+                            Some(k) => match self.lan.answers.remove(k) {
+                                NetAnswer::Joined { master } => master,
+                                _ => unreachable!(),
+                            },
+                            None if self.lan.host.is_some() => true,
+                            None => {
+                                z.refused.get_or_insert("JoinGameServer: the session master (no answer given)".into());
+                                return Some(false);
+                            }
+                        };
+                        self.lan.joined = true;
+                        self.lan.session_master = master;
+                        self.lan.sent.push(LanSend::Join);
+                    }
+                    if !self.lan.session_master {
+                        z.refused.get_or_insert("JoinGameServer on a joiner (data_00441470)".into());
+                        return Some(false);
+                    }
+                    self.network_game_init(z);
+                }
+                if self.lan.session_master {
+                    self.lan.sent.push(LanSend::LocalGame);
+                }
+                true
+            }
             b"PASSWORDSECURITY" => {
                 let x = z.valve_create(b"SecurePassword", 1);
                 if z.valves[x].value == 0 {
@@ -307,6 +566,187 @@ impl crate::fe::Scene {
             }
             _ => return None,
         })
+    }
+}
+
+impl crate::fe::Scene {
+    /// (lane n8) `CZLANLobby::CreateGame`: the hosted game's info from the menus (the connection info --
+    /// our address, port 10075 -- is the network's).
+    fn lan_create_game(&mut self, z: &mut Zanim) {
+        let v = |z: &Zanim, n: &[u8]| z.valve_by_name(n).map(|i| z.valves[i].value as i32);
+        let name = match self.uivars.find_ci(b"GAMENAMEVAR").map(|i| &self.uivars.vars[i].1) {
+            Some(UiValue::Str(s)) => s.clone(),
+            _ => b"testgame".to_vec(),
+        };
+        let password = if v(z, b"PasswordValve").unwrap_or(0) != 0 {
+            self.uivars.string(b"PlayerGamePassword").map(<[u8]>::to_vec).unwrap_or_default()
+        } else {
+            self.uivars.set_str_ci(b"PlayerGamePassword", b"", UIVL_PERMANENT);
+            vec![]
+        };
+        let mut max = v(z, b"MaxPlayersValve").unwrap_or(8);
+        let spec = v(z, b"MaxSpectatorsValve").unwrap_or(0);
+        let spec_password = if spec != 0 {
+            max += spec;
+            self.uivars.string(b"SpectatorGamePassword").map(<[u8]>::to_vec).unwrap_or_default()
+        } else {
+            self.uivars.set_str_ci(b"SpectatorGamePassword", b"", UIVL_PERMANENT);
+            vec![]
+        };
+        let game_type = (if v(z, b"mp_allow_respawn").unwrap_or(0) != 0 { 2 } else { 0 }) | (if v(z, b"mp_friendly_fire").unwrap_or(0) != 0 { 1 } else { 0 });
+        let flags = (if password.is_empty() { 0 } else { 1 }) | (if spec_password.is_empty() { 0 } else { 4 });
+        z.valve_create(b"mp_locked_game", 1);
+        self.lan.host = Some(HostGame { name, max_players: max, flags, game_type });
+    }
+
+    /// (lane n8) `CZNetGame::Initialize` (CMission::Init's `new CZNetGame`, before global_valves.rdr;
+    /// CMission::CreateNetGame): its lists' UI variables (the chat's emptied) and its valves, made and
+    /// the most cleared.
+    pub fn net_game_initialize(&mut self, z: &mut Zanim) {
+        for n in [&b"BSEALLISTVAR"[..], b"BTERRLISTVAR", b"BSPECLISTVAR", b"BNONELISTVAR", b"BCHATLISTVAR"] {
+            self.uivars.add_ci(n, None, UIVL_PERMANENT);
+        }
+        self.set_list(z, b"BCHATLISTVAR", array(vec![]), UIVL_PERMANENT);
+        // (name, Create's value: None for Create(name, type), SetValveValue's after)
+        let valves: [(&[u8], Option<i32>, Option<i32>); 24] = [
+            (b"mp_major_game_state", Some(0), Some(0)),
+            (b"mp_minor_game_state", Some(0), Some(0)),
+            (b"mp_join_game", None, None),
+            (b"player_team", None, Some(0)),
+            (b"late_joiner", None, Some(0)),
+            (b"mp_45_sec_clock", None, Some(0)),
+            (b"mp_x_sec_clock", None, None),
+            (b"mp_prog_timer1", Some(30), None),
+            (b"mp_penalty", None, Some(0)),
+            (b"player_join_count", None, Some(0)),
+            (b"player_ready_count", None, Some(0)),
+            (b"mp_persistent", None, None),
+            (b"mp_bomb", None, Some(1)),
+            (b"mp_game_over", Some(0), Some(0)),
+            (b"bomb_owner", None, Some(0)),
+            (b"mp_round_count", Some(0), Some(0)),
+            (b"mp_team_unbalance", Some(0), None),
+            (b"aiteam_00", Some(0), None),
+            (b"aiteam_08", Some(0), None),
+            (b"mp_teams_too_big", Some(0), None),
+            (b"mp_spectator", Some(0), None),
+            (b"skip_effects", Some(0), None),
+            (b"mp_half_rounds", Some(0), None),
+            (b"total_mp_kills", Some(0), None),
+        ];
+        for (n, create, set) in valves {
+            let i = z.valve_create(n, 1);
+            if let Some(x) = create {
+                z.set_valve(i, x);
+            }
+            if let Some(x) = set {
+                z.set_valve(i, x);
+            }
+        }
+        self.lan.net_game = NetGame::default();
+    }
+}
+
+impl crate::fe::Scene {
+    /// (lane n8) `ftsNetworkGameInit`: the session master's game object (the network's), this client's
+    /// persona made once (`CreateLocalPersona`) and brought up to date (`UpdateLocalPersona`).
+    fn network_game_init(&mut self, z: &mut Zanim) {
+        if self.lan.net_game.persona_created {
+            return;
+        }
+        // CreateLocalPersona: the session master starts on the terrorists' side (no spectator's
+        // flag, no clan game), its count one, its slot 0
+        let p = &mut self.lan.personas;
+        if self.lan.session_master {
+            p.sides[0] = 1;
+            p.slot = 0;
+            self.set_team(z, TEAM_TERRORISTS);
+        }
+        let p = &mut self.lan.personas;
+        let name = self.uivars.string(b"PLAYERNAMEVAR").map(<[u8]>::to_vec).unwrap_or_else(|| format!("Player{}", p.my_client).into_bytes());
+        let name = name[..name.len().min(30)].to_vec();
+        p.list.retain(|x| x.client != p.my_client);
+        p.list.push(Persona { client: p.my_client, name, team: p.team, slot: p.slot, ..Default::default() });
+        if p.team == 0 {
+            z.refused.get_or_insert("CreateLocalPersona with no team (dlgNetError)".into());
+        }
+        self.lan.net_game.persona_created = true;
+        self.update_local_persona(z);
+    }
+
+    /// (lane n8) `func_002C3330(team)`: this client's team and the player_team valve.
+    fn set_team(&mut self, z: &mut Zanim, team: u32) {
+        self.lan.personas.team = team;
+        let v = z.valve_create(b"player_team", 1);
+        z.set_valve(v, match team {
+            TEAM_TERRORISTS => 0,
+            TEAM_SEALS => 8,
+            t if t & TEAM_SPECTATORS != 0 => 16,
+            _ => 0,
+        });
+    }
+
+    /// (lane n8) `CZPersonaState::UpdateLocalPersona`: the state switch checked, our persona's states,
+    /// team and slot.
+    pub(crate) fn update_local_persona(&mut self, z: &mut Zanim) {
+        self.check_state_switch(z);
+        let g = self.lan.net_game.clone();
+        let p = &mut self.lan.personas;
+        let (team, slot, me) = (p.team, p.slot, p.my_client);
+        if let Some(x) = p.list.iter_mut().find(|x| x.client == me) {
+            x.major = g.my_major;
+            x.minor = g.my_minor;
+            x.team = team;
+            x.slot = slot;
+        }
+    }
+
+    /// (lane n8) `CZPersonaState::CheckStateSwitch`: the sides counted (`func_002C4500`: the team-full
+    /// valve), the empty-side valve (mp_team_unbalance); the major state's moves (refused past the
+    /// menus' unknown state for now).
+    fn check_state_switch(&mut self, z: &mut Zanim) {
+        let p = &mut self.lan.personas;
+        p.sides = [0; 4];
+        for x in &p.list {
+            let k = match x.team {
+                TEAM_TERRORISTS => 0,
+                TEAM_SEALS => 1,
+                t if t & TEAM_SPECTATORS != 0 => 2,
+                _ => 3,
+            };
+            p.sides[k] += 1;
+        }
+        let full = z.valve_create(b"mp_teams_too_big", 1);
+        z.set_valve(full, i32::from(p.sides[0] > 8 || p.sides[1] > 8));
+        let manned = p.sides[0] != 0 && p.sides[1] != 0 || self.lan.net_game.a8 || z.valves[full].value != 0;
+        let u = z.valve_create(b"mp_team_unbalance", 1);
+        z.set_valve(u, i32::from(!manned && !self.lan.net_game.ten_second_launch));
+        match self.lan.net_game.major_state {
+            0 => {}
+            // MENUS: the master copies its states into its persona (update_local_persona does after
+            // this) and starts the loading when everyone is ready and no side is empty
+            1 if self.lan.session_master => {
+                if z.valves[u].value == 0 {
+                    z.refused.get_or_insert("CheckStateSwitch: AllReadyToLoad (no side empty)".into());
+                }
+            }
+            1 => {}
+            m => {
+                z.refused.get_or_insert(format!("CheckStateSwitch in major state {m}"));
+            }
+        }
+    }
+
+    /// (lane n8) `CZNetGame::MyMajorGameState`, `MyMinorGameState`: the state and its valve.
+    fn my_major_state(&mut self, z: &mut Zanim, s: u8) {
+        self.lan.net_game.my_major = s;
+        let v = z.valve_create(b"mp_major_game_state", 1);
+        z.set_valve(v, s as i32);
+    }
+    fn my_minor_state(&mut self, z: &mut Zanim, s: u8) {
+        self.lan.net_game.my_minor = s;
+        let v = z.valve_create(b"mp_minor_game_state", 1);
+        z.set_valve(v, s as i32);
     }
 }
 
@@ -469,15 +909,8 @@ impl crate::fe::Scene {
                         return Some(true);
                     };
                     let lb = &mut self.menu.lists[l];
-                    lb.items.push(crate::listbox::Item {
-                        ready: true,
-                        string: match &e.data {
-                            Data::Str(s) => s.clone(),
-                            _ => vec![],
-                        },
-                        value: Some(e),
-                        ..Default::default()
-                    });
+                    let it = lb.item(&e);
+                    lb.items.push(it);
                     if lb.follow_end {
                         let n = lb.items.len() as i32 - 1;
                         lb.highlight(n);
@@ -561,9 +994,10 @@ impl UiVars {
 }
 
 /// (lane n7) `CMultiMissionList` as `Read` leaves it from missionlist.rdr's first item: each mission's
-/// NAME, NUMBER, VERSION and MULTIPLAYER, in order.
+/// NAME, NUMBER, VERSION, MULTIPLAYER and (lane n8) its TYPE's game type (`m_14`: MISSION_TYPE, 0 none,
+/// BREACH 1, DEMOLITION 2, ESCORT 3, EXTRACTION 4, SUPPRESSION 5), in order.
 #[derive(Clone, Debug, Default)]
-pub struct MissionList(pub Vec<(Vec<u8>, i32, i32, bool)>);
+pub struct MissionList(pub Vec<(Vec<u8>, i32, i32, bool, u8)>);
 
 impl MissionList {
     pub fn read(rdr: Option<&Value>) -> MissionList {
@@ -576,7 +1010,12 @@ impl MissionList {
                     let (mut id, mut v) = ([0i32], [0i32]);
                     rdr::find_int(m, b"NUMBER", &mut id);
                     rdr::find_int(m, b"VERSION", &mut v);
-                    (name, id[0], v[0], rdr::findtag(m, b"MULTIPLAYER").is_some())
+                    let ty = rdr::find_string(m, b"TYPE").flatten().unwrap_or(b"");
+                    let kind = [&b"BREACH"[..], b"DEMOLITION", b"ESCORT", b"EXTRACTION", b"SUPPRESSION"]
+                        .iter()
+                        .position(|k| ty.eq_ignore_ascii_case(k))
+                        .map_or(0, |k| k as u8 + 1);
+                    (name, id[0], v[0], rdr::findtag(m, b"MULTIPLAYER").is_some(), kind)
                 })
                 .collect(),
         )
@@ -592,6 +1031,33 @@ impl MissionList {
             }
         }
         best == Some(i)
+    }
+
+    /// (lane n8) `UIGetAvailableMPMissions`' rows: Medley (254) and Random (255) unless respawns are
+    /// allowed, then each multiplayer mission (of SUPPRESSION's kind with respawns) that is its name's
+    /// newest, by number and name.
+    pub fn available(&self, respawn: bool) -> Vec<Value> {
+        let mut rows = vec![];
+        if !respawn {
+            rows.push(array(vec![int(254), string(b"Medley")]));
+            rows.push(array(vec![int(255), string(b"Random")]));
+        }
+        for (i, m) in self.0.iter().enumerate() {
+            if m.3 && (!respawn || m.4 == 5) && self.newest(i) {
+                rows.push(array(vec![int(m.1), string(&m.0)]));
+            }
+        }
+        rows
+    }
+
+    /// `GetMultiValue(id)`: the first multiplayer mission of the id's game type, 0 none.
+    pub fn multi_value(&self, id: i32) -> u8 {
+        self.0.iter().find(|m| m.1 == id && m.3).map_or(0, |m| m.4)
+    }
+
+    /// `GetName(id, multi)`: "unknown" for none.
+    pub fn name(&self, id: i32, multi: bool) -> &[u8] {
+        self.0.iter().find(|m| m.1 == id && m.3 == multi).map_or(b"unknown", |m| &m.0)
     }
 
     /// `GetNext(id, multi)`: the next newest mission of the kind after the one of that id, round from

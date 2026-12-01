@@ -44,6 +44,9 @@ pub struct ListBox {
     pub actions: Vec<Action>,
     /// `m_highlightColor == m_color148` (pressed, until the press runs out).
     pub pressed: bool,
+    /// (lane n8) The columns' kinds (`ColumnData::m_type`: 0 an image, 1 text, 2 timed, 3 wrapped): the
+    /// spec's COLUMNS, else one of its own (a text column here: its constructor writes no kind).
+    pub columns: Vec<u8>,
 }
 
 /// What a list box asks its caller to run: an anim by name with its argument.
@@ -87,10 +90,29 @@ impl ListBox {
             .and_then(|f| f.value())
             .map(|l| l.items().iter().filter_map(parse_action).collect())
             .unwrap_or_default();
+        let columns = match rdr::findtag(raw, b"COLUMNS").and_then(|f| f.value()) {
+            Some(c) => c
+                .items()
+                .iter()
+                .map(|it| {
+                    if rdr::findtag(it, b"IMAGE").is_some() {
+                        0
+                    } else if rdr::findtag(it, b"WRAPPED_TEXT").is_some() {
+                        3
+                    } else if rdr::findtag(it, b"TIMED_TEXT").is_some() {
+                        2
+                    } else {
+                        1
+                    }
+                })
+                .collect(),
+            None => vec![1],
+        };
         ListBox {
             obj,
             var,
             items,
+            columns,
             line_height: int(b"SPACING", 0),
             height: size[1],
             speed: speed[0],
@@ -100,6 +122,37 @@ impl ListBox {
             actions,
             ..Default::default()
         }
+    }
+
+    /// (lane n8) `new ListItem(e, m_columns, m_font, m_scale)` (+ `SetString` of a string): a string's
+    /// text, an array's columns -- its string (`GetString`) the first column's: an image's "", an
+    /// array entry's VALUE, else `CUIVariable::Format` of the entry; not ready when an array entry is
+    /// DISABLED (an image column's textures: not modelled, ready).
+    pub fn item(&self, e: &Value) -> Item {
+        let mut ready = true;
+        let string = match &e.data {
+            Data::Str(s) => s.clone(),
+            Data::Array(a) => {
+                let n = a.len().min(self.columns.len());
+                let mut first = None;
+                for (i, x) in a.iter().take(n).enumerate() {
+                    let s = if self.columns[i] == 0 {
+                        vec![]
+                    } else if let Data::Array(_) = &x.data {
+                        if rdr::findtag(x, b"DISABLED").is_some() {
+                            ready = false;
+                        }
+                        findstring(x, b"VALUE").map(<[u8]>::to_vec).unwrap_or_default()
+                    } else {
+                        format(x)
+                    };
+                    first.get_or_insert(s);
+                }
+                first.unwrap_or_default()
+            }
+            _ => vec![],
+        };
+        Item { text: None, ready, action: None, focus: None, string, value: Some(e.clone()) }
     }
 
     /// `Highlight(idx)`.
@@ -133,21 +186,7 @@ impl ListBox {
     /// again, the last highlighted when the box follows its end; the actions on event 46.
     pub fn update(&mut self, values: Option<&[Value]>) -> Vec<Run> {
         let Some(vs) = values else { return vec![] };
-        self.items = vs
-            .iter()
-            .map(|e| Item {
-                text: None,
-                // an array row is ready when its columns are (an image column's textures: not modelled)
-                ready: true,
-                action: None,
-                focus: None,
-                string: match &e.data {
-                    Data::Str(s) => s.clone(),
-                    _ => vec![],
-                },
-                value: Some(e.clone()),
-            })
-            .collect();
+        self.items = vs.iter().map(|e| self.item(e)).collect();
         if self.follow_end {
             self.highlight(self.items.len() as i32 - 1);
         }
@@ -326,6 +365,18 @@ impl ListBox {
             return Ok((true, vec![], false));
         }
         Ok((false, vec![], false))
+    }
+}
+
+/// (lane n8) `CUIVariable::Format(value)`: an integer `%d`, a real `%f`, a string itself, an array its
+/// items' one after another.
+pub fn format(v: &Value) -> Vec<u8> {
+    match (&v.data, v.ty) {
+        (Data::Word(w), rdr::INTEGER) => (*w as i32).to_string().into_bytes(),
+        (Data::Word(w), rdr::REAL) => format!("{:.6}", f32::from_bits(*w)).into_bytes(),
+        (Data::Str(s), _) => s.clone(),
+        (Data::Array(a), _) => a.iter().flat_map(format).collect(),
+        _ => vec![],
     }
 }
 

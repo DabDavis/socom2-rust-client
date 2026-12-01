@@ -639,9 +639,15 @@ impl Host for Scene {
                 };
                 // (Add(name, 0, UIVAR_SESSION) makes a variable that is not there: not kept here)
                 let (x, y) = (val(z, b(0x10), b(0x11), &self.uivars), val(z, b(0x12), b(0x13), &self.uivars));
-                if b(0x15) != 0 && x.is_some() && y.is_some() {
-                    z.refused.get_or_insert("CompareValues after formatting (C2DString::Format)".into());
-                }
+                // (lane n8) after formatting: C2DString::Format's copy ($~ ends it), SetString(buf, true)
+                // (a `_` name the table's string)
+                let (x, y) = match (x, y) {
+                    (Some(x), Some(y)) if b(0x15) != 0 => (
+                        Some(crate::menu::translate(&self.tables, &crate::uivar::dollar(&x))),
+                        Some(crate::menu::translate(&self.tables, &crate::uivar::dollar(&y))),
+                    ),
+                    xy => xy,
+                };
                 match (x, y) {
                     (Some(x), Some(y)) if b(0x14) != 0 => x.eq_ignore_ascii_case(&y),
                     (Some(x), Some(y)) => x == y,
@@ -684,13 +690,16 @@ impl Scene {
     /// the custom character types out of `UiVehicles` and vehicles.rdr, `DBNAME`. Not modelled:
     /// the loading screen's assets, the extra string tables, the mission's own settings (Read), the
     /// map visibilities, the zooms, the reverbs -- none of them a valve or a UI variable.
-    fn pre_open(&mut self, z: &mut Zanim, db: &[u8]) {
+    pub(crate) fn pre_open(&mut self, z: &mut Zanim, db: &[u8]) {
         if db.is_empty() {
             return;
         }
-        let Some(rdr) = self.mission_rdr.as_mut().and_then(|f| f(db, b"mission.rdr")) else {
-            z.refused.get_or_insert(format!("the mission.rdr of {:?}", String::from_utf8_lossy(db)));
-            return;
+        // (lane n8) no mission.rdr (dlgCreateGame's SetMission(NONE)): zrdr_read answers null and every
+        // reader finds nothing -- no UI variables, no valves, no custom types (the default names still
+        // emptied), DBNAME the name
+        let rdr = match self.mission_rdr.as_mut().and_then(|f| f(db, b"mission.rdr")) {
+            Some(r) => r,
+            None => crate::lan::array(vec![]),
         };
         if let Some(vars) = gamez::rdr::findtag(&rdr, b"UiVars").and_then(|f| f.value()) {
             self.uivars.add_specs(vars);
@@ -1419,6 +1428,8 @@ impl Frontend {
         // every zVid_Swap rates it from the frame's time after (Frontend::dynamic_lod)
         let i = fe.z.valve_create(b"lodLevel", 1);
         fe.z.set_valve(i, 1);
+        // (lane n8) CMission::Init's `new CZNetGame`: its constructor's Initialize (valves, UI variables)
+        fe.s.net_game_initialize(&mut fe.z);
         // CMission::Init's CValve::Open("global_valves.rdr", VALVE_PERM): each record's name, value
         // and type (PERM, TEMP, PERSIST; else the caller's)
         if let Some(g) = gamez::chars::read_rdr(&mut files3, b"global_valves.rdr") {
@@ -1432,6 +1443,7 @@ impl Frontend {
         let missions = gamez::chars::read_rdr(&mut files3, b"missionlist.rdr");
         let i = fe.z.valve_create(b"NumMultiMissions", 1);
         fe.z.set_valve(i, num_multi_missions(missions.as_ref()));
+        fe.s.lan.missions = crate::lan::MissionList::read(missions.as_ref());
         // COurGame::StartEngine's two after theMission.Init
         for (n, v) in [(&b"R_NAME_SIZE"[..], 31), (b"MAX_CHAT_TEXT_LENGTH", 99)] {
             let i = fe.z.valve_create(n, 1);
