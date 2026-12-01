@@ -2,12 +2,12 @@
 //! every 989SND call the port's front end made (but its disc reads), in order, with its words and
 //! result, by the record frame it falls in; and the mix, sample for sample, against the port's
 //! `PLAT_SND_WAV` up to the mission's load. The record (game-derived: never in a repository) is
-//! `SND_FE_REC` (default `~/.cache/socom-snd5/shoot-z`: `fe.log` and `port.wav`, its README there);
+//! `SND_FE_REC` (default `~/.cache/socom-snd8/shoot-z`: `fe.log` and `port.wav`, its README there);
 //! skipped when absent.
 
 #[test]
 fn front_end_sound_equals_the_ports() {
-    let dir = std::env::var("SND_FE_REC").unwrap_or_else(|_| format!("{}/.cache/socom-snd5/shoot-z", std::env::var("HOME").unwrap_or_default()));
+    let dir = std::env::var("SND_FE_REC").unwrap_or_else(|_| format!("{}/.cache/socom-snd8/shoot-z", std::env::var("HOME").unwrap_or_default()));
     let Ok(log) = std::fs::read_to_string(format!("{dir}/fe.log")) else {
         eprintln!("SKIP: no record at {dir}");
         return;
