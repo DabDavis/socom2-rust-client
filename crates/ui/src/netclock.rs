@@ -34,6 +34,9 @@ pub struct Ev {
     pub own: Vec<(i64, u8, u32, u32)>,
     /// (lane n16) DME's own records queued in this update (by [`own_queues`]): RT's type, before tNow.
     pub own_q: Vec<(u8, bool)>,
+    /// (lane n17) The datagrams of DME's own records queued in this update and sent in a later one (RT's type): a
+    /// taken update leaves them in the ring unsent.
+    pub own_later: Vec<u8>,
     /// (lane n16) The object pass's payloads (`field out`): RT's type and length.
     pub post: Vec<(u8, usize)>,
     /// (lane n16) Application messages (`msg out`) in the interval.
@@ -202,6 +205,10 @@ pub fn own_queues(ev: &mut [Ev], census: &[Interval]) {
             }
             for _ in 0..post {
                 ev[qp].own_q.push((ty, false));
+            }
+            let at = if pre > 0 { q } else { qp };
+            if at < u {
+                ev[at].own_later.push(ty);
             }
         }
     }
@@ -526,6 +533,26 @@ impl Driver {
                                     k.record_send(stamp, flags, seq);
                                 }
                             }
+                        }
+                    }
+                    // (lane n17) what DME queued here and the record sends later stays in the ring
+                    if let Some(k) = c.conn_rt.as_mut() {
+                        for &ty in &e.own_later {
+                            let ty = ty | 0x40;
+                            let seq = if ty & 4 != 0 {
+                                let s = k.next_seq;
+                                k.next_seq = k.next_seq.wrapping_add(1).max(1);
+                                s
+                            } else {
+                                0
+                            };
+                            if ty & 1 != 0 {
+                                k.reliable += 1;
+                            }
+                            if k.await_seq == 0 && ty & 4 != 0 {
+                                k.await_seq = seq;
+                            }
+                            k.ring.push(net::rtconn::RtMsg { ty, seq, len: 0, sends: 0, stamp: (0, 0) });
                         }
                     }
                     st
