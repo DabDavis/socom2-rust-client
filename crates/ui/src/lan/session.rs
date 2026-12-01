@@ -326,13 +326,19 @@ impl crate::fe::Scene {
                 self.lan.game_object = Some(index);
                 self.remote_game_update(z, data, -1);
                 self.remote_game_post_update(z, data);
-                if self.lan.net_game.cd {
-                    z.refused.get_or_insert("RemoteGameCreationCallback with the game's 0xcd set".into());
+                // (lane n12) func_002C2D50 on GetPersona(zNetGetMyGameClientIndex()): our persona, made before the
+                // game object reaches a joiner (ftsNetworkGameInit at JoinGameServer). m_cd is the allocation's
+                // ([`crate::lan::CD_HEAP`]: nonzero on the port), so m_11c (the round count, 0) -- why the record
+                // keeps 0 at 0x43 until UISetMenuState's -1
+                let p = &mut self.lan.personas;
+                if p.list.iter().any(|x| x.client == p.my_client) {
+                    let m43 = if self.lan.net_game.cd { self.lan.net_game.e3_round_count } else { 0xff };
+                    // written into the object's bytes: DME's next pass reads them
+                    if std::mem::replace(&mut p.m43, m43) != m43 && self.lan.net_game.persona_created {
+                        let b = self.persona_object();
+                        self.lan.sent.push(crate::lan::LanSend::Persona(b));
+                    }
                 }
-                // (lane n11) func_002C2D50(m_cd ? m_11c : -1) on our persona is NOT written here: on the quiet pair's
-                // joiner the game object comes after the persona is made, yet the persona's second full update
-                // (7804) still carries 0 at 0x43 -- the -1 first shows with UISetMenuState's (7957). Which of
-                // GetPersona(zNetGetMyGameClientIndex()), m_cd or m_11c answers that is open.
             }
             (4, Some(f)) => {
                 self.remote_game_update(z, data, f);

@@ -63,6 +63,9 @@ pub struct Lan {
     pub filters: [i32; 6],
     /// What the front end handed the network, in order ([`LanSend`]): the caller's to send.
     pub sent: Vec<LanSend>,
+    /// (lane n12) How many of `sent` the frame's network update made (the callbacks DME runs inside `zNetUpdate`'s
+    /// receive, before its object pass): the rest are the menus', after the update.
+    pub sent_in_update: usize,
     /// (lane n8) `data_00441650`: CMission::Init's missionlist.rdr.
     pub missions: MissionList,
     /// (lane n8) `data_0044FE10.m_info` as `CZLANLobby::CreateGame` left it (the hosted game).
@@ -98,6 +101,8 @@ pub struct Lan {
     pub password_key: i32,
     /// (lane n9) `data_004412D8`: the sides swapped.
     pub sides_swapped: bool,
+    /// (lane n12) `theMission.m_pNetGame` made (CMission::Init's `new`; Initialize after keeps its other bytes).
+    pub net_game_made: bool,
     /// (lane n9) `g_can_use_ready` set (UIReadyToLoad pressed once).
     pub ready_pressed: bool,
 }
@@ -115,6 +120,14 @@ pub struct HostGame {
     /// `func_002EF9F0()`: respawns 2, friendly fire 1.
     pub game_type: i32,
 }
+
+/// (lane n12) `CZNetGame::m_cd` before the load writes it: neither the constructor nor Initialize (OVL1 0x2A76D0)
+/// writes byte 0xcd (only CLoadState does), so it is whatever CMission::Init's `new CZNetGame` was handed. On the port
+/// it is nonzero: gdb on the quiet pair's joiner (its binary socom-netjoin-4329005, replayed) has
+/// RemoteGameCreationCallback call `func_002C2D50(0)` -- the `m_cd` arm, `m_11c` (the E3 round count) 0 -- and only
+/// UISetMenuState's call write -1. So the joiner's persona carries 0 at 0x43 on every record until field 7957. A
+/// console's heap may hold anything there: this is the port's.
+pub const CD_HEAP: bool = true;
 
 /// (lane n8) The net game (`CZNetGame`) as far as the menus read it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -842,8 +855,11 @@ impl crate::fe::Scene {
                 z.set_valve(i, x);
             }
         }
-        // (lane n9) m_112, the start flag: Initialize's 1
-        self.lan.net_game = NetGame { net_start_flag: 1, ..NetGame::default() };
+        // (lane n9) m_112, the start flag: Initialize's 1. (lane n12) m_cd is not Initialize's: the allocation's
+        // byte ([`CD_HEAP`]) until CLoadState writes it
+        let cd = if self.lan.net_game_made { self.lan.net_game.cd } else { CD_HEAP };
+        self.lan.net_game_made = true;
+        self.lan.net_game = NetGame { net_start_flag: 1, cd, ..NetGame::default() };
     }
 }
 
@@ -1364,12 +1380,7 @@ pub fn spec_var(raw: &Value) -> Option<(Vec<u8>, Option<UiValue>, u8)> {
             Data::Array(a) if a.len() == 1 => a[0].clone(),
             _ => v.clone(),
         };
-        match (v.ty, &v.data) {
-            (rdr::STRING, Data::Str(s)) => UiValue::Str(s.clone()),
-            (rdr::INTEGER, Data::Word(w)) => UiValue::Int(*w as i32),
-            (rdr::REAL, Data::Word(w)) => UiValue::Real(f32::from_bits(*w)),
-            _ => UiValue::Rdr(v),
-        }
+        spec_value(v)
     });
     let l = match crate::design::findstring(b, b"LONGEVITY") {
         Some(x) if x.eq_ignore_ascii_case(b"PERSISTENT") => crate::equip::UIVL_PERSISTENT,
@@ -1377,6 +1388,16 @@ pub fn spec_var(raw: &Value) -> Option<(Vec<u8>, Option<UiValue>, u8)> {
         _ => UIVL_TEMPORARY,
     };
     Some((name, value, l))
+}
+
+/// A UIVAR's VALUE (its one-item array's item already taken) as `CUIVariable`'s value.
+pub fn spec_value(v: Value) -> UiValue {
+    match (v.ty, &v.data) {
+        (rdr::STRING, Data::Str(s)) => UiValue::Str(s.clone()),
+        (rdr::INTEGER, Data::Word(w)) => UiValue::Int(*w as i32),
+        (rdr::REAL, Data::Word(w)) => UiValue::Real(f32::from_bits(*w)),
+        _ => UiValue::Rdr(v),
+    }
 }
 
 impl crate::fe::Scene {

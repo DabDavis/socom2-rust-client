@@ -898,6 +898,20 @@ impl Frontend {
         // LoadFromDesign's focus ran inside load_from_design, after the scripts here: the
         // ONACTIVATE actions it set off wait until the scripts are up
         let early = std::mem::take(&mut menu.activated);
+        // (lane n12) every other object's spec variable: each LoadSpec's GetUIVar (CDlgObjSpec's inline, zui_2d.cpp:
+        // `theUIVarManager.Add(name, value, longevity)` -- text, teletype, wrapped text, image, button, handler button,
+        // radio strip, check box, slider, progress bar), in the objects' order; a scrolling text's LoadSpec is empty
+        // and the map control's reads none. dlgNetLogin's SOP1-5/TAUNT1-5 texts make the blather's ten PERSISTENT
+        // variables (MPLOCALSOP1-5, MPTAUNTMSG1-5) so.
+        for ob in &menu.objs {
+            let Some(x) = ob.obj.as_ref() else { continue };
+            if matches!(x.type_name(), "LISTBOX" | "SCROLLINGTEXT" | "MAPCONTROL") {
+                continue;
+            }
+            if let Some(v) = &x.var {
+                self.s.uivars.add_ci(&v.name, v.value.clone().map(crate::lan::spec_value), v.longevity);
+            }
+        }
         // (lane n7) each list box's spec variable (GetUIVar: Add) watched and applied (its event-46
         // runs find no script started yet)
         for k in 0..menu.lists.len() {
@@ -1043,6 +1057,8 @@ impl Frontend {
                 a => self.s.lan.answers.push(a),
             }
         }
+        // (lane n12) what the update's callbacks handed the network: DME's object pass reads it in the same update
+        self.s.lan.sent_in_update = self.s.lan.sent.len();
         // (lane n9) the lobby's events the callbacks raised
         for (e, arg) in std::mem::take(&mut self.s.lan.events) {
             self.run_event(e, arg.as_deref());

@@ -52,8 +52,9 @@ pub trait Live {
     /// Before frame `i`: the frame as the live network gives it -- the record's frame with its datagrams
     /// (`[net] F in`/`drop` lines) the ones the live peer delivered.
     fn before(&mut self, i: usize, frames: &[Frame]) -> Frame;
-    /// After frame `i`: what the front end handed the network in it.
-    fn after(&mut self, i: usize, frames: &[Frame], sent: &[crate::lan::LanSend]);
+    /// After frame `i`: what the front end handed the network in it, the first `in_update` of them inside the frame's
+    /// network update (its callbacks, before DME's object pass), the rest the menus' after it (lane n12).
+    fn after(&mut self, i: usize, frames: &[Frame], sent: &[crate::lan::LanSend], in_update: usize);
 }
 
 /// (lane n10) [`run_keyed`] with a live network ([`Live`]) in the record's datagrams' place.
@@ -175,8 +176,9 @@ pub fn run_live(
             }
         }
         let now = std::mem::take(&mut fe.s.lan.sent);
+        let in_update = std::mem::take(&mut fe.s.lan.sent_in_update).min(now.len());
         if let Some(l) = live.as_deref_mut() {
-            l.after(i, frames, &now);
+            l.after(i, frames, &now, in_update);
         }
         sent.extend(now.into_iter().map(|x| (i, x)));
         let mine = std::mem::take(fe.z.trace.as_mut().unwrap());

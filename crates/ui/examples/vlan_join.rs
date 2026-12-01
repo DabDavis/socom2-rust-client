@@ -18,7 +18,10 @@
 //! connect's, the join's, the ClientStates and ClientUpdates, the full updates -- the persona's bytes the Rust front
 //! end's, `LanSend::Objects`); `dme-own` also makes the persona's field updates from the front end's bytes
 //! (`LanSend::Persona`, `Sender::own_fields`), the record's `field out` lines for it the comparison.
-//! Usage: `vlan_join DIR RECORD [lobby|dme|dme-own]` (DIR the port's PLAT_NET_LAN directory, instance 0 listening on DIR/lan.sock;
+//! (lane n12) `dme` makes them by default (lane n11's `dme-own`): each update's object pass runs after the frame that
+//! ran the update -- its callbacks' persona bytes in, the menus' after it -- and the blather's bytes are the front
+//! end's too (dlgNetLogin's PERSISTENT UIVARs).
+//! Usage: `vlan_join DIR RECORD [lobby|dme]` (DIR the port's PLAT_NET_LAN directory, instance 0 listening on DIR/lan.sock;
 //! RECORD instance 1's run.log, PLAT_ZANIM_TRACE=4). Prints what the port sent as `[net] F in ...` lines on stdout,
 //! a summary on stderr.
 use std::collections::{BTreeMap, VecDeque};
@@ -87,6 +90,17 @@ struct Harness {
     late: Vec<String>,
     /// (lane n11) Objects the front end made and handed the send side.
     objects: usize,
+    /// (lane n12) A frame's datagrams that arrived at its closing field and are read in the next frame (their lines,
+    /// the record's): taken from the live port before the next frame's own.
+    owed: Vec<String>,
+    /// (lane n12) What the menus handed the network after an update (by the frame's last field): the game's calls
+    /// after `zNetUpdate` (CreateLocalPersona's objects, UpdateLocalPersona's bytes), so they reach the send side
+    /// once the frame's own events have run (the update's, a blocking call's spin inside the menus) -- DME's state
+    /// as the menus see it, read at the next update.
+    menu: Vec<(u32, ui::lan::LanSend)>,
+    /// (lane n12) The front end's last field: past it (the load, not Rust's yet) our objects' field updates are the
+    /// record's `field out` lines again.
+    own_until: u32,
 }
 
 impl Harness {
@@ -113,13 +127,25 @@ impl Harness {
         }
     }
 
-    /// (MODE dme) The send side's events through `field`, its datagrams for that field made.
+    /// (MODE dme) The send side's datagrams for `field`: its events through the field before (a console's sends during
+    /// field F-1 reach the virtual LAN at the vertical blank F -- every `rt_comm_send_to` of the records is `out` one
+    /// field later), so a frame's update at F-1 runs here only after the frame that ran it (lane n12: the update's
+    /// callbacks are the frame's, its object pass reads what they wrote).
     fn run_sender(&mut self, field: u32) {
         if let Some(mut l) = self.send.take() {
-            while l.at < l.events.len() && l.events[l.at].0.field() <= field {
+            while l.at < l.events.len() && l.events[l.at].0.field() < field {
+                if l.events[l.at].0.field() > self.own_until {
+                    l.sender.own_fields = false;
+                }
                 let (ev, t) = &l.events[l.at];
                 l.sender.event(ev, &mut l.outs, &mut l.ins, *t);
                 l.at += 1;
+            }
+            // the menus' calls after the update they followed
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.menu).into_iter().partition(|(u, _)| *u < field);
+            self.menu = later;
+            for (_, s) in now {
+                self.objects += hand(&mut l, &s);
             }
             for w in std::mem::take(l.sender.wire.as_mut().unwrap()) {
                 let mut g = Dgram::from_line(&w.line).expect("an address");
@@ -175,16 +201,42 @@ impl ui::replay::Live for Harness {
     fn before(&mut self, i: usize, frames: &[Frame]) -> Frame {
         let a = if i == 0 { frames[0].field.saturating_sub(2) } else { frames[i - 1].field };
         // through the field after the frame's start -- or, for a frame that spins fields inside one call (DME's
-        // blocking connect: no menu sends there), through its last datagram's
-        let last_in = frames[i].net.iter().filter_map(|l| {
+        // blocking connect: no menu sends there), through the last datagram it READS (lane n12: one that arrives at
+        // the frame's closing field is read by the next frame -- exchanging through it would send the field after
+        // the frame's start before the frame ran, its update's object pass ahead of its callbacks)
+        let field_of = |l: &str| -> Option<u32> {
             let w: Vec<&str> = l.splitn(3, ' ').collect();
             (w.len() == 3 && w[1] == "in").then(|| w[0].parse::<u32>().ok()).flatten()
-        }).max();
-        self.exchange_to(last_in.map_or(a + 1, |x| x.max(a + 1)));
+        };
+        let mut q: VecDeque<u32> = std::iter::repeat_n(0, self.queue.len()).chain(self.owed.iter().filter_map(|l| field_of(l))).collect();
+        let mut last_read = None;
+        for l in &frames[i].net {
+            if let Some(x) = field_of(l) {
+                q.push_back(x);
+            } else if l.contains(" call sceBInetRecvFrom(") {
+                if let Some(x) = q.pop_front() {
+                    last_read = last_read.max(Some(x));
+                }
+            }
+        }
+        let upto = last_read.map_or(a + 1, |x| x.max(a + 1));
+        self.exchange_to(upto);
         let mut f = frames[i].clone();
         let mut reads = vec![];
-        for l in f.net.iter_mut() {
-            let w: Vec<&str> = l.split(' ').collect();
+        // the last frame's owed datagrams first (arrival order), then this frame's; those past `upto` owed on
+        let mut lines: Vec<(Option<usize>, String)> = std::mem::take(&mut self.owed).into_iter().map(|l| (None, l)).collect();
+        lines.extend(f.net.iter().cloned().enumerate().map(|(k, l)| (Some(k), l)));
+        for (k, l0) in lines {
+            let w: Vec<&str> = l0.split(' ').collect();
+            if w.len() == 5 && w[1] == "in" && w[0].parse::<u32>().unwrap_or(0) > upto {
+                self.owed.push(l0.clone());
+                continue;
+            }
+            let mut scratch = l0.clone();
+            let l = match k {
+                Some(k) => &mut f.net[k],
+                None => &mut scratch,
+            };
             if w.len() == 5 && w[1] == "in" {
                 let field: u32 = w[0].parse().unwrap_or(0);
                 match self.live.get_mut(&field).and_then(|q| q.pop_front()) {
@@ -225,42 +277,64 @@ impl ui::replay::Live for Harness {
         f
     }
 
-    fn after(&mut self, i: usize, frames: &[Frame], sent: &[ui::lan::LanSend]) {
+    fn after(&mut self, i: usize, frames: &[Frame], sent: &[ui::lan::LanSend], in_update: usize) {
         let a = if i == 0 { frames[0].field.saturating_sub(2) } else { frames[i - 1].field };
-        for s in sent {
+        for (k, s) in sent.iter().enumerate() {
             if *s == ui::lan::LanSend::Refresh {
                 self.make(a + 1, net::lobby::refresh().expect("the refresh"), [10, 0, 0, 255], "refresh");
             }
-            // (lane n11) CreateLocalPersona's objects from the Rust front end: DME sends them whole (the persona's
-            // m_c is the blather's index, DME's next free after the persona's)
-            // The blather is not handed in: its ten UI variables (MPLOCALSOP1-5, MPTAUNTMSG1-5) are a design's
-            // PERSISTENT UIVARs (RUN/UI/READERC.ZAR) the Rust front end has not loaded on this path -- its bytes stay
-            // the record's.
-            if let (ui::lan::LanSend::Objects { persona, .. }, Some(l)) = (s, self.send.as_mut()) {
-                let mut persona = persona.clone();
-                let next = l.sender.client.as_ref().map_or(0, |c| c.next_index());
-                persona[0xc..0xe].copy_from_slice(&(next + 1).to_le_bytes());
-                l.sender.objects.push((1, b"PersonaObject".to_vec(), persona, None));
-                self.objects += 1;
-            }
-            if let (ui::lan::LanSend::Persona(p), Some(l)) = (s, self.send.as_mut()) {
-                let mut p = p.clone();
-                let c = l.sender.client.as_ref();
-                let blather = c.and_then(|c| c.object(2, b"BlatherObject")).map_or(c.map_or(0, |c| c.next_index() + 1), |o| o.index);
-                p[0xc..0xe].copy_from_slice(&blather.to_le_bytes());
-                l.sender.set_object(1, b"PersonaObject", &p);
+            // (lane n12) an update's callbacks' calls reach DME now (this update's events run after this frame); the
+            // menus' after the update's
+            if k < in_update {
+                if let Some(l) = self.send.as_mut() {
+                    self.objects += hand(l, s);
+                }
+            } else {
+                let last = frames[i].field.saturating_sub(1).max(a);
+                if last < self.sent_upto {
+                    self.late.push(format!("the menus' {s:?} of frame {i} (its last field {last}, sent through {})", self.sent_upto));
+                }
+                self.menu.push((last, s.clone()));
             }
         }
+    }
+}
+
+/// (MODE dme) What the front end handed the network, to the send side: 1 for an object made.
+fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
+    match s {
+        // (lane n11) CreateLocalPersona's objects from the Rust front end: DME sends them whole (the persona's m_c is
+        // the blather's index, DME's next free after the persona's). (lane n12) The blather's too: its ten UI
+        // variables (MPLOCALSOP1-5, MPTAUNTMSG1-5) are dlgNetLogin's SOP and TAUNT texts' PERSISTENT UIVARs, made
+        // at that design's load (each LoadSpec's GetUIVar).
+        ui::lan::LanSend::Objects { persona, blather } => {
+            let mut persona = persona.clone();
+            let next = l.sender.client.as_ref().map_or(0, |c| c.next_index());
+            persona[0xc..0xe].copy_from_slice(&(next + 1).to_le_bytes());
+            l.sender.objects.push((1, b"PersonaObject".to_vec(), persona, None));
+            l.sender.objects.push((2, b"BlatherObject".to_vec(), blather.clone(), None));
+            2
+        }
+        ui::lan::LanSend::Persona(p) => {
+            let mut p = p.clone();
+            let c = l.sender.client.as_ref();
+            let blather = c.and_then(|c| c.object(2, b"BlatherObject")).map_or(c.map_or(0, |c| c.next_index() + 1), |o| o.index);
+            p[0xc..0xe].copy_from_slice(&blather.to_le_bytes());
+            l.sender.set_object(1, b"PersonaObject", &p);
+            0
+        }
+        _ => 0,
     }
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (dir, rec) = (&a[1], &a[2]);
-    let dme = a.get(3).is_some_and(|m| m == "dme" || m == "dme-own");
-    // (lane n11) `dme-own`: the persona's field updates DME's pass over the Rust front end's bytes, not the record's
-    // `field out` lines (which become the comparison)
-    let own = a.get(3).is_some_and(|m| m == "dme-own");
+    let dme = a.get(3).is_some_and(|m| m == "dme");
+    // (lane n11) the persona's field updates DME's pass over the Rust front end's bytes, not the record's `field out`
+    // lines (which become the comparison); (lane n12) the default in `dme`, the harness's order inside an update
+    // being the game's (the update's callbacks, then its object pass)
+    let own = dme;
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
     let frames = parse(&log);
     let (mut replayed, mut want): (BTreeMap<u32, Vec<Dgram>>, BTreeMap<u32, Vec<Dgram>>) = Default::default();
@@ -320,9 +394,13 @@ fn main() {
         sent: 0,
         late: vec![],
         objects: 0,
+        owed: vec![],
+        menu: vec![],
+        own_until: u32::MAX,
     };
     let r = ui::replay::run_live(fe, &frames, "dlgIntroScreen.rdr", usize::MAX, false, key, Some(&mut h)).expect("the boot screen");
     eprintln!("vlan_join: the front end {} of {} frames held, refused {:?}", r.frames_same, r.frames, r.refused);
+    h.own_until = frames.last().map_or(0, |f| f.field);
     // past the front end's record: the record's datagrams (and anything made but not yet sent)
     loop {
         h.send_held();

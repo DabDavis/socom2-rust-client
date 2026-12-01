@@ -238,6 +238,8 @@ pub enum Spec {
 pub struct UiVarSpec {
     pub name: Vec<u8>,
     pub value: Option<rdr::Value>,
+    /// (lane n12) LONGEVITY: zui.h's `UIVL_*` (temporary unless PERMANENT or PERSISTENT).
+    pub longevity: u8,
 }
 
 /// `CDlgObjSpec`'s UI variable, if the spec declares one.
@@ -251,9 +253,15 @@ pub fn ui_var_spec(spec: &Value) -> Option<UiVarSpec> {
     {
         value = v.item(0);
     }
+    let longevity = match findstring(b, b"LONGEVITY") {
+        Some(x) if x.eq_ignore_ascii_case(b"PERSISTENT") => crate::equip::UIVL_PERSISTENT,
+        Some(x) if x.eq_ignore_ascii_case(b"PERMANENT") => crate::equip::UIVL_PERMANENT,
+        _ => crate::equip::UIVL_TEMPORARY,
+    };
     Some(UiVarSpec {
         name,
         value: value.cloned(),
+        longevity,
     })
 }
 
