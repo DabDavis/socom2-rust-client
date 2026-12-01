@@ -305,7 +305,11 @@ pub struct TraceFeed {
 impl TraceFeed {
     /// For a record whose text `has_wf` the kit's fire trace (`[sim] Wf` lines).
     pub fn new(has_wf: bool) -> Self {
-        TraceFeed { local: Local::default(), obj: vec![0u8; 0x90], have_a: false, have_w: false, last_rounds: None, wf: has_wf }
+        // the body's set-up before the first `Hp` line (seal.cpp:1030-1048): full health, killer 255, kind -1 -- the
+        // record's full update carries those (0xff x 6, 255, 0); zeros sent the joiner a dead SEAL (lane n21)
+        let mut local = Local { health: [1.0; 6], health_max: [1.0; 6], ..Local::default() };
+        local.recreate();
+        TraceFeed { local, obj: vec![0u8; 0x90], have_a: false, have_w: false, last_rounds: None, wf: has_wf }
     }
 
     /// Whether the object has been written (the player's `a` and `Wa` lines seen).

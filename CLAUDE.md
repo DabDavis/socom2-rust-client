@@ -391,6 +391,13 @@ that cannot fail will lie).
     and `func_0063F4C8`'s `tLastRecv` check each read; in 8/9 (the key exchange: the accepting end from
     `func_00640EA0`) only the second; the key's ack (`func_00641308`) makes 11, which the same tick's switch makes 12
     with no read. Before DME is up the model now runs the connection (`RtConn::state`, `Ev::key_later`).
+  - (lane n21) **A SEAL starts at full health, killer 255, kind -1** (the body's set-up, seal.cpp:1030-1048): an object
+    fed zeros before the record's first `Hp` line sent the joiner a dead SEAL (health bytes 0). `TraceFeed::new` starts
+    there. And the SEAL's **first update after the spawn reads the teleport's exact matrix** (facing (-0, -0, -1):
+    heading `0x8001`), every later one the quaternion's (+0: `0x7fff`) -- the record sends the change one update later.
+  - (lane n21) `ui` cannot depend on `lan` (lan depends on ui): `vlan_join` takes it as a dev-dependency (examples only).
+  - (lane n21) The viewer's `--pad-rec` insists on the record's PickVariant draws (`PLAT_RAND_TRACE`); the LAN pairs carry
+    none -- `PADREC_DRAWS=0` runs the live stream (said in the comment, never read until this lane).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
