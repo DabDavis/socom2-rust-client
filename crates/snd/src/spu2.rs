@@ -32,6 +32,10 @@ pub enum Param {
     MVolR,
     AVolL,
     AVolR,
+    /// lane snd8: the effect unit's output volume (EVOL) and the core's routing (MMIX).
+    EVolL,
+    EVolR,
+    MMix,
 }
 
 /// Voice addresses (`SD_VA_*`).
@@ -231,12 +235,58 @@ impl Default for Voice {
     }
 }
 
+/// lane snd8: the core's effect unit, spu2.c's `vi_fx` -- a reverb from the hardware's documentation
+/// (psx-spx's reverb formula and 39-tap resampling filter), the registers in libsd's preset order,
+/// addresses in words relative to the buffer's moving origin.
+#[derive(Clone, Copy)]
+struct Fx {
+    on: bool,
+    esa: u32,
+    size: u32,
+    pos: u32,
+    d_apf: [i32; 2],
+    vol: [i16; 8],
+    addr: [i32; 20],
+    in_vol: [i16; 2],
+    evol: [i16; 2],
+    down: [[i16; 64]; 2],
+    up: [[i16; 64]; 2],
+    phase: u32,
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        Fx {
+            on: false,
+            esa: 0,
+            size: 0,
+            pos: 0,
+            d_apf: [0; 2],
+            vol: [0; 8],
+            addr: [0; 20],
+            in_vol: [0; 2],
+            evol: [0; 2],
+            down: [[0; 64]; 2],
+            up: [[0; 64]; 2],
+            phase: 0,
+        }
+    }
+}
+
+const FX_FIR: [i32; 39] = [
+    -1, 0, 2, 0, -10, 0, 35, 0, -103, 0, 266, 0, -616, 0, 1332, 0, -2960, 0, 10246, 16384, 10246, 0, -2960, 0,
+    1332, 0, -616, 0, 266, 0, -103, 0, 35, 0, -10, 0, 2, 0, -1,
+];
+
 #[derive(Clone, Copy, Default)]
 struct Core {
     v: [Voice; 24],
     mvol: [Vol; 2],
     avol: [u16; 2],
     endx: u32,
+    vmixe: [u32; 2],
+    mmix: u16,
+    fx: Fx,
 }
 
 /// The SPU2.
@@ -293,7 +343,130 @@ impl Spu2 {
             Param::MVolR => c.mvol[1].set(value),
             Param::AVolL => c.avol[0] = value,
             Param::AVolR => c.avol[1] = value,
+            Param::EVolL => c.fx.evol[0] = value as i16,
+            Param::EVolR => c.fx.evol[1] = value as i16,
+            Param::MMix => c.mmix = value,
         }
+    }
+
+    /// lane snd8: VMIXEL / VMIXER, each voice's send to the core's effect unit (24 bits).
+    pub fn set_vmixe(&mut self, core: usize, l: u32, r: u32) {
+        self.core[core & 1].vmixe = [l & 0xff_ffff, r & 0xff_ffff];
+    }
+
+    /// lane snd8: the effect unit from libsd's 32-halfword preset (`None`: only `on`), its buffer
+    /// `esa`/`size` in bytes, the work area cleared (spu2.c's `vi_spu2_set_fx`).
+    pub fn set_fx(&mut self, core: usize, regs: Option<&[u16; 32]>, esa: u32, size: u32, on: bool) {
+        let f = &mut self.core[core & 1].fx;
+        f.on = on;
+        if let Some(regs) = regs {
+            f.d_apf = [(regs[0] as i32) << 2, (regs[1] as i32) << 2];
+            for i in 0..8 {
+                f.vol[i] = regs[2 + i] as i16;
+            }
+            for i in 0..20 {
+                f.addr[i] = (regs[10 + i] as i32) << 2;
+            }
+            f.in_vol = [regs[30] as i16, regs[31] as i16];
+            f.esa = (esa >> 1) & RAM_WORDS_MASK;
+            f.size = size >> 1;
+            f.pos = 0;
+            if (f.esa + f.size) as usize <= RAM / 2 {
+                let a = f.esa as usize * 2;
+                self.ram[a..a + f.size as usize * 2].fill(0);
+            }
+        }
+    }
+
+    fn fx_rd(&self, ci: usize, off: i32) -> i32 {
+        let f = &self.core[ci].fx;
+        let a = ((f.pos as i64 + off as i64).rem_euclid(f.size as i64)) as u32;
+        self.word(f.esa + a) as i16 as i32
+    }
+
+    fn fx_wr(&mut self, ci: usize, off: i32, v: i32) {
+        let f = &self.core[ci].fx;
+        let a = ((f.pos as i64 + off as i64).rem_euclid(f.size as i64)) as u32;
+        let w = ((f.esa + a) & RAM_WORDS_MASK) as usize * 2;
+        let b = (clamp16(v) as i16 as u16).to_le_bytes();
+        self.ram[w] = b[0];
+        self.ram[w + 1] = b[1];
+    }
+
+    /// One 24 kHz step of the reverb (spu2.c's `vi_fx_step`).
+    fn fx_step(&mut self, ci: usize, lin: i32, rin: i32) -> (i32, i32) {
+        const LSAME: usize = 0;
+        const RSAME: usize = 1;
+        const LCOMB1: usize = 2;
+        const LCOMB2: usize = 4;
+        const DLSAME: usize = 6;
+        const DRSAME: usize = 7;
+        const LDIFF: usize = 8;
+        const RDIFF: usize = 9;
+        const LCOMB3: usize = 10;
+        const LCOMB4: usize = 12;
+        const DLDIFF: usize = 14;
+        const DRDIFF: usize = 15;
+        const LAPF1: usize = 16;
+        const LAPF2: usize = 18;
+        let f = self.core[ci].fx;
+        let m = f.addr;
+        let (viir, vwall, vapf1, vapf2) = (f.vol[0] as i32, f.vol[5] as i32, f.vol[6] as i32, f.vol[7] as i32);
+        let inp = [mul(lin, f.in_vol[0] as i32), mul(rin, f.in_vol[1] as i32)];
+        for (dst, src, i) in [(LSAME, DLSAME, 0), (RSAME, DRSAME, 1), (LDIFF, DRDIFF, 0), (RDIFF, DLDIFF, 1)] {
+            let prev = self.fx_rd(ci, m[dst] - 1);
+            let v = mul(inp[i] + mul(self.fx_rd(ci, m[src]), vwall) - prev, viir) + prev;
+            self.fx_wr(ci, m[dst], v);
+        }
+        let mut out = [0i32; 2];
+        for k in 0..2 {
+            let mut o = mul(f.vol[1] as i32, self.fx_rd(ci, m[LCOMB1 + k]))
+                + mul(f.vol[2] as i32, self.fx_rd(ci, m[LCOMB2 + k]))
+                + mul(f.vol[3] as i32, self.fx_rd(ci, m[LCOMB3 + k]))
+                + mul(f.vol[4] as i32, self.fx_rd(ci, m[LCOMB4 + k]));
+            let a1 = self.fx_rd(ci, m[LAPF1 + k] - f.d_apf[0]);
+            o = clamp16(o - mul(vapf1, a1));
+            self.fx_wr(ci, m[LAPF1 + k], o);
+            o = clamp16(mul(o, vapf1) + a1);
+            let a2 = self.fx_rd(ci, m[LAPF2 + k] - f.d_apf[1]);
+            o = clamp16(o - mul(vapf2, a2));
+            self.fx_wr(ci, m[LAPF2 + k], o);
+            out[k] = clamp16(mul(o, vapf2) + a2);
+        }
+        let f = &mut self.core[ci].fx;
+        f.pos = if f.pos + 1 >= f.size { 0 } else { f.pos + 1 };
+        (out[0], out[1])
+    }
+
+    /// The unit at 48 kHz (spu2.c's `vi_fx_run`): filtered down, a step every other sample, filtered
+    /// back up zero-stuffed (twice the gain).
+    fn fx_run(&mut self, ci: usize, l: i32, r: i32) -> (i32, i32) {
+        let p = (self.core[ci].fx.phase & 63) as usize;
+        self.core[ci].fx.down[0][p] = clamp16(l) as i16;
+        self.core[ci].fx.down[1][p] = clamp16(r) as i16;
+        if self.core[ci].fx.phase & 1 != 0 {
+            let mut inp = [0i32; 2];
+            for ch in 0..2 {
+                let d = &self.core[ci].fx.down[ch];
+                let a: i32 = (0..39).map(|k| d[(p + 64 - 38 + k) & 63] as i32 * FX_FIR[k]).sum();
+                inp[ch] = clamp16(a >> 15);
+            }
+            let f = self.core[ci].fx;
+            let out = if f.on && f.size != 0 { self.fx_step(ci, inp[0], inp[1]) } else { (0, 0) };
+            self.core[ci].fx.up[0][p] = out.0 as i16;
+            self.core[ci].fx.up[1][p] = out.1 as i16;
+        } else {
+            self.core[ci].fx.up[0][p] = 0;
+            self.core[ci].fx.up[1][p] = 0;
+        }
+        let mut acc = [0i32; 2];
+        for ch in 0..2 {
+            let u = &self.core[ci].fx.up[ch];
+            let a: i32 = (0..39).map(|k| u[(p + 64 - 38 + k) & 63] as i32 * FX_FIR[k]).sum();
+            acc[ch] = clamp16(a >> 14);
+        }
+        self.core[ci].fx.phase = self.core[ci].fx.phase.wrapping_add(1);
+        (acc[0], acc[1])
     }
 
     /// A voice's register as read back (VOLL/VOLR the register, ENVX not exposed).
@@ -467,9 +640,20 @@ impl Spu2 {
                 self.voice_run(0, n, &mut l0, &mut r0);
             }
         }
+        let (mut wl, mut wr) = (0i32, 0i32);
         for n in 0..24 {
             if self.core[1].v[n].adsr.phase != Phase::Stopped {
-                self.voice_run(1, n, &mut l1, &mut r1);
+                let (mut vl, mut vr) = (0i32, 0i32);
+                self.voice_run(1, n, &mut vl, &mut vr);
+                l1 += vl;
+                r1 += vr;
+                // lane snd8: a voice's send to core 1's effect unit
+                if self.core[1].vmixe[0] >> n & 1 != 0 {
+                    wl += vl;
+                }
+                if self.core[1].vmixe[1] >> n & 1 != 0 {
+                    wr += vr;
+                }
             }
         }
         let c0 = &self.core[0];
@@ -477,8 +661,25 @@ impl Spu2 {
         // core 0's output, at its master volume, is core 1's external input
         let l0 = apply(clamp16(l0), c0.mvol[0].e.level as i16 as i32);
         let r0 = apply(clamp16(r0), c0.mvol[1].e.level as i16 as i32);
-        let l1 = clamp16(l1) + apply(l0, c1.avol[0] as i16 as i32);
-        let r1 = clamp16(r1) + apply(r0, c1.avol[1] as i16 as i32);
+        let el = apply(l0, c1.avol[0] as i16 as i32);
+        let er = apply(r0, c1.avol[1] as i16 as i32);
+        let mut l1 = clamp16(l1) + el;
+        let mut r1 = clamp16(r1) + er;
+        // lane snd8: core 1's effect unit -- the sends and, by MMIX's bits 1/0 (cmd 100), the external
+        // input; its output at EVOL into the core's mix
+        if c1.fx.on && c1.fx.size != 0 {
+            if c1.mmix & 2 != 0 {
+                wl += el;
+            }
+            if c1.mmix & 1 != 0 {
+                wr += er;
+            }
+            let (fl, fr) = self.fx_run(1, clamp16(wl), clamp16(wr));
+            let c1 = &self.core[1];
+            l1 += apply(fl, c1.fx.evol[0] as i32);
+            r1 += apply(fr, c1.fx.evol[1] as i32);
+        }
+        let c1 = &self.core[1];
         [
             apply(clamp16(l1), c1.mvol[0].e.level as i16 as i32) as i16,
             apply(clamp16(r1), c1.mvol[1].e.level as i16 as i32) as i16,
@@ -496,4 +697,8 @@ impl Spu2 {
 
 fn clamp16(x: i32) -> i32 {
     x.clamp(-32768, 32767)
+}
+
+fn mul(a: i32, b: i32) -> i32 {
+    a.wrapping_mul(b) >> 15
 }

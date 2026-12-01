@@ -123,12 +123,68 @@ struct Handler {
     paused: bool,
     regs: [i8; 4],
     vmask: u64,
-    av_on: bool,
-    av_from: i32,
-    av_to: i32,
-    av_ticks: i32,
-    av_left: i32,
-    av_final: bool,
+    /// lane snd8: AutoVol (34) and SetSoundParams' pan glide (33's mask 4); the glide's unwrapped place.
+    vol_ramp: Ramp,
+    pan_ramp: Ramp,
+    pan_u: i32,
+}
+
+/// lane snd8: the IRX's ramps (0x38B4 AutoVol, 0x29E0 AutoPan; callbacks 0x3B90 / 0x2D14), snd989.c's
+/// `struct ramp`: a target, and either +-1 every `reload` ticks (`slow`) or a step in 32nds a tick.
+#[derive(Default, Clone, Copy)]
+struct Ramp {
+    on: bool,
+    slow: bool,
+    counter: i32,
+    reload: i32,
+    step: i32,
+    target: i32,
+    stop: bool,
+}
+
+impl Ramp {
+    fn start(&mut self, target: i32, d: i32, time: i32) {
+        self.on = true;
+        self.target = target;
+        if d.abs() < time {
+            self.slow = true;
+            self.reload = (time / d).abs();
+            self.counter = self.reload;
+            self.step = if d < 0 { -1 } else { 1 };
+        } else {
+            self.slow = false;
+            self.counter = 0;
+            self.reload = 0;
+            self.step = d * 32 / time;
+        }
+    }
+
+    fn due(&mut self) -> bool {
+        if !self.on {
+            return false;
+        }
+        if self.slow {
+            self.counter -= 1;
+            if self.counter > 0 {
+                return false;
+            }
+            self.counter = self.reload;
+        }
+        true
+    }
+
+    fn next(&self, cur: i32) -> i32 {
+        if self.step.abs() >= 2 {
+            ((cur * 32 + self.step).wrapping_mul(2048) >> 16) as i16 as i32
+        } else {
+            (cur + self.step) as i16 as i32
+        }
+    }
+
+    /// The step clamped at the target.
+    fn clamp(&self, v: i32) -> i32 {
+        if (self.step > 0 && v > self.target) || (self.step < 0 && v < self.target) { self.target } else { v }
+    }
 }
 
 const NCHAN: usize = 8;
@@ -161,6 +217,51 @@ struct Stream {
     looped: bool,
     restart_at: u32,
     keyed_tick: u32,
+    /// lane snd8: the IRX's handler +16 / +18 (0..127, degrees), PauseSound's and StopSound's state,
+    /// the ramps, 44's second location and sixth/seventh words (0 on every call this game makes).
+    cur_vol: i32,
+    cur_pan: i32,
+    paused: bool,
+    stopping: bool,
+    vol_ramp: Ramp,
+    pan_ramp: Ramp,
+    pan_u: i32,
+    loc2: u32,
+    parent: i32,
+    prio: i32,
+}
+
+/// lane snd8: libsd's effect presets as sceSdSetEffectAttr writes them (ps2sdk iop/sound/libsd/src/
+/// effect.c, EffectParams / EffectSizes: Sony's libsd values), as snd989.c has them.
+const FX_PRESETS: [[u32; 16]; 10] = [
+    [0, 0, 0, 0, 0, 0x00010001, 0, 0, 0, 0x00010001, 0, 0, 0, 0, 0, 0],
+    [0x005B007D, 0x54B86D80, 0x0000BED0, 0xBA800000, 0x53005800, 0x033304D6, 0x022703F0, 0x01EF0374,
+     0x01B70336, 0x01B60335, 0x01B50334, 0x01B50334, 0x01B50334, 0x013601B4, 0x005C00B8, 0x80008000],
+    [0x00250033, 0x4FA870F0, 0x4410BCE0, 0x9C00C0F0, 0x4EC05280, 0x031B03E4, 0x02AF03A4, 0x02660372,
+     0x025D031C, 0x018E025C, 0x0135022F, 0x00B701D2, 0x00B5018F, 0x008000B4, 0x0026004C, 0x80008000],
+    [0x007F00B1, 0x4FA870F0, 0x4510BCE0, 0xB4C0BEF0, 0x4EC05280, 0x076B0904, 0x065F0824, 0x061607A2,
+     0x05ED076C, 0x042E05EC, 0x0305050F, 0x02B70462, 0x0265042F, 0x01B20264, 0x00800100, 0x80008000],
+    [0x00A900E3, 0x4FA86F60, 0x4510BCE0, 0xA680BEF0, 0x52C05680, 0x0B580DFB, 0x0A3C0D09, 0x09730BD9,
+     0x08DA0B59, 0x05E908D9, 0x04B007EC, 0x03D206EF, 0x031D05EA, 0x0238031C, 0x00AA0154, 0x80008000],
+    [0x013901A5, 0x50006000, 0xB8004C00, 0xC000BC00, 0x5C006000, 0x11BB15BA, 0x10BD14C2, 0x0DC111BC,
+     0x0DC311C0, 0x09C10DC0, 0x07C10BC4, 0x06CD0A00, 0x05C109C2, 0x041A05C0, 0x013A0274, 0x80008000],
+    [0x0231033D, 0x50007E00, 0xB000B400, 0xB0004C00, 0x54006000, 0x1A311ED6, 0x183B1D14, 0x16B21BC2,
+     0x15EF1A32, 0x105515EE, 0x0F2D1334, 0x0C5D11F6, 0x0AE11056, 0x07A20AE0, 0x02320464, 0x80008000],
+    [0x00030003, 0x7FFF7FFF, 0, 0x81000000, 0, 0x0FFD1FFD, 0x00091009, 0,
+     0x00091009, 0x1FFF1FFF, 0x1FFE1FFE, 0x1FFE1FFE, 0x1FFE1FFE, 0x10041008, 0x00040008, 0x80008000],
+    [0x00030003, 0x7FFF7FFF, 0, 0, 0, 0x0FFD1FFD, 0x00091009, 0,
+     0x00091009, 0x1FFF1FFF, 0x1FFE1FFE, 0x1FFE1FFE, 0x1FFE1FFE, 0x10041008, 0x00040008, 0x80008000],
+    [0x00130017, 0x4FA870F0, 0x4510BCE0, 0x8500BEF0, 0x54C05F80, 0x02AF0371, 0x01DF02E5, 0x01D702B0,
+     0x026A0358, 0x011E01D6, 0x00B1012D, 0x0059011F, 0x00E301A0, 0x00400058, 0x00140028, 0x80008000],
+];
+const FX_SIZES: [u16; 10] = [0x1, 0x26C, 0x1F4, 0x484, 0x6FE, 0xADE, 0xF6C, 0x1804, 0x1804, 0x3C0];
+
+/// AutoReverb's per core and side depth: snd989.c's `fx_depth`.
+#[derive(Default, Clone, Copy)]
+struct Depth {
+    cur: i32,
+    target: i32,
+    step: i32,
 }
 
 /// The server and its SPU2.
@@ -194,6 +295,12 @@ pub struct Server<D: Disc> {
     stream_serial: u32,
     /// Samples mixed (from the run's sample 0: the WAV's first).
     mixed: u64,
+    /// lane snd8: each core's voices sending to its effect unit; the effect unit's type, depth and
+    /// core 1's MMIX (cmd 100).
+    vmixe: [u32; 2],
+    fx_type: [i32; 2],
+    fx_depth: [[Depth; 2]; 2],
+    mmix: u16,
 }
 
 /// Why the server cannot start.
@@ -231,6 +338,10 @@ impl<D: Disc> Server<D> {
             streams: [Stream::default(); NSTREAM],
             stream_serial: 0,
             mixed: 0,
+            vmixe: [0; 2],
+            fx_type: [-1; 2],
+            fx_depth: [[Depth::default(); 2]; 2],
+            mmix: 0x0F0C,
         }
     }
 
@@ -564,6 +675,12 @@ impl<D: Disc> Server<D> {
         self.spu.set_addr(core, n, Addr::Ssa, ssa);
         self.spu.set_param(core, n, Param::Adsr1, le16(&tone, 0x0A));
         self.spu.set_param(core, n, Param::Adsr2, le16(&tone, 0x0C));
+        // lane snd8: the tone's flag 1 (+0x0E) sends the voice to the effect unit (0x17E78)
+        if le16(&tone, 0x0E) & 1 != 0 {
+            self.vmixe[core] |= 1 << n;
+        } else {
+            self.vmixe[core] &= !(1u32 << n);
+        }
         self.kon_pending[core] |= 1 << n;
         self.koff_pending[core] &= !(1u32 << n);
         0
@@ -577,7 +694,10 @@ impl<D: Disc> Server<D> {
                 let (vl, vr) = self.make_volume(hd.cur_vol, hd.cur_pan, self.voices[i].tvol, self.voices[i].tpan);
                 self.voices[i].vl = vl;
                 self.voices[i].vr = vr;
-                self.voice_write_volume(i);
+                if !hd.paused {
+                    // 0x5FB0 at 0x626C: a paused sound's voices keep their 0
+                    self.voice_write_volume(i);
+                }
             }
         }
     }
@@ -629,6 +749,55 @@ impl<D: Disc> Server<D> {
         self.handler_kill_voices(h);
         self.handlers[h].vmask = 0;
         self.handler_free(h);
+    }
+
+    /// lane snd8: SetVolPan on a block sound (0x5FB0): a volume below zero absolute (-vol*1024/127),
+    /// 0x7FFFFFFF kept; a pan of -1 the SFX's own, -2 kept.
+    fn handler_setvolpan(&mut self, h: usize, vol: i32, pan: i32) {
+        if vol < 0 {
+            self.handlers[h].app_vol = (-vol << 10) / 127;
+        } else if vol != 0x7FFF_FFFF {
+            self.handlers[h].app_vol = vol;
+        }
+        if pan == -1 {
+            let hdl = self.handlers[h];
+            self.handlers[h].app_pan = le16(&self.banks[hdl.bank].file, hdl.rec + 2) as i16 as i32;
+        } else if pan != -2 {
+            self.handlers[h].app_pan = pan;
+        }
+        self.handler_retune(h);
+    }
+
+    /// PauseSound / ContinueSound on a block sound (0x188C8 / 0x18B60).
+    fn handler_pause(&mut self, h: usize) {
+        if self.handlers[h].paused {
+            return;
+        }
+        self.handlers[h].paused = true;
+        let m = self.handlers[h].vmask;
+        for i in 0..NVOICE {
+            if m & (1u64 << i) != 0 {
+                self.spu.set_param(i / 24, i % 24, Param::VolL, 0);
+                self.spu.set_param(i / 24, i % 24, Param::VolR, 0);
+                self.spu.set_param(i / 24, i % 24, Param::Pitch, 0);
+            }
+        }
+    }
+
+    fn handler_continue(&mut self, h: usize) {
+        if !self.handlers[h].paused {
+            return;
+        }
+        let m = self.handlers[h].vmask;
+        for i in 0..NVOICE {
+            if m & (1u64 << i) != 0 {
+                self.voice_write_volume(i);
+                let v = self.voices[i];
+                let p = tone_pitch(self.tone(v.tone), v.note, v.fine, v.pb, v.pm);
+                self.spu.set_param(i / 24, i % 24, Param::Pitch, p as u16);
+            }
+        }
+        self.handlers[h].paused = false;
     }
 
     fn reg_get(&self, h: usize, r: i32) -> Option<i8> {
@@ -1004,9 +1173,8 @@ impl<D: Disc> Server<D> {
         for k in 0..st.nch {
             let vi = st.voice[k];
             let (core, n) = (vi / 24, vi % 24);
-            let pan = if st.nch == 2 { if k == 1 { 90 } else { 270 } } else { st.pan };
-            let v = (st.vol * 127) >> 10;
-            let (vl, vr) = self.make_volume(v.clamp(0, 127), pan, 127, 0);
+            let pan = st.cur_pan + if st.nch == 2 { if k == 1 { 90 } else { 270 } } else { 0 };
+            let (vl, vr) = self.make_volume(st.cur_vol, pan, 127, 0);
             self.voices[vi].vl = vl;
             self.voices[vi].vr = vr;
             self.voice_write_volume(vi);
@@ -1015,6 +1183,7 @@ impl<D: Disc> Server<D> {
             self.spu.set_addr(core, n, Addr::Ssa, ssa);
             self.spu.set_param(core, n, Param::Adsr1, STREAM_ADSR1);
             self.spu.set_param(core, n, Param::Adsr2, STREAM_ADSR2);
+            self.vmixe[core] &= !(1u32 << n); // (0x19000 with 0: no send)
             self.kon_pending[core] |= 1 << n;
             self.koff_pending[core] &= !(1u32 << n);
         }
@@ -1025,7 +1194,7 @@ impl<D: Disc> Server<D> {
     fn play_stream(&mut self, w: &[u32]) -> u32 {
         let wd = |i: usize| w.get(i).copied().unwrap_or(0);
         let (loc1, w2, w3) = (wd(0), wd(2), wd(3));
-        let off1 = w2 & 0xFFFF;
+        let mut off1 = w2 & 0xFFFF;
         let vol = (w2 >> 16) as i16 as i32;
         let pan = (w3 >> 16) as i16 as i32;
         let group = wd(4) as i32;
@@ -1043,6 +1212,11 @@ impl<D: Disc> Server<D> {
             // the file as it is, header too: the voice starts past it
             st.bytes = st.bytes.wrapping_add(0x30);
             st.ssa_off = 0x30;
+            // lane snd8: a .VAG starting inside its sector is streamed from the sector's start (its
+            // chunks on the disc's sectors, the voice that far into the half: PCSX2's radio at 640)
+            st.bytes = st.bytes.wrapping_add(off1 % 2048);
+            st.ssa_off += off1 % 2048;
+            off1 -= off1 % 2048;
         } else if &h[..4] == b" KPV" {
             st.nch = if le32(h, 0x14) == 2 { 2 } else { 1 };
             st.bytes = le32(h, 4);
@@ -1088,6 +1262,11 @@ impl<D: Disc> Server<D> {
             st.looped = wd(7) & 4 != 0;
             st.vol = vol;
             st.pan = pan;
+            st.cur_vol = ((vol * 127) >> 10).clamp(0, 127);
+            st.cur_pan = if st.nch == 2 { 0 } else { pan };
+            st.loc2 = wd(1);
+            st.parent = wd(5) as i32;
+            st.prio = wd(6) as i32;
             let hb = self.chan_bytes / 2;
             st.chunks = (st.bytes + hb - 1) / hb;
         }
@@ -1106,6 +1285,78 @@ impl<D: Disc> Server<D> {
         self.streams[s].handle = handle;
         self.stream_program(s);
         handle
+    }
+
+    /// lane snd8: a stream's SetVolPan (0x16898): 0x1661C's volume (below zero absolute, 0x7FFFFFFF
+    /// kept, else vol*127>>10, at most 127), 0x16660's pan (-1 is 0, -2 kept, else wrapped), each voice
+    /// at its own pan (a .VPK's 270 / 90).
+    fn stream_volpan(&mut self, s: usize, vol: i32, mut pan: i32) {
+        {
+            let st = &mut self.streams[s];
+            if vol < 0 {
+                st.cur_vol = -vol;
+            } else if vol != 0x7FFF_FFFF {
+                st.cur_vol = (vol * 127) >> 10;
+            }
+            if st.cur_vol > 127 {
+                st.cur_vol = 127;
+            }
+            if pan == -1 {
+                st.cur_pan = 0;
+            } else if pan != -2 {
+                while pan >= 360 {
+                    pan -= 360;
+                }
+                while pan < 0 {
+                    pan += 360;
+                }
+                st.cur_pan = pan;
+            }
+        }
+        let st = self.streams[s];
+        for k in 0..st.nch {
+            let vi = st.voice[k];
+            let (vl, vr) =
+                self.make_volume(st.cur_vol, st.cur_pan + if st.nch == 2 { if k == 1 { 90 } else { 270 } } else { 0 }, 127, 0);
+            self.voices[vi].vl = vl;
+            self.voices[vi].vr = vr;
+            if !st.paused {
+                self.voice_write_volume(vi);
+            }
+        }
+    }
+
+    /// PauseSound / ContinueSound on a stream (0x106D8 / 0x1092C).
+    fn stream_pause(&mut self, s: usize) {
+        if self.streams[s].paused {
+            return;
+        }
+        self.streams[s].paused = true;
+        let st = self.streams[s];
+        for k in 0..st.nch {
+            let vi = st.voice[k];
+            self.spu.set_param(vi / 24, vi % 24, Param::VolL, 0);
+            self.spu.set_param(vi / 24, vi % 24, Param::VolR, 0);
+            self.spu.set_param(vi / 24, vi % 24, Param::Pitch, 0);
+        }
+    }
+
+    fn stream_continue(&mut self, s: usize) {
+        if !self.streams[s].paused {
+            return;
+        }
+        self.streams[s].paused = false;
+        let st = self.streams[s];
+        for k in 0..st.nch {
+            let vi = st.voice[k];
+            self.spu.set_param(vi / 24, vi % 24, Param::Pitch, (st.rate.wrapping_mul(4096) / 48000) as u16);
+            self.voice_write_volume(vi);
+        }
+    }
+
+    /// StopSound on a stream (0x10C64): silenced and keyed off at the next tick.
+    fn stream_stop(&mut self, s: usize) {
+        self.streams[s].stopping = true;
     }
 
     fn stream_end(&mut self, s: usize, now: bool) {
@@ -1140,6 +1391,39 @@ impl<D: Disc> Server<D> {
                 self.stream_program(s);
                 continue;
             }
+            if st.used && st.stopping {
+                // StopSound's: silenced and keyed off at this tick
+                for k in 0..st.nch {
+                    let vi = st.voice[k];
+                    self.spu.set_param(vi / 24, vi % 24, Param::VolL, 0);
+                    self.spu.set_param(vi / 24, vi % 24, Param::VolR, 0);
+                    self.spu.set_param(vi / 24, vi % 24, Param::Pitch, 0);
+                }
+                self.stream_end(s, true);
+                continue;
+            }
+            if st.used && !st.paused && self.streams[s].vol_ramp.due() {
+                let r = self.streams[s].vol_ramp;
+                let v = r.clamp(r.next(self.streams[s].cur_vol));
+                self.stream_volpan(s, -v, -2);
+                if v == r.target {
+                    self.streams[s].vol_ramp.on = false;
+                    if r.stop {
+                        self.stream_stop(s);
+                        continue;
+                    }
+                }
+            }
+            if st.used && !st.paused && self.streams[s].pan_ramp.due() {
+                let r = self.streams[s].pan_ramp;
+                let p = r.clamp(r.next(self.streams[s].pan_u));
+                self.streams[s].pan_u = p;
+                self.stream_volpan(s, 0x7FFF_FFFF, p.rem_euclid(360));
+                if p == r.target {
+                    self.streams[s].pan_ramp.on = false;
+                }
+            }
+            let st = self.streams[s];
             if !st.used || !st.keyed {
                 continue;
             }
@@ -1207,25 +1491,33 @@ impl<D: Disc> Server<D> {
 
     fn tick(&mut self) {
         self.ticks += 1;
+        self.fx_tick();
         // AutoVol ramps, then the grains
         for h in 0..NHANDLER {
             if !self.handlers[h].used {
                 continue;
             }
-            let hd = self.handlers[h];
-            if hd.av_on && !hd.paused {
-                let left = hd.av_left - 1;
-                let app = hd.av_to + (hd.av_from - hd.av_to) * left / (if hd.av_ticks != 0 { hd.av_ticks } else { 1 });
-                self.handlers[h].av_left = left;
-                self.handlers[h].app_vol = app;
-                self.handler_retune(h);
-                if left <= 0 {
-                    self.handlers[h].av_on = false;
-                    if hd.av_final {
-                        // the ramp's end stops the sound (CSndInstance::FadeOut's 2)
+            if !self.handlers[h].paused && self.handlers[h].vol_ramp.due() {
+                // 0x3B90: the volume a step on, absolute
+                let r = self.handlers[h].vol_ramp;
+                let v = r.clamp(r.next(self.handlers[h].cur_vol));
+                self.handler_setvolpan(h, -v, -2);
+                if v == r.target {
+                    self.handlers[h].vol_ramp.on = false;
+                    if r.stop {
                         self.handler_stop(h);
                         continue;
                     }
+                }
+            }
+            if !self.handlers[h].paused && self.handlers[h].pan_ramp.due() {
+                // 0x2D14: the pan a step on
+                let r = self.handlers[h].pan_ramp;
+                let p = r.clamp(r.next(self.handlers[h].pan_u));
+                self.handlers[h].pan_u = p;
+                self.handler_setvolpan(h, 0x7FFF_FFFF, p.rem_euclid(360));
+                if p == r.target {
+                    self.handlers[h].pan_ramp.on = false;
                 }
             }
             let hd = &mut self.handlers[h];
@@ -1243,6 +1535,10 @@ impl<D: Disc> Server<D> {
         for c in 0..2 {
             if self.koff_pending[c] != 0 {
                 self.spu.key_off(c, self.koff_pending[c]);
+            }
+            if self.kon_pending[c] != 0 || self.koff_pending[c] != 0 {
+                // 0x1801C: VMIXEL/VMIXER before KON
+                self.spu.set_vmixe(c, self.vmixe[c], self.vmixe[c]);
             }
             if self.kon_pending[c] != 0 {
                 self.spu.key_on(c, self.kon_pending[c]);
@@ -1265,10 +1561,114 @@ impl<D: Disc> Server<D> {
             }
             for h in 0..NHANDLER {
                 let hd = &self.handlers[h];
-                if hd.used && hd.next == -1 && hd.vmask == 0 && !hd.av_on {
+                if hd.used && hd.next == -1 && hd.vmask == 0 && !hd.vol_ramp.on {
                     self.handler_free(h);
                 }
             }
+        }
+    }
+
+    // ---- lane snd8: the effect unit (cmds 14, 16, 80, 100), snd989.c's fx_* -------------------------
+
+    fn fx_write_depth(&mut self, core: usize) {
+        self.spu.set_param(core, 0, Param::EVolL, self.fx_depth[core][0].cur as u16);
+        self.spu.set_param(core, 0, Param::EVolR, self.fx_depth[core][1].cur as u16);
+    }
+
+    /// SetReverbType for one core (0xCB30): a new type zeroes the depth; the preset, its work area at
+    /// the top of SPU RAM.
+    fn fx_set_type(&mut self, core: usize, ty: i32) {
+        if !(0..=9).contains(&ty) {
+            return;
+        }
+        if ty != self.fx_type[core] {
+            for side in 0..2 {
+                self.fx_depth[core][side].cur = 0;
+                self.fx_depth[core][side].step = 0;
+            }
+            self.fx_write_depth(core);
+        }
+        self.fx_type[core] = ty;
+        let mut regs = [0u16; 32];
+        for i in 0..16 {
+            regs[2 * i] = FX_PRESETS[ty as usize][i] as u16;
+            regs[2 * i + 1] = (FX_PRESETS[ty as usize][i] >> 16) as u16;
+        }
+        let size = (FX_SIZES[ty as usize] as u32) << 4;
+        self.spu.set_fx(core, Some(&regs), 0x20_0000 - size, size, ty != 0);
+    }
+
+    /// AutoReverb on one core and side (0x357C).
+    fn fx_auto(&mut self, core: usize, side: usize, depth: i32, time: i32) {
+        let d = depth - self.fx_depth[core][side].cur;
+        if time == 0 {
+            self.fx_depth[core][side].cur = depth;
+            self.fx_depth[core][side].step = 0;
+            self.fx_write_depth(core);
+            return;
+        }
+        if d == 0 {
+            return;
+        }
+        self.fx_depth[core][side].target = depth;
+        self.fx_depth[core][side].step = if d.abs() < time { if d < 0 { -1 } else { 1 } } else { d / time };
+    }
+
+    fn fx_tick(&mut self) {
+        for c in 0..2 {
+            for side in 0..2 {
+                let x = self.fx_depth[c][side];
+                if x.step == 0 {
+                    continue;
+                }
+                let mut v = x.cur + x.step;
+                if (x.step > 0 && v > x.target) || (x.step < 0 && v < x.target) {
+                    v = x.target;
+                }
+                self.fx_depth[c][side].cur = v;
+                self.fx_write_depth(c);
+                if v == x.target {
+                    self.fx_depth[c][side].step = 0;
+                }
+            }
+        }
+    }
+
+    /// SetSoundParams' mask 4 (0x29E0 at direction 0, time 30, mode 4): the pan glided the short way
+    /// round over 30 * distance / 180 ticks, at once when that is 0.
+    fn autopan(&mut self, s: Option<usize>, h: usize, pan: i32) {
+        let cur = match s {
+            Some(s) => self.streams[s].cur_pan,
+            None => self.handlers[h].cur_pan,
+        };
+        let mut d = pan - cur;
+        if d < 0 {
+            d += 360;
+        }
+        if d.abs() >= 181 {
+            d -= 360;
+        }
+        let time = 30 * d.abs() / 180;
+        let r = match s {
+            Some(s) => &mut self.streams[s].pan_ramp,
+            None => &mut self.handlers[h].pan_ramp,
+        };
+        if time == 0 {
+            r.on = false;
+            match s {
+                Some(s) => self.stream_volpan(s, 0x7FFF_FFFF, pan),
+                None => self.handler_setvolpan(h, 0x7FFF_FFFF, pan),
+            }
+            return;
+        }
+        if d == 0 {
+            r.on = false;
+            return;
+        }
+        r.start(cur + d, d, time);
+        match s {
+            Some(s) => self.streams[s].pan_u = cur,
+            None => self.handlers[h].pan_u = cur,
         }
     }
 
@@ -1360,17 +1760,52 @@ impl<D: Disc> Server<D> {
             12 => self.playback_mode,
             17 | 18 => self.play_sound(wd(0), wi(1), wi(2), wi(3), wd(4) as i16 as i32, wd(5) as i16 as i32) as i32,
             19 | 20 => {
-                if let Some(h) = self.handler_of(wd(0)) {
-                    self.handlers[h].paused = no == 19;
+                // Pause/ContinueSound (0xC28C / 0xC32C): the voices held silent, streams too
+                let hd = wd(0);
+                if let Some(s) = self.stream_of(hd) {
+                    if no == 19 { self.stream_pause(s) } else { self.stream_continue(s) }
+                } else if let Some(h) = self.handler_of(hd) {
+                    if no == 19 { self.handler_pause(h) } else { self.handler_continue(h) }
                 }
                 0
             }
             21 => {
                 let hd = wd(0);
                 if let Some(s) = self.stream_of(hd) {
-                    self.stream_end(s, true);
+                    self.stream_stop(s);
                 } else if let Some(h) = self.handler_of(hd) {
                     self.handler_stop(h);
+                }
+                0
+            }
+            22 | 23 => {
+                // 0xD900 / 0xDA6C: every sound (streams too) whose group's bit is in the mask
+                let mask = wd(0);
+                for s in 0..NSTREAM {
+                    let st = self.streams[s];
+                    if st.used && !st.stopping && (0..32).contains(&st.group) && mask >> st.group & 1 != 0 {
+                        if no == 22 { self.stream_pause(s) } else { self.stream_continue(s) }
+                    }
+                }
+                for h in 0..NHANDLER {
+                    let hd = self.handlers[h];
+                    if hd.used && (0..32).contains(&hd.group) && mask >> hd.group & 1 != 0 {
+                        if no == 22 { self.handler_pause(h) } else { self.handler_continue(h) }
+                    }
+                }
+                0
+            }
+            24 => {
+                // 0xDB38: every sound stopped, streams too
+                for s in 0..NSTREAM {
+                    if self.streams[s].used {
+                        self.stream_end(s, true);
+                    }
+                }
+                for h in 0..NHANDLER {
+                    if self.handlers[h].used {
+                        self.handler_stop(h);
+                    }
                 }
                 0
             }
@@ -1379,27 +1814,38 @@ impl<D: Disc> Server<D> {
                 if self.stream_of(hd).is_some() || self.handler_of(hd).is_some() { hd as i32 } else { 0 }
             }
             27 | 33 => {
+                // SetSoundVolPan (0xBC28) / SetSoundParams_CB (0xBCBC): mask 1 the volume, 2 the pan at
+                // once, 4 the pan glided (2 dropped when both), 8 the pitch modifier, 16 the bend
                 let hd = wd(0);
-                let (mask, base) = if no == 33 { (wi(1), 2) } else { (3, 1) };
-                if self.stream_of(hd).is_some() {
-                    return Ok(hd as i32);
+                let (mut mask, base) = if no == 33 { (wi(1), 2) } else { (3, 1) };
+                let s = self.stream_of(hd);
+                let h = if s.is_none() {
+                    match self.handler_of(hd) {
+                        Some(h) => h,
+                        None => return Ok(0),
+                    }
+                } else {
+                    0
+                };
+                if mask & 6 == 6 {
+                    mask &= !2;
                 }
-                let Some(h) = self.handler_of(hd) else { return Ok(0) };
-                let (vol, pan) = (wi(base), wi(base + 1));
-                if mask & 1 != 0 && vol != 0x7FFF_FFFF {
-                    self.handlers[h].app_vol = vol;
+                let vol = if mask & 1 != 0 { wi(base) } else { 0x7FFF_FFFF };
+                let pan = if mask & 2 != 0 { wi(base + 1) } else { -2 };
+                if mask & 3 != 0 {
+                    match s {
+                        Some(s) => self.stream_volpan(s, vol, pan),
+                        None => self.handler_setvolpan(h, vol, pan),
+                    }
                 }
-                if mask & 1 != 0 && pan != -2 {
-                    let hdl = self.handlers[h];
-                    self.handlers[h].app_pan =
-                        if pan == -1 { le16(&self.banks[hdl.bank].file, hdl.rec + 2) as i16 as i32 } else { pan };
+                if mask & 4 != 0 {
+                    self.autopan(s, h, wi(base + 1));
                 }
-                self.handler_retune(h);
-                if no == 33 && mask & 4 != 0 {
+                if s.is_none() && no == 33 && mask & 8 != 0 {
                     self.handlers[h].pm = wd(4) as i16 as i32;
                     self.handler_repitch(h);
                 }
-                if no == 33 && mask & 8 != 0 {
+                if s.is_none() && no == 33 && mask & 16 != 0 {
                     self.handlers[h].pb = wd(5) as i16 as i32;
                     self.handler_repitch(h);
                 }
@@ -1413,16 +1859,90 @@ impl<D: Disc> Server<D> {
                 0
             }
             34 => {
-                if let Some(h) = self.handler_of(wd(0)) {
-                    let t = if wi(2) > 0 { wi(2) } else { 1 };
-                    let hd = &mut self.handlers[h];
-                    hd.av_from = hd.app_vol;
-                    hd.av_to = wi(1);
-                    hd.av_ticks = t;
-                    hd.av_left = t;
-                    hd.av_final = wi(3) == 2;
-                    hd.av_on = true;
+                // AutoVol (0x38B4): to vol * the sound's volume >> 10 (-4: to 0, then stopped)
+                let hd = wd(0);
+                let (vol, time) = (wd(1) as i16 as i32, wd(2) as i16 as i32);
+                let s = self.stream_of(hd);
+                let h = if s.is_none() {
+                    match self.handler_of(hd) {
+                        Some(h) => h,
+                        None => return Ok(0),
+                    }
+                } else {
+                    0
+                };
+                let cur = match s {
+                    Some(s) => self.streams[s].cur_vol,
+                    None => self.handlers[h].cur_vol,
+                };
+                let (stop, tgt) = if vol == -4 {
+                    (true, 0)
+                } else {
+                    let sc = if s.is_some() { 127 } else { self.handlers[h].orig_vol };
+                    (false, ((vol * sc) >> 10).min(127))
+                };
+                if time == 0 {
+                    match s {
+                        Some(s) => {
+                            self.streams[s].vol_ramp.on = false;
+                            if stop { self.stream_stop(s) } else { self.stream_volpan(s, -tgt, -2) }
+                        }
+                        None => {
+                            self.handlers[h].vol_ramp.on = false;
+                            if stop { self.handler_stop(h) } else { self.handler_setvolpan(h, -tgt, -2) }
+                        }
+                    }
+                    return Ok(0);
                 }
+                let r = match s {
+                    Some(s) => &mut self.streams[s].vol_ramp,
+                    None => &mut self.handlers[h].vol_ramp,
+                };
+                if tgt == cur {
+                    r.on = false;
+                    return Ok(0);
+                }
+                r.start(tgt, tgt - cur, time);
+                r.stop = stop;
+                0
+            }
+            14 => {
+                for c in 0..2 {
+                    if wd(0) >> c & 1 != 0 {
+                        self.fx_set_type(c, wi(1));
+                    }
+                }
+                0
+            }
+            16 => {
+                for c in 0..2 {
+                    if wd(0) >> c & 1 != 0 {
+                        if wd(3) & 1 != 0 {
+                            self.fx_auto(c, 0, wd(1) as i16 as i32, wi(2));
+                        }
+                        if wd(3) & 2 != 0 {
+                            self.fx_auto(c, 1, wd(1) as i16 as i32, wi(2));
+                        }
+                    }
+                }
+                0
+            }
+            80 => {
+                for c in 0..2 {
+                    if wd(0) >> c & 1 != 0 {
+                        self.fx_set_type(c, wi(1));
+                        for side in 0..2 {
+                            self.fx_depth[c][side].cur = wd(2) as i16 as i32;
+                            self.fx_depth[c][side].step = 0;
+                        }
+                        self.fx_write_depth(c);
+                    }
+                }
+                0
+            }
+            100 => {
+                self.mmix = if wd(0) != 0 { self.mmix | 3 } else { self.mmix & !3 };
+                self.spu.set_param(1, 0, Param::MMix, self.mmix);
                 0
             }
             42 => {
@@ -1440,6 +1960,13 @@ impl<D: Disc> Server<D> {
                 }
                 if no == 53 {
                     self.chan_count = 0;
+                    // lane snd8: the rings' block back to the allocator (M51's rings at 0x1AB380, PCSX2's)
+                    for k in &mut self.banks {
+                        if k.used && k.handle == 0xFFFF_FFFF {
+                            k.used = false;
+                        }
+                    }
+                    self.stream_spu = 0;
                 }
                 0
             }
@@ -1459,7 +1986,7 @@ impl<D: Disc> Server<D> {
                 }
                 0
             }
-            _ => 0, // 1, 8, 14, 16, 22-24, 59-64, 76, 80, 100: as the port, 0
+            _ => 0, // 1, 8, 59-64, 76: as the port, 0
         })
     }
 
