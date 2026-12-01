@@ -33,10 +33,13 @@
 //!   would give MT's state back -- the RSA key pairs draw an unknown number between them. So the key exchange's
 //!   datagrams (`func_00640940`/`func_00640B70`: which key is answered depends on the comparison of keys nobody
 //!   recorded the making of) are taken whole, and the first reliable sequence of a connection with them.
-//! - **DME's own records on the HOST** (ClientState, ClientUpdate, FullUpdate, StreamAnnounce, ClientConnects,
-//!   JoinAccept ...), rt_p2p's Info, and the unconnected datagrams (the voice library's on shared slot 1, the LAN
-//!   lobby's): made by DME's and the libraries' own state machines, whose inputs the record does not hold; where each
-//!   goes in the ring (its sequence, what it joins) is still the generator's. (lane n11) On the JOINER (the end that
+//! - **the unconnected datagrams** (the voice library's on shared slot 1, the LAN lobby's): made by the libraries' own
+//!   state machines, whose inputs the record does not hold. (lane n12) On the HOST (the end that receives a
+//!   connection's first key) DME's and rt_p2p's own records are made too ([`crate::client::Client::host`]): rt_p2p's
+//!   Info and tag, the connect's StreamAnnounce+ClientConnects+ClientState (its voice info's word the record's), the
+//!   ClientStates, JoinAccept and the delay value, the ClientUpdates (NetClientJoins', the tag callback's), the full
+//!   updates of its objects (their bytes the record's: the game's); an ObjectFree (the game's delete) stays taken.
+//!   (lane n11) On the JOINER (the end that
 //!   sends a connection's first key) DME's and rt_p2p's own records are MADE ([`crate::client`]): the tags, the
 //!   ready, the connect's StreamAnnounce+ClientConnects+ClientState, the join's announcement, the ClientStates and
 //!   ClientUpdates, the full updates of the objects it made. What stays the record's there: the bytes the sender
@@ -262,14 +265,15 @@ enum Up {
     Dme(u8, Record),
 }
 
-/// (lane n11) The kinds a joiner's [`crate::client::Client`] makes.
-fn made_here(r: &Record) -> bool {
+/// (lane n11) The kinds a joiner's [`crate::client::Client`] makes; (lane n12) a session master's also its JoinAccept
+/// and delay value.
+fn made_here(r: &Record, host: bool) -> bool {
     matches!(
         r,
         Record::Dme(
             Dme::ClientState(_) | Dme::StateReply(_) | Dme::ClientUpdate(_) | Dme::ClientConnects(_) | Dme::StreamAnnounce(_) | Dme::FullUpdate(_)
         )
-    )
+    ) || host && matches!(r, Record::Dme(Dme::JoinAccept(_) | Dme::WorldValue(_)))
 }
 
 /// The seal RT puts on a payload (`func_006400A8`): none on an empty one; the key exchange's under the title's
@@ -561,6 +565,22 @@ impl Sender {
         let mut made = Vec::new();
         match &d.body {
             Body::Key(k) => {
+                // (lane n12) the end that receives a connection's first key is the session master: its DME and
+                // rt_p2p records are made here from now on (`Client::host`)
+                if !c.key_in && !c.own && self.client.is_none() {
+                    let addr = |s: &str| -> ([u8; 4], u16) {
+                        let (ip, port) = s.split_once(':').unwrap_or((s, "0"));
+                        let mut a = [0u8; 4];
+                        for (x, p) in a.iter_mut().zip(ip.split('.')) {
+                            *x = p.parse().unwrap_or(0);
+                        }
+                        (a, port.parse().unwrap_or(0))
+                    };
+                    let ((me, port), (_, pport)) = (addr(&l.dst), addr(&l.src));
+                    let pip = l.src.split_once(':').map_or(l.src.as_str(), |x| x.0).to_string();
+                    self.client = Some(crate::client::Client::host(me, port, (pip, pport)));
+                }
+                let c = self.conns.get_mut(&peer).unwrap();
                 c.key_in = true;
                 // func_00640940: the key compared with the one held (func_0062FDD8): equal, acknowledged; greater,
                 // taken, acknowledged and answered with it; smaller (or none held yet), answered with the one held.
@@ -645,6 +665,7 @@ impl Sender {
     fn dispatch(&mut self) {
         for (peer, ups) in std::mem::take(&mut self.pending) {
             let Some(cl) = self.client.as_mut() else { return };
+            cl.now = self.last_time;
             let mut outs = Vec::new();
             for u in ups {
                 outs.extend(match u {
@@ -1021,8 +1042,14 @@ impl Sender {
                 }
                 Record::Dme(Dme::FullUpdate(u)) if Some(u.head.creator) == me => {
                     full = true;
-                    let same = later.iter().filter(|x| x.head.creator == u.head.creator && x.head.x0c == u.head.x0c);
-                    for u in std::iter::once(u).chain(same) {
+                    // (lane n12) the objects one game call made, in the order DME gave them their indices (the
+                    // session master's game object, persona and blather come in two datagrams)
+                    let here = recs.iter().filter_map(|r| if let Record::Dme(Dme::FullUpdate(x)) = r { Some(x) } else { None });
+                    let mut group: Vec<&FullUpdate> =
+                        here.chain(later.iter()).filter(|x| x.head.creator == u.head.creator && x.head.x0c == u.head.x0c).collect();
+                    group.sort_by_key(|x| x.head.index);
+                    group.dedup_by_key(|x| x.head.index);
+                    for u in group {
                         if cl.objects.iter().any(|o| o.index == u.head.index) {
                             continue;
                         }
@@ -1035,7 +1062,10 @@ impl Sender {
                             }
                             None => (u.data.clone(), true, u.head.x0c),
                         };
-                        cl.create(u.head.class, &name, data, at, taken);
+                        // (lane n12) the call's arguments as the head shows them (zNetCreateObject's ownership and
+                        // lifespan: field_03, the status, the owner -- a turret's 0, 3, -1)
+                        let i = cl.create(u.head.class, &name, data, at, taken);
+                        cl.set_head(i, u.head.x03, u.head.status, u.head.owner);
                         *self.report.instants.entry("zNetCreateObject").or_default() += 1;
                     }
                 }
@@ -1141,10 +1171,12 @@ impl Sender {
     /// `func_0061BEE8`/`func_0061E300`). Answers the ring index to send.
     fn untraced(&mut self, peer: &str, d: &rt::Datagram, cand: Option<usize>, next_time: u32) -> Option<usize> {
         let made = self.client.is_some();
-        let untraced = |r: &Record| untraced(r) && !(made && made_here(r));
+        let host = self.client.as_ref().is_some_and(|c| c.is_host());
+        let untraced = |r: &Record| untraced(r) && !(made && made_here(r, host));
         let recs: Vec<Record> = match &d.body {
             Body::Dme(r) => r.clone(),
             Body::P2p(p2p::Msg::Tag { .. } | p2p::Msg::Ready) if made => return None,
+            Body::P2p(p2p::Msg::Info(_)) if host => return None,
             Body::P2p(m) => {
                 // rt_p2p's own message: taken whole
                 let mut p = Vec::new();
