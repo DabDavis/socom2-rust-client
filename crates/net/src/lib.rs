@@ -25,6 +25,7 @@ pub mod recv;
 pub mod rt;
 pub mod schema;
 pub mod send;
+pub mod vlan;
 pub mod voice;
 pub mod wire;
 
