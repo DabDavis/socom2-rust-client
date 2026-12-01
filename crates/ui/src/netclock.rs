@@ -124,6 +124,12 @@ pub struct Driver {
     /// word (`z_ee_seed_word`: `0x9E3779B9 * (PLAT_NET_ID + 1)`).
     pub tod: u32,
     pub seed_word: u32,
+    /// (lane n15) RT's reads as the harness made them (each datagram at the first update at or after its arrival),
+    /// by field: lobby, voice, connected. Through `reads_through` an update's read counts are these, not the record's
+    /// `call sceBInetRecvFrom` lines (which become the comparison: `reads_differ`).
+    reads: BTreeMap<u32, (u32, u32, u32)>,
+    pub reads_through: u32,
+    pub reads_differ: Vec<String>,
 }
 
 impl Driver {
@@ -144,12 +150,50 @@ impl Driver {
             seed: None,
             tod: 0,
             seed_word: 0,
+            reads: BTreeMap::new(),
+            reads_through: 0,
+            reads_differ: Vec::new(),
         })
     }
 
     /// A frame ran: its field and the tasks its scheduler visited.
     pub fn frame(&mut self, field: u32, tasks: u64) {
         self.frames.push((field, tasks));
+    }
+
+    /// (lane n15) RT read one datagram (`bytes`) in the update at `field`.
+    pub fn read(&mut self, field: u32, bytes: &[u8]) {
+        let r = self.reads.entry(field).or_default();
+        if bytes.len() >= 8 && bytes[4..8] != [0, 0, 0, 0] {
+            r.2 += 1;
+        } else if lobby(bytes) {
+            r.0 += 1;
+        } else {
+            r.1 += 1;
+        }
+    }
+
+    /// The update `i`'s RT events: the record's, its reads the harness's through `reads_through`.
+    fn ev_at(&mut self, i: usize) -> Ev {
+        let mut e = self.ev.get(i).copied().unwrap_or_default();
+        let (Some(pv), Some(iv)) = (i.checked_sub(1).and_then(|j| self.census.get(j)), self.census.get(i)) else { return e };
+        if iv.field > self.reads_through {
+            return e;
+        }
+        let (mut l, mut v, mut c) = (0, 0, 0);
+        for (_, r) in self.reads.range(pv.field + 1..=iv.field) {
+            (l, v, c) = (l + r.0, v + r.1, c + r.2);
+        }
+        if (l, v, c) != (e.lobby_reads, e.voice_reads, e.conn_reads) && self.reads_differ.len() < 8 {
+            self.reads_differ.push(format!(
+                "update at {}: reads made (lobby, voice, connected) {:?}, the record's {:?}",
+                iv.field,
+                (l, v, c),
+                (e.lobby_reads, e.voice_reads, e.conn_reads)
+            ));
+        }
+        (e.lobby_reads, e.voice_reads, e.conn_reads) = (l, v, c);
+        e
     }
 
     pub fn census(&self) -> &Census {
@@ -168,6 +212,7 @@ impl Driver {
         let i = self.next;
         self.next += 1;
         let iv = self.census[i].clone();
+        let e = self.ev_at(i);
         let step = match i.checked_sub(1).map(|j| self.census[j].clone()) {
             None => {
                 let (first, base, gap) = self.boot;
@@ -182,10 +227,9 @@ impl Driver {
                 s
             }
             Some(pv) => {
-                let c = self.c.as_mut().unwrap();
                 let tasks: u64 = self.frames.iter().filter(|(f, _)| pv.field < *f && *f <= iv.field).map(|x| x.1).sum();
                 let nframes = self.frames.iter().filter(|(f, _)| pv.field < *f && *f <= iv.field).count() as u32;
-                let e = self.ev.get(i).copied().unwrap_or_default();
+                let c = self.c.as_mut().unwrap();
                 // the menus' unconnected sends come after the update before; a lobby read answered at once (a server
                 // response's info request, a refresh's server response) is DME's, in the update
                 let replies = e.unc_sends.min(e.lobby_reads);
@@ -258,7 +302,6 @@ impl Driver {
         // joined, the endpoint's timer), a connection's first datagram read (rt_udp's timers), the joiner's connect
         // and join (a blocking wait's spin fields; one can run into the next update's interval)
         let c = self.c.as_mut().unwrap();
-        let e = self.ev.get(i).copied().unwrap_or_default();
         if e.host_connect {
             (c.voice, c.conn) = (3, 1);
         }

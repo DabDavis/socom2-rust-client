@@ -342,6 +342,14 @@ that cannot fail will lie).
     The RSA key pair's draws are NOT these: they are the boot's (field 5, `lintRandomize`'s fixed seed 0x2EB3AE77).
   - (lane n14) DME's field pass goes by object INDEX: an own object below a record-driven one (the host's persona 1
     after its game object 0) is passed after it, not at the update's first `field out` (n13's 9576 "one update early").
+  - (lane n15) **RT reads a datagram at the first DME update at or after its arrival field**; the updates are the
+    frames' starts and, inside a frame that spins fields in one call (DME's blocking connect), every field but the
+    frame's last. Both qck7 records: every read, and the send side's event order through the front end unchanged with
+    the reads placed before the first line at or after their update (the `out` lines aside).
+  - (lane n15) **A ClientUpdate's pads and its name's bytes past the NUL are the port's host stack and heap**: the same
+    binary and mode gave them two ways (lane n14's host run against two of n15's: its `[ms] C` heap word already
+    differed at field 0, the caller's environment moving the host's layout). Compare live runs with `net`'s `netcmp`
+    (every `Pad` and every `Str` past its NUL masked, the rest field by field), not `cmp`.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

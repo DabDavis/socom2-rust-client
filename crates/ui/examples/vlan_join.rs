@@ -24,6 +24,10 @@
 //! (lane n14) `vlan_join DIR RECORD dme CENSUS`: RECORD a clock record (socom-port `PLAT_NET_CLOCK=2`) and CENSUS its
 //! census (lane n14's census.py): every `time net` the send side runs is `ui::netclock`'s over the front end's own
 //! frames, the record's only where an update's reads are not modelled (named), DME set the time, or past the front end.
+//! (lane n15) RT's reads through the front end are the model's, not the record's `call sceBInetRecvFrom` lines (now the
+//! comparison): DME's updates are the frames' starts and, in a frame that spins fields inside one call (DME's blocking
+//! connect), every field but its last; RT reads each datagram at the first update at or after its arrival (both qck7
+//! records, every read) -- the front end's, the send side's and the census's (`Driver::read`) alike.
 //! Usage: `vlan_join DIR RECORD [lobby|dme] [CENSUS]` (DIR the port's PLAT_NET_LAN directory, instance 0 listening on DIR/lan.sock;
 //! RECORD instance 1's run.log, PLAT_ZANIM_TRACE=4). Prints what the port sent as `[net] F in ...` lines on stdout,
 //! a summary on stderr.
@@ -95,8 +99,17 @@ struct Harness {
     lobby: Vec<(u32, Dgram)>,
     /// The port's datagrams received and not yet handed to a frame, by field.
     live: BTreeMap<u32, VecDeque<Dgram>>,
-    /// The socket's queue: datagrams delivered and not yet read by RT.
-    queue: VecDeque<Dgram>,
+    /// The socket's queue: datagrams delivered and not yet read by RT, with their arrival fields.
+    queue: VecDeque<(u32, Dgram)>,
+    /// (lane n15) DME's update fields through the front end, as the frames give them: each frame's start and, in a
+    /// frame that spins fields inside one call (DME's blocking connect), every field but its last. RT reads each
+    /// datagram at the first of them at or after its arrival (both qck7 records, every read); past the front end
+    /// the record's reads.
+    ups: Vec<u32>,
+    /// The send side's reads made through `ups[..sread_at]`, made and the record's (field, bytes) -- the
+    /// comparison; the front end's likewise.
+    sread_at: usize,
+    reads: [Vec<(u32, usize)>; 4],
     /// The next field to receive; the field received whose answer is held until the frame ran.
     next: u32,
     held: Option<u32>,
@@ -191,6 +204,28 @@ impl Harness {
                     l.sender.own_fields = false;
                 }
                 let (ev, t) = l.events[l.at].clone();
+                // (lane n15) RT's reads through the front end by the rule (`ups`), the record's the comparison; each
+                // update's before the first line at or after its field
+                if let net::record::Event::Recv { field: f, n } = ev
+                    && n > 0
+                    && self.ups.last().is_some_and(|u| f <= *u)
+                {
+                    self.reads[1].push((f, n));
+                    l.at += 1;
+                    continue;
+                }
+                while self.sread_at < self.ups.len() && self.ups[self.sread_at] <= ev.field() {
+                    let u = self.ups[self.sread_at];
+                    while l.ins.front().is_some_and(|d| d.field <= u) {
+                        let n = l.ins.front().unwrap().bytes.len();
+                        if let Some(d) = self.clock.as_mut() {
+                            d.read(u, &l.ins.front().unwrap().bytes);
+                        }
+                        self.reads[0].push((u, n));
+                        l.sender.event(&net::record::Event::Recv { field: u, n }, &mut l.outs, &mut l.ins, None);
+                    }
+                    self.sread_at += 1;
+                }
                 self.send = Some(l);
                 let (ev, t) = self.clocked(&ev, t);
                 l = self.send.take().unwrap();
@@ -270,30 +305,19 @@ impl ui::replay::Live for Harness {
 
     fn before(&mut self, i: usize, frames: &[Frame]) -> Frame {
         let a = if i == 0 { frames[0].field.saturating_sub(2) } else { frames[i - 1].field };
-        // through the field after the frame's start -- or, for a frame that spins fields inside one call (DME's
-        // blocking connect: no menu sends there), through the last datagram it READS (lane n12: one that arrives at
-        // the frame's closing field is read by the next frame -- exchanging through it would send the field after
-        // the frame's start before the frame ran, its update's object pass ahead of its callbacks)
-        let field_of = |l: &str| -> Option<u32> {
-            let w: Vec<&str> = l.splitn(3, ' ').collect();
-            (w.len() == 3 && w[1] == "in").then(|| w[0].parse::<u32>().ok()).flatten()
-        };
-        let mut q: VecDeque<u32> = std::iter::repeat_n(0, self.queue.len()).chain(self.owed.iter().filter_map(|l| field_of(l))).collect();
-        let mut last_read = None;
-        for l in &frames[i].net {
-            if let Some(x) = field_of(l) {
-                q.push_back(x);
-            } else if l.contains(" call sceBInetRecvFrom(") {
-                if let Some(x) = q.pop_front() {
-                    last_read = last_read.max(Some(x));
-                }
-            }
-        }
-        let upto = last_read.map_or(a + 1, |x| x.max(a + 1));
+        // (lane n15) this frame's updates: its start and, in a frame that spins fields inside one call (DME's blocking
+        // connect), every field but its last (`ups`); RT reads each datagram at the first at or after its arrival.
+        // Exchange through the field after the frame's start, or through the spin's last update (lane n12: one that
+        // arrives at the frame's closing field is read by the next frame -- exchanging through it would send the field
+        // after the frame's start before the frame ran, its update's object pass ahead of its callbacks)
+        let b = frames[i].field;
+        let mine: Vec<u32> = self.ups.iter().copied().filter(|u| (a..b).contains(u)).collect();
+        let upto = mine.last().map_or(a + 1, |x| (*x).max(a + 1));
         self.exchange_to(upto);
         let mut f = frames[i].clone();
         self.frame_field = f.field;
         let mut reads = vec![];
+        let mut drop_at = vec![];
         // the last frame's owed datagrams first (arrival order), then this frame's; those past `upto` owed on
         let mut lines: Vec<(Option<usize>, String)> = std::mem::take(&mut self.owed).into_iter().map(|l| (None, l)).collect();
         lines.extend(f.net.iter().cloned().enumerate().map(|(k, l)| (Some(k), l)));
@@ -319,7 +343,7 @@ impl ui::replay::Live for Harness {
                             self.diff_in.push(format!("field {field}: live {rec}, record {}", &l[w[0].len() + 4..]));
                         }
                         *l = format!("{field} in {rec}");
-                        self.queue.push_back(d);
+                        self.queue.push_back((field, d));
                     }
                     None => {
                         if self.diff_in.len() < 8 {
@@ -328,14 +352,44 @@ impl ui::replay::Live for Harness {
                     }
                 }
             } else if let Some(r) = l.split(" call sceBInetRecvFrom(").nth(1) {
-                // RT reads the socket's next datagram (the instant the record's)
+                // (lane n15) the record's read: the comparison (the frame's reads are made below)
                 let n: usize = r.split("-> ").nth(1).and_then(|x| x.split(' ').next()).and_then(|x| x.parse().ok()).unwrap_or(0);
-                if let Some(d) = self.queue.pop_front() {
-                    assert_eq!(d.data.len(), n, "the socket's queue at {l}");
-                    reads.push((w[0].parse::<u32>().unwrap_or(0), d));
+                if n > 0 {
+                    self.reads[3].push((w[0].parse::<u32>().unwrap_or(0), n));
+                    if let Some(k) = k {
+                        drop_at.push(k);
+                    }
                 }
             }
         }
+        // (lane n15) RT's reads: the socket's queue at each of the frame's updates, each line before the frame's first
+        // line (but the datagrams' and the spin's) at or after its update
+        for &u in &mine {
+            while self.queue.front().is_some_and(|q| q.0 <= u) {
+                let (_, d) = self.queue.pop_front().unwrap();
+                self.reads[2].push((u, d.data.len()));
+                reads.push((u, d));
+            }
+        }
+        let mut net = Vec::with_capacity(f.net.len() + reads.len());
+        let mut r = reads.iter().peekable();
+        for (k, l) in std::mem::take(&mut f.net).into_iter().enumerate() {
+            if drop_at.contains(&k) {
+                continue;
+            }
+            let w: Vec<&str> = l.splitn(3, ' ').collect();
+            let lf: u32 = w[0].parse().unwrap_or(0);
+            if !(w.len() > 1 && (w[1] == "in" || w[1] == "out" || l.ends_with(" spin field"))) {
+                while let Some((u, d)) = r.next_if(|x| x.0 <= lf) {
+                    net.push(format!("{u} call sceBInetRecvFrom(1450) -> {} from port {}", d.data.len(), d.sport));
+                }
+            }
+            net.push(l);
+        }
+        for (u, d) in r {
+            net.push(format!("{u} call sceBInetRecvFrom(1450) -> {} from port {}", d.data.len(), d.sport));
+        }
+        f.net = net;
         // DME's answer to a host's ServerResponse: the info request, out after the read
         for (field, d) in reads {
             // (lane n13) the host's DME answers a refresh while it hosts (RequestServersPacketHandler: its port and
@@ -526,8 +580,23 @@ fn main() {
             // PLAT_CLOCK 1068508800: midnight)
             d.seed_word = 0x9E37_79B9u32.wrapping_mul(if host { 1 } else { 2 });
             d.tod = (1_068_508_800u64 % 86_400) as u32;
+            // (lane n15) the update's read counts the harness's through the front end
+            d.reads_through = frames.last().map_or(0, |f| f.field);
             d
         }),
+        ups: {
+            let mut u: Vec<u32> = frames.iter().map(|f| f.field).collect();
+            for w in frames.windows(2) {
+                if w[1].field > w[0].field + 2 {
+                    u.extend(w[0].field + 1..=w[1].field - 2);
+                }
+            }
+            u.sort_unstable();
+            u.dedup();
+            u
+        },
+        sread_at: 0,
+        reads: Default::default(),
         visits: 0,
         frame_field: 0,
         times: [0; 4],
@@ -572,6 +641,19 @@ fn main() {
         }
         if let Some(d) = &h.clock {
             eprintln!("  taken updates by source: {:?}", d.why);
+        }
+    }
+    // (lane n15) RT's reads through the front end, made by the rule, against the record's
+    for (who, m, r) in [("the send side", &h.reads[0], &h.reads[1]), ("the front end", &h.reads[2], &h.reads[3])] {
+        let same = m.iter().zip(r.iter()).take_while(|(x, y)| x == y).count();
+        eprintln!("vlan_join: RT's reads ({who}) made by the rule {}, the record's {}: {same} equal (field, bytes) in order", m.len(), r.len());
+        if let (Some(x), Some(y)) = (m.get(same), r.get(same)) {
+            eprintln!("  first differs: made {x:?}, the record's {y:?}");
+        }
+    }
+    if let Some(d) = &h.clock {
+        for x in &d.reads_differ {
+            eprintln!("  census reads differ: {x}");
         }
     }
     for d in &h.diff_in {
