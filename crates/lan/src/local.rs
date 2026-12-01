@@ -28,7 +28,7 @@ pub struct Field {
 
 /// The fields [`Local::write`] computes: x, y, z, the heading, the three controls, the weapon state, the desired state
 /// and stance, the vertical aim.
-pub const COMPUTED: [Field; 12] = [
+pub const COMPUTED: [Field; 14] = [
     Field { id: 0, offset: 0x0, size: 4 },
     Field { id: 1, offset: 0x4, size: 4 },
     Field { id: 2, offset: 0x8, size: 4 },
@@ -41,7 +41,53 @@ pub const COMPUTED: [Field; 12] = [
     Field { id: 15, offset: 0x80, size: 1 },
     Field { id: 31, offset: 0x7d, size: 1 },
     Field { id: 32, offset: 0x8b, size: 1 },
+    Field { id: 26, offset: 0x8a, size: 1 },
+    Field { id: 27, offset: 0x66, size: 2 },
 ];
+
+/// (lane n20) One of the kit's items as UpdateLocalSeal reads it: its EQUIP id (-1 none), its fire mode, its ten
+/// magazines' rounds.
+#[derive(Clone, Copy, Debug)]
+pub struct KitItem {
+    pub id: i32,
+    pub fire_mode: i32,
+    pub reloads: [i32; 10],
+}
+
+/// `CZKit::wrap` (kit.h): -1 when `index == n` or `n == 0` (the callers then index `m_item[-1]`).
+fn kit_wrap(index: i32, n: i32) -> i32 {
+    if index == n || n == 0 {
+        return -1;
+    }
+    let mut i = index;
+    while i >= n {
+        i -= n;
+    }
+    while i < 0 {
+        i += n;
+    }
+    i
+}
+
+/// (lane n20) UpdateLocalSeal's item and fire mode from the kit (`m_selected_item`, the items): `m_66 =
+/// (unsigned char)GetCurItemEnum()` -- the item at `unwrap(m_selected_item, FIREMODE_CURRENT)`, a launcher under a mode
+/// past AUTOFIRE taking the first item of that kind with rounds (`FindItemWithAmmo`), 255 with none -- and `m_8a =
+/// GetCurFireMode()`, `m_firemode[m_selected_item]` unwrapped. `None` where the game reads outside the items
+/// (`wrap`'s -1, a selection past the count): not this kit's to say.
+pub fn kit_current(items: &[KitItem], selected: i32) -> Option<(u8, u8)> {
+    let n = items.len() as i32;
+    let fire_mode = items.get(usize::try_from(selected).ok()?)?.fire_mode as u8;
+    let i = kit_wrap(selected, n);
+    let mut at = usize::try_from(i).ok()?;
+    let fm = items[at].fire_mode;
+    if items[at].id >= 0 && gamez::chars::fire_class(items[at].id as u8) == 4 && fm > 3 {
+        if let Some(j) = items.iter().position(|x| x.id == fm && x.reloads.iter().any(|&r| r > 0)) {
+            at = j;
+        }
+    }
+    let id = if items[at].id < 0 { 255 } else { items[at].id as u8 };
+    Some((id, fire_mode))
+}
 
 /// The local SEAL's state UpdateLocalSeal reads for [`COMPUTED`].
 #[derive(Clone, Debug, Default)]
@@ -59,6 +105,9 @@ pub struct Local {
     /// m_228 (the aim's pitch a remote's update left; 0: none) and m_aim_goal.y
     pub m_228: f32,
     pub aim_goal_y: f32,
+    /// (lane n20) `m_66` and `m_8a`: the current item and its fire mode ([`kit_current`]).
+    pub cur_item: u8,
+    pub fire_mode: u8,
     /// (lane n20) m_220 (`m_fire_count`): the local shots counted by `SaveFireMessage`, 0 at creation.
     pub fire_count: u8,
 }
@@ -130,6 +179,8 @@ impl Local {
         let v = if self.m_228 == 0.0 { self.aim_goal_y } else { self.m_228 };
         obj[0x7d] = to_s8(128.0 * v);
         obj[0x8b] = self.fire_count;
+        obj[0x66..0x68].copy_from_slice(&(self.cur_item as u16).to_le_bytes());
+        obj[0x8a] = self.fire_mode;
     }
 }
 

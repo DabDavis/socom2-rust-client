@@ -130,6 +130,26 @@ fn local_updates_held() {
                     }
                 }
                 last_rounds = Some(rounds);
+                // (lane n20) the kit: <num_items> <selected> ... then `i <id> <fire mode> <current mag> <ten magazines>`
+                let items: Vec<lan::local::KitItem> = w
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| **x == "i")
+                    .filter_map(|(i, _)| {
+                        let g = |k: usize| w.get(i + k).and_then(|x| x.parse::<i32>().ok());
+                        let mut reloads = [0i32; 10];
+                        for (k, r) in reloads.iter_mut().enumerate() {
+                            *r = g(4 + k)?;
+                        }
+                        Some(lan::local::KitItem { id: g(1)?, fire_mode: g(2)?, reloads })
+                    })
+                    .collect();
+                if let Some(sel) = w.get(3).and_then(|x| x.parse::<i32>().ok())
+                    && let Some((item, mode)) = lan::local::kit_current(&items, sel)
+                {
+                    local.cur_item = item;
+                    local.fire_mode = mode;
+                }
                 if let (Some(ws), Some(am)) = (at("ws"), at("am")) {
                     local.weapon_state = w.get(ws + 1).and_then(|x| x.parse().ok()).unwrap_or(0);
                     local.aim_goal_y = w.get(am + 7).and_then(|x| hx(x)).unwrap_or(0.0);
@@ -250,6 +270,11 @@ fn local_updates_held() {
     }
     // (lane n20) the vertical aim with the shots' velocities (SaveFireMessage's m_228): lane n6's 110 misses were the
     // updates after a shot
+    // (lane n20) the current item and its fire mode from the kit (few changes on the records: every one made)
+    for (id, n) in [(26u8, 4usize), (27, 2)] {
+        let c = all.get(&id).expect("the kit's fields");
+        assert!(c.equal >= n && c.missed == 0, "field {id}: equal {} missed {} (lane n20: {n} / 0)", c.equal, c.missed);
+    }
     if let Some(c) = all.get(&31) {
         assert!(c.equal >= 1282, "field 31: equal {} (lane n20: 1,282)", c.equal);
     }
