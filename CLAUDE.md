@@ -291,6 +291,21 @@ that cannot fail will lie).
     send. A frame inside DME's blocking connect spins many fields: exchange through its last datagram first (the
     menus send nothing there). RT's reads are the socket's queue in arrival order (the record's `call
     sceBInetRecvFrom` instants).
+  - (lane n12) **A frame's `[net]` lines run up to its F line**: the F line prints at the frame's START, so `parse`'s
+    frame i holds the update at `frames[i-1].field` (its reads, callbacks, field pass) and the arrivals at its closing
+    vertical blank (read by the next frame). A console's sends during field F-1 reach the wire at F: the live harness
+    answers field F with the events before F -- so a frame's update runs on the send side only after the frame -- and
+    exchanges only through the last datagram the frame READS. What the update's callbacks hand the network
+    (`Lan::sent_in_update` of `sent`) reaches DME before the update's object pass, the menus' after it.
+  - (lane n12) `CZNetGame::m_cd` (0xcd) is written by neither the constructor nor Initialize: the allocation's
+    (`lan::CD_HEAP`, nonzero on the port: gdb has RemoteGameCreationCallback call `func_002C2D50(0)`). So a joiner's
+    persona keeps 0 at 0x43 (the round count), not -1, until UISetMenuState.
+  - (lane n12) Every object's LoadSpec Adds its spec's UIVAR (`CDlgObjSpec::GetUIVar`, inlined), not only a list
+    box's: dlgNetLogin's SOP1-5/TAUNT1-5 texts make the blather's PERSISTENT MPLOCALSOP1-5/MPTAUNTMSG1-5.
+  - (lane n12) The session master is the end that RECEIVES a connection's first key (`client::Client::host`): its
+    `zNetJoin` ran alone (state 5, nValue 1, blocks from 0, rt_p2p's nTag 1). A peer's tag != 0 while joined is
+    answered with a ClientUpdate (`func_0061D9B8`) -- the master's second at 7801. NetClientJoins' field_00 is
+    `CurrentNetTime` (`data_00676698`), so a client joins once.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
