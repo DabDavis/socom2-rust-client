@@ -404,6 +404,10 @@ that cannot fail will lie).
   - (lane n22) A LAN round's player is not M51's id 2 (the host's 3, the joiner's 102: `PADREC_PLAYER_ID`), and its
     weapon state follows m_targetSum -- the other SEAL coming into view raises it (both sides of the contact pair at
     743/785): the viewer's player has no sightings of a remote SEAL (a stand-in 0).
+  - (lane n23) **The harness's reads come by two paths**: the front end's by the rule (`ups`, the sread loop) and past
+    it the record's `Recv` events handed to `Sender::event` -- a tap on only the first saw 130 of 238 datagrams and never
+    the port's SEAL (`Live::take_in` on both). `cargo build -p viewer --example X` builds only the example: the viewer
+    binary stays stale (a run that looks like the change did nothing).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

@@ -2229,6 +2229,8 @@ dependencies = [
  "gs",
  "iso",
  "lan",
+ "net",
+ "oracle",
  "overlay",
  "pkt",
  "png",

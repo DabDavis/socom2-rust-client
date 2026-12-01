@@ -34,6 +34,9 @@ mod btn {
 const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim::play::IMAGE_OPTIONS.0, auto_aim: true, help: true, rumble: true };
 
 /// (lane pplayer19) `--pad-rec`'s frame being played (the debug prints' key).
+/// (lane n23) `--vlan`: the player's SealState object after each tick, to the live harness's thread (its play feed).
+pub static VLAN_FEED: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, Vec<u8>)>>> = std::sync::OnceLock::new();
+
 pub static PADREC_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 pub struct Play {
@@ -551,7 +554,9 @@ impl Play {
                 // (lane n21) PADREC_FEED=PATH: this SEAL's SealState as UpdateLocalSeal writes it after the tick (lan::local),
                 // one line a tick -- the live harness's play feed (vlan_join VLAN_SEAL=PATH)
                 if let Ok(path) = std::env::var("PADREC_FEED") {
-                    self.feed_line(&path, &o);
+                    self.feed_line(Some(&path), &o);
+                } else if VLAN_FEED.get().is_some() {
+                    self.feed_line(None, &o);
                 }
                 self.ticks += 1;
                 self.foot = [self.foot[1], Some((self.ticks, o.foot))];
@@ -585,7 +590,7 @@ impl Play {
     /// state, the aim goal's y, the kit's current item and fire mode, its shots (wrapping past 200). STAND-INS, said: the
     /// health full (`--play` takes no damage), the shot's velocity y not kept (the vertical aim after a shot is the aim
     /// goal's).
-    fn feed_line(&self, path: &str, o: &sim::play::Frame) {
+    fn feed_line(&self, path: Option<&str>, o: &sim::play::Frame) {
         use std::io::Write;
         let p = &self.player;
         let mut l = lan::local::Local::default();
@@ -621,8 +626,14 @@ impl Play {
         let mut obj = vec![0u8; 0x90];
         l.write(&mut obj);
         let hex: String = obj.iter().map(|b| format!("{b:02x}")).collect();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Some(path) = path
+            && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+        {
             let _ = writeln!(f, "{} {hex}", self.ticks);
+        }
+        // (lane n23) the live harness in this process (`--vlan`): the object streamed by tick
+        if let Some(tx) = VLAN_FEED.get() {
+            let _ = tx.lock().unwrap().send((self.ticks as usize, obj));
         }
     }
 

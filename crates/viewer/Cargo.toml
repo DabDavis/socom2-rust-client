@@ -26,6 +26,9 @@ snd = { path = "../snd" }
 sim = { path = "../sim" }
 # (lane n21) a LAN round's spawn (lan::seal::spawn_matrix) and the play's SEAL feed (lan::local)
 lan = { path = "../lan" }
+# (lane n23) the live harness in this process (--vlan: crates/ui/examples/vlan_join.rs as a module)
+net = { path = "../net" }
+oracle_disc = { package = "oracle", path = "../oracle" }
 texmgr.workspace = true
 wgpu = "30.0.1"
 winit = "0.30.13"

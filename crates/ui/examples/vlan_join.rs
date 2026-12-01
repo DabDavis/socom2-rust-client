@@ -57,6 +57,14 @@ fn generated_kind(d: &Dgram) -> Option<&'static str> {
 /// bytes are the record's (the same kind, in order), the rest made.
 const NAME_AT: usize = 14 + 0x4c;
 
+/// (lane n23) Where the play's own SEAL's object comes from, by index (a tick, or a `time net` of the record's trace).
+pub type SealSrc = Box<dyn FnMut(usize) -> Option<Vec<u8>> + Send>;
+
+/// (lane n23) Where the remote SEAL's object goes as this side's receiving half holds it: called before each update asks
+/// the play's own SEAL for tick `k` (so every update of the ticks before it has taken its datagrams in), with the remote
+/// SealState's bytes (None before the port's SEAL is made here) and DME's net time.
+pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32) + Send>;
+
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -80,8 +88,44 @@ struct Live {
     resend: Option<ui::netclock::Resend>,
     /// (lane n21) The play's own SEAL: its SealState object as each update finds it (one entry a `time net`, in order;
     /// `None` before the SEAL is up), laid over the object (`Sender::set_field`) at the update's first event.
-    seal: Option<VecDeque<Option<Vec<u8>>>>,
+    seal: Option<VecDeque<Option<usize>>>,
+    /// (lane n23) The feed's source: the object for an entry of `seal` (a tick of the SEAL, or an update of the record's
+    /// trace) -- a file read whole, or the SEAL ticked in this process (`run`'s stream: blocks until that tick is made).
+    seal_src: Option<SealSrc>,
     seal_applied: bool,
+    /// (lane n23) The receiving half (`net::recv::Feed`'s session and DME object table): the port's datagrams as RT reads
+    /// them, this side's sends for the session's keys and its own client index.
+    rx: net::recv::Feed,
+    remote: Option<RemoteSink>,
+    /// the receiving half's tally: datagrams in taken / not decoded, out taken / not decoded, the first failures,
+    /// the sink's calls with and without the remote SEAL
+    rx_tally: [usize; 6],
+    rx_fail: Vec<String>,
+}
+
+impl Live {
+    /// (lane n23) The datagram RT reads next (the queue's front), taken in by the receiving half.
+    fn take_in(&mut self) {
+        let Some(d) = self.ins.front() else { return };
+        match self.rx.session.decode(d.peer(), &d.bytes) {
+            Ok(g) => {
+                self.rx_tally[0] += 1;
+                self.rx.rx.datagram(d.peer(), &g);
+            }
+            Err(e) => {
+                self.rx_tally[1] += 1;
+                if self.rx_fail.len() < 4 {
+                    self.rx_fail.push(format!("in, field {}: {e:?}", d.field));
+                }
+            }
+        }
+    }
+}
+
+/// (lane n23) The remote SealState (class 0, another client's) as the receiving half holds it.
+fn remote_seal(rx: &net::recv::Receiver) -> Option<Vec<u8>> {
+    let me = rx.my_client? as i32;
+    rx.objects.values().find(|o| o.class == 0 && o.owner != me).map(|o| o.data.clone())
 }
 
 struct Harness {
@@ -233,6 +277,7 @@ impl Harness {
                             d.read(u, &l.ins.front().unwrap().bytes);
                         }
                         self.reads[0].push((u, n));
+                        l.take_in();
                         l.sender.event(&net::record::Event::Recv { field: u, n }, &mut l.outs, &mut l.ins, None);
                     }
                     self.sread_at += 1;
@@ -260,18 +305,32 @@ impl Harness {
                     // (lane n21) UpdateLocalSeal's object, before the update's DME pass reads it
                     let upd = matches!(ev, net::record::Event::FieldOut { .. } | net::record::Event::TimeNet { .. });
                     if upd && !l.seal_applied {
-                        if let Some(Some(obj)) = l.seal.as_ref().and_then(|q| q.front()) {
+                        if let (Some(Some(k)), Some(sink)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.remote.as_mut()) {
+                            let o = remote_seal(&l.rx.rx);
+                            l.rx_tally[if o.is_some() { 4 } else { 5 }] += 1;
+                            sink(k, o, l.rx.rx.now);
+                        }
+                        if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.seal_src.as_mut())
+                            && let Some(obj) = src(k)
+                        {
                             for f in lan::local::COMPUTED {
                                 l.sender.set_field(0, f.id, &obj[f.offset..f.offset + f.size]);
                             }
                         }
                         l.seal_applied = true;
                     }
+                    if let net::record::Event::TimeNet { time, .. } = ev {
+                        l.rx.rx.now = time;
+                    }
                     if matches!(ev, net::record::Event::TimeNet { .. }) {
                         if let Some(q) = l.seal.as_mut() {
                             q.pop_front();
                         }
                         l.seal_applied = false;
+                    }
+                    // (lane n23) the record's reads past the front end: the receiving half takes the datagram the Sender reads
+                    if matches!(ev, net::record::Event::Recv { n, .. } if n > 0) {
+                        l.take_in();
                     }
                     l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
                 }
@@ -290,6 +349,21 @@ impl Harness {
                     continue; // the lobby's: the front end's (below)
                 }
                 *l.how.entry(w.how).or_default() += 1;
+                // (lane n23) this side's send: the session's keys, its own objects' creator (the receiving half's)
+                match l.rx.session.decode(w.line.peer(), &g.data) {
+                    Ok(d) => {
+                        l.rx_tally[2] += 1;
+                        if let net::rt::Body::Dme(recs) = &d.body {
+                            l.rx.rx.sent(recs);
+                        }
+                    }
+                    Err(e) => {
+                        l.rx_tally[3] += 1;
+                        if l.rx_fail.len() < 4 {
+                            l.rx_fail.push(format!("out, field {}: {e:?}", w.line.field));
+                        }
+                    }
+                }
                 let f = w.line.field;
                 if f < field {
                     self.late.push(format!("{} datagram for field {f} made at {field}", w.how));
@@ -522,7 +596,12 @@ fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
 }
 
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
+    run(std::env::args().collect(), None, None);
+}
+
+/// (lane n23) The harness: `a` its arguments (`DIR RECORD [lobby|dme] [CENSUS]`), `stream` the play's own SEAL ticked by
+/// the caller (the object after each tick, by tick index; blocking until made) -- else VLAN_SEAL's.
+pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>) {
     let (dir, rec) = (&a[1], &a[2]);
     let dme = a.get(3).is_some_and(|m| m == "dme");
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
@@ -570,35 +649,49 @@ fn main() {
         // (lane n21) VLAN_SEAL=trace: the play's own SEAL from the record's own trace (lan::local::TraceFeed);
         // VLAN_SEAL=PATH: the play's own SEAL from Rust's (the viewer's PADREC_FEED: `tick hex` lines, the SealState
         // after each tick on the record's pad) -- each update takes the tick whose `b` line came last before it
-        let seal = std::env::var("VLAN_SEAL").ok().map(|how| {
-            let rust: Option<Vec<Vec<u8>>> = (how != "trace").then(|| {
-                std::fs::read_to_string(&how)
-                    .expect("VLAN_SEAL's feed")
-                    .lines()
-                    .filter_map(|l| l.split_once(' ').map(|(_, h)| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()))
-                    .collect()
-            });
+        // (lane n23) the stream (the SEAL ticked in this process) or VLAN_SEAL: each update takes the tick whose `b` line
+        // came last before it; `trace` the record's own object at each update
+        let how = std::env::var("VLAN_SEAL").ok();
+        let mut seal_src: Option<SealSrc> = None;
+        let seal = (stream.is_some() || how.is_some()).then(|| {
             let mut feed = lan::local::TraceFeed::new(log.contains("\n[sim] Wf "));
             let mut ticks = 0usize;
             let mut q = VecDeque::new();
+            let mut traced: Vec<Option<Vec<u8>>> = vec![];
+            let trace = stream.is_none() && how.as_deref() == Some("trace");
             for line in log.lines() {
                 if line.starts_with("[sim] b pos ") {
                     ticks += 1;
                 }
                 feed.line(line);
                 if matches!(net::record::event(line), Some(net::record::Event::TimeNet { .. })) {
-                    q.push_back(match &rust {
-                        Some(r) => ticks.checked_sub(1).and_then(|k| r.get(k).cloned()),
-                        None => feed.ready().then(|| feed.obj.clone()),
-                    });
+                    if trace {
+                        q.push_back(Some(traced.len()));
+                        traced.push(feed.ready().then(|| feed.obj.clone()));
+                    } else {
+                        q.push_back(ticks.checked_sub(1));
+                    }
                 }
             }
+            seal_src = Some(match (stream.take(), how) {
+                (Some(st), _) => st,
+                (None, Some(h)) if h == "trace" => Box::new(move |k: usize| traced.get(k).cloned().flatten()),
+                (None, Some(path)) => {
+                    let rust: Vec<Vec<u8>> = std::fs::read_to_string(&path)
+                        .expect("VLAN_SEAL's feed")
+                        .lines()
+                        .filter_map(|l| l.split_once(' ').map(|(_, h)| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()))
+                        .collect();
+                    Box::new(move |k: usize| rust.get(k).cloned())
+                }
+                (None, None) => unreachable!(),
+            });
             sender.own_class = Some(0);
             // (lane n22) a played round: the record's bytes never sent
             sender.play = true;
             q
         });
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_applied: false }
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, rx: net::recv::Feed::new(key.clone().expect("the software key")), remote, rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
     let me = if host { [10, 0, 0, 1] } else { [10, 0, 0, 2] };
@@ -714,6 +807,11 @@ fn main() {
                 eprintln!("  flush differs: {x}");
             }
         }
+        let objs: Vec<String> = l.rx.rx.objects.iter().map(|(i, o)| format!("{i}: class {} owner {}", o.class, o.owner)).collect();
+        eprintln!(
+            "vlan_join: the receiving half: in {} taken / {} not, out {} / {}; my client {:?}; objects {objs:?}; the remote SEAL handed {} times, absent {}; {:?}",
+            l.rx_tally[0], l.rx_tally[1], l.rx_tally[2], l.rx_tally[3], l.rx.rx.my_client, l.rx_tally[4], l.rx_tally[5], l.rx_fail
+        );
         for d in l.sender.report.divergences.iter().take(3) {
             eprintln!("  send side DIVERGED: {d}");
         }
