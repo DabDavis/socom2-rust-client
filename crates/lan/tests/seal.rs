@@ -87,7 +87,11 @@ fn map_of(p: &Path) -> Option<&'static str> {
     } else if s.contains("socom-netjoin") || s.contains("socom-n5/ref-") {
         Some("mp51")
     } else {
-        None
+        // (lane n10) a record with the front end's trace names its map at the load (`[fe] D <database> ..`)
+        let b = std::fs::read(p).ok()?;
+        let at = b.windows(7).position(|w| w == b"[fe] D ")?;
+        let db = b[at + 7..].split(|&c| c == b' ').next()?;
+        ["mp51", "mp2"].into_iter().find(|m| m.as_bytes() == db)
     }
 }
 

@@ -43,7 +43,29 @@ pub fn run(fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbose: 
 /// record's datagrams are then taken in by `net::recv::Feed` -- the peer's bytes, as RT reads them -- and the
 /// network's events the menus hear (a host's game info, an info request, the Game Signal, a client's connect
 /// and join, the game and persona objects' callbacks) come from what it decodes, not from the record's lines.
-pub fn run_keyed(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbose: bool, key: Option<net::crypt::KeyPair>) -> Option<Report> {
+pub fn run_keyed(fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbose: bool, key: Option<net::crypt::KeyPair>) -> Option<Report> {
+    run_live(fe, frames, screen, limit, verbose, key, None)
+}
+
+/// (lane n10) The live harness's side of a replay (`examples/vlan_join.rs`): a live network in the record's place.
+pub trait Live {
+    /// Before frame `i`: the frame as the live network gives it -- the record's frame with its datagrams
+    /// (`[net] F in`/`drop` lines) the ones the live peer delivered.
+    fn before(&mut self, i: usize, frames: &[Frame]) -> Frame;
+    /// After frame `i`: what the front end handed the network in it.
+    fn after(&mut self, i: usize, frames: &[Frame], sent: &[crate::lan::LanSend]);
+}
+
+/// (lane n10) [`run_keyed`] with a live network ([`Live`]) in the record's datagrams' place.
+pub fn run_live(
+    mut fe: Frontend,
+    frames: &[Frame],
+    screen: &str,
+    limit: usize,
+    verbose: bool,
+    key: Option<net::crypt::KeyPair>,
+    mut live: Option<&mut dyn Live>,
+) -> Option<Report> {
     let mut feed = key.map(net::recv::Feed::new);
     let mut out = String::new();
     let k = frames.iter().position(|f| f.screens.iter().any(|s| *s == screen))?;
@@ -98,6 +120,14 @@ pub fn run_keyed(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize,
     // record has no procTime
     let modelled = |i: usize| i > k && frames[i - 1].proc_time.is_some();
     for (i, f) in frames.iter().enumerate().skip(k).take(limit) {
+        let live_f;
+        let f = match live.as_deref_mut() {
+            Some(l) => {
+                live_f = l.before(i, frames);
+                &live_f
+            }
+            None => f,
+        };
         let n0 = fe.screens.len();
         // (lane n7) the software keyboard's outcome, the player's typing: taken from the record (the
         // frame its variable is set, the frame skb_done goes to 1)
@@ -144,7 +174,11 @@ pub fn run_keyed(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize,
                 var_diff = Some((i, bad));
             }
         }
-        sent.extend(std::mem::take(&mut fe.s.lan.sent).into_iter().map(|x| (i, x)));
+        let now = std::mem::take(&mut fe.s.lan.sent);
+        if let Some(l) = live.as_deref_mut() {
+            l.after(i, frames, &now);
+        }
+        sent.extend(now.into_iter().map(|x| (i, x)));
         let mine = std::mem::take(fe.z.trace.as_mut().unwrap());
         let port: &[String] = if i == k { &f.cmds[f.after_screen..] } else { &f.cmds };
         let after = snap(&fe);
