@@ -200,6 +200,21 @@ pub struct Input {
     /// (lane aiframe1) The AI's controller stopped after its PreTick (StopThrottles in the walk: a film's
     /// SetAiEnabled(false)): `ai`'s throttles are PreTick's; PrePostTick's footstep reads m_throttle zeroed.
     pub ai_stopped: bool,
+    /// (lane ai8) ComputeNextPosition's tail for an AI that pushes: `m_do_aimap_collide` on, its off-map bit clear and
+    /// its alert stamp's bit 0 clear (the caller's tests) -- the AI map's repel on `m_gunner_pos` from the SEAL's
+    /// m_mapLoc (UpdateAiMapLoc's at entity_pre_tick), capped; `None` asks none.
+    pub ai_repel: Option<AiRepel>,
+}
+
+/// (lane ai8) The AI map's repel the step asks (`Input::ai_repel`): `CAiMaps::GetCellRepelParams(m_mapLoc,
+/// &m_gunner_pos, data_0064FD18, ...)`, the push scaled to data_0064FD20 when longer.
+#[derive(Clone, Copy, Debug)]
+pub struct AiRepel {
+    pub cell: crate::aimap::RepelCell,
+    pub range: f32,
+    pub cap: f32,
+    /// the AI's alert stamp known (its controller's words carried): a push on an unknown stamp refuses
+    pub known: bool,
 }
 
 /// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
@@ -292,7 +307,7 @@ fn attach_stream(cx: &crate::machine::Ctx, stream: &Option<std::rc::Rc<std::cell
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS), ai: None, ai_look: None, ai_pitch: None, ai_stopped: false }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS), ai: None, ai_look: None, ai_pitch: None, ai_stopped: false, ai_repel: None }
     }
 }
 
@@ -361,6 +376,9 @@ pub struct Frame {
     /// (lane hud4) `m_burst_count` at each CZKit::Recoil this frame (Fire's last call, one per
     /// pull's Fire: the projectiles' loop calls Fire each time).
     pub recoils: Vec<i32>,
+    /// (lane ai8) the cell the AI map's repel pushed from (`Input::ai_repel`): the caller's func_00558030(&m_stamp, ai,
+    /// &cell, false, dT) on the controller
+    pub repelled: Option<crate::aimap::Loc>,
 }
 
 /// (lane hud4) CZKit::TickReticule's reads off the SEAL (the mover's -- a worked turret's refused:
@@ -2749,7 +2767,23 @@ impl Player {
             return Err(why);
         }
         let so = crate::step::step(&si, &st.dy, st.mats, col, vu0);
-        let gxz = so.gunner_xz.ok_or("the step not taken onto the node")?;
+        let mut gxz = so.gunner_xz.ok_or("the step not taken onto the node")?;
+        // (lane ai8) ComputeNextPosition's tail (seal.cpp): with m_do_aimap_collide and the SEAL on the map, the AI map's
+        // repel from m_mapLoc on m_gunner_pos (its height the node's before func_0059AFD0) -- an AI pushed only while its
+        // stamp's bit 0 is clear (func_00558030's raise then: the caller's), the push capped at data_0064FD20
+        if let Some(r) = inp.ai_repel
+            && let Some((mut d, l, cell)) = r.cell.push([gxz[0], self.pos[1], gxz[1]], r.range)
+        {
+            if !r.known {
+                return Err("the AI map's repel pushes: the AI's alert stamp (m_stamp bit 0) not carried");
+            }
+            if !(l <= r.cap) {
+                let k = r.cap / l;
+                d = [d[0] * k, d[1] * k, d[2] * k];
+            }
+            gxz = [gxz[0] + d[0], gxz[1] + d[2]];
+            out.repelled = Some(cell);
+        }
         // m_landed cleared, then func_0059AFD0 (lane pplayer3: every path but the skeleton's fix)
         let mut landed = false;
         let gy = if ibits & ib::EF08 != 0 {

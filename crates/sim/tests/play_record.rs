@@ -790,6 +790,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             ai_look: None,
             ai_pitch: None,
             ai_stopped: false,
+            ai_repel: None,
         };
         if ac.is_some() {
             prev_ac = ac;

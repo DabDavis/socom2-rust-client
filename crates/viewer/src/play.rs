@@ -113,6 +113,10 @@ pub struct Play {
     pub ai_drive: Option<([f32; 4], Option<i32>, [f32; 3], [f32; 3])>,
     /// (lane aiframe1) `ai_drive` is the out its controller's PreTick made, the walk's StopThrottles after it (`Input::ai_stopped`)
     pub ai_stopped: bool,
+    /// (lane ai8) ComputeNextPosition's AI-map repel for this frame (`follow::repel_in`), and the cell it pushed from
+    /// (the caller's func_00558030 on the controller)
+    pub ai_repel: Option<sim::play::AiRepel>,
+    pub repelled: Option<sim::aimap::Loc>,
     /// (lane aibody) an AI body's LOD flags this frame (UpdateLODFlags': interpolate, lean, recoil) in place of the
     /// player's own first-tick rule
     pub ai_lod: Option<(bool, bool, bool)>,
@@ -332,7 +336,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None, kit_stance: 0 })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_repel: None, repelled: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None, kit_stance: 0 })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -346,7 +350,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None, kit_stance: 0 })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_repel: None, repelled: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None, kit_stance: 0 })
     }
 
     /// (lane n35) CMPExitState::Tick's `RemoteRespawn(false)` on the player (OVL2 0x598B90, between two rounds): ReCreate
@@ -561,6 +565,7 @@ impl Play {
                 // the fire feed's m_targetSum the player's STAND-IN (0: the perception not computed), said
                 inp.ai = Some(d);
                 inp.ai_stopped = std::mem::take(&mut self.ai_stopped);
+                inp.ai_repel = self.ai_repel.take();
                 inp.options = None;
             }
             // (lane pplayer7) UpdateLODFlags' flags once the created player has ticked once
@@ -728,6 +733,7 @@ impl Play {
                 self.shots_at_b = self.player.body.kit.shots;
                 // UpdateLocalSeal's `m_228 = 0` after its read
                 self.fire_y = 0.0;
+                self.repelled = o.repelled;
                 self.ticks += 1;
                 self.foot = [self.foot[1], Some((self.ticks, o.foot))];
                 if let Some(d) = o.down_chars.clone() {

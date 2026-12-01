@@ -3399,6 +3399,27 @@ impl sim::aitask::Host for TaskHost<'_> {
         self.follow.outs.remove(&s);
         Some(Ok(()))
     }
+    /// Lane ai8: the follow pushed by ai::STATE behind a SEAL: OnSignal(SIGNAL_0) and CTState's SetOffset(cells) on the
+    /// controller's words when made; a controller without them gets them at its first follow frame (`Follower::new`
+    /// with the cells)
+    fn follow_begin(&mut self, s: usize, cells: [i32; 2]) -> Result<(), String> {
+        if !self.follow.followers.contains_key(&s) {
+            return Ok(());
+        }
+        let maps = self.maps.as_deref().ok_or("CAiSFollow::OnSignal(0): no AI maps")?;
+        let occ = self.follow.occupied.clone();
+        let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+        let w = sim::aipath::World { maps, occupied: &occupied };
+        let f = self.follow.followers.get_mut(&s).unwrap();
+        // SetAiMode(6) (the controller's own mode is the stack's: the leg's copy here), func_005628F0, SetFlags(1, 0),
+        // SetDoAiMapCollide(false); the state's words with SetFormation(1, 0)'s slot replaced by SetOffset(cells)
+        f.leg.mode = 6;
+        sim::gotoai::drop_route(&w, f).map_err(|e| format!("CAiSFollow::OnSignal(0): func_005628F0: {e}"))?;
+        f.path.set_flags20(1, 0);
+        f.collide = false;
+        f.st = sim::followtick::State::pushed(cells, 15.0);
+        Ok(())
+    }
     /// Lane aigoto2: func_005F6350(3) -- SetStanceDelayed(stance, -1) (CSealCtrlAi 0x563100: a new asked stance takes
     /// the delay drawn from the stream, as `goto_stance`'s) and SetAiBit2(bit2)
     fn stance_restore(&mut self, s: usize, stance: i32, bit2: bool) -> Option<Result<(), String>> {

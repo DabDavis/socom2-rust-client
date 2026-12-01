@@ -584,11 +584,45 @@ impl Map {
     /// two steps on), each closer than half a cell less the range adding its side's direction times
     /// the overlap; the push, its length and the first pushing cell. None on a linked cell.
     pub fn cell_repel(&self, l: Loc, pos: [f32; 3], range: f32, action_offset: f32) -> Option<([f32; 3], f32, Loc)> {
+        self.repel_cell(l, action_offset)?.push(pos, range)
+    }
+
+    /// (lane ai8) What `CAiMap::GetCellRepelParams` reads of cell `l` (its centre, its eight neighbours' cells and
+    /// whether each is untraversable), taken once so a body's step can ask it (`RepelCell::push`); None on a linked
+    /// cell or a cell off the map.
+    pub fn repel_cell(&self, l: Loc, action_offset: f32) -> Option<RepelCell> {
         let c = self.cell(l)?;
         if c & 0x100 != 0 {
             return None;
         }
         let center = self.cell_center(l, action_offset)?;
+        let mut blocked = [None; 8];
+        for (nd, b) in blocked.iter_mut().enumerate() {
+            if let Some((nloc, ncell)) = self.neighbor(l, nd as u32)
+                && !Self::traversable(ncell)
+            {
+                *b = Some(nloc);
+            }
+        }
+        Some(RepelCell { center, half: 0.5 * self.dx, blocked })
+    }
+}
+
+/// (lane ai8) A cell as `CAiMap::GetCellRepelParams` reads it ([`Map::repel_cell`]): its centre, half its size, and
+/// each untraversable neighbour by direction.
+#[derive(Clone, Copy, Debug)]
+pub struct RepelCell {
+    pub center: [f32; 3],
+    pub half: f32,
+    pub blocked: [Option<Loc>; 8],
+}
+
+impl RepelCell {
+    /// The push on `pos` within `range` of an untraversable neighbour's side -- the two sides of the point's quadrant
+    /// (N or E, S or W first, then two steps on), each closer than half a cell less the range adding its side's
+    /// direction times the overlap; the push, its length and the first pushing cell.
+    pub fn push(&self, pos: [f32; 3], range: f32) -> Option<([f32; 3], f32, Loc)> {
+        let center = self.center;
         let v = [pos[0] - center[0], pos[1] - center[1], pos[2] - center[2]];
         let d: u32 = if v[0] > 0.0 {
             if v[2] < 0.0 { 0 } else { 2 }
@@ -597,14 +631,12 @@ impl Map {
         } else {
             4
         };
-        let half = 0.5 * self.dx;
+        let half = self.half;
         let mut dir = [0.0f32; 3];
         let mut first: Option<Loc> = None;
         for i in [0u32, 2] {
             let nd = (d + i + 8) % 8;
-            if let Some((nloc, ncell)) = self.neighbor(l, nd)
-                && !Self::traversable(ncell)
-            {
+            if let Some(nloc) = self.blocked[nd as usize] {
                 let n = dir_vec(nd)?;
                 let dot = n[0] * v[0] + n[1] * v[1] + n[2] * v[2];
                 if dot > 0.0 {

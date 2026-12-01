@@ -2033,6 +2033,14 @@ pub trait Host {
     fn follow_end(&mut self, _s: usize) -> Option<Result<(), String>> {
         None
     }
+    /// lane ai8: an ai::STATE FOLLOW push naming a SEAL -- CAiSFollow::OnSignal(SIGNAL_0) (SetAiMode(6), func_005628F0,
+    /// the path's SetFlags(1, 0), SetDoAiMapCollide(false), m_68, the flags, m_6c 8) and CTState's SetOffset(cells)
+    /// (m_5c, UpdateOffsetLength) on the host's follow words. The controller's words may already be made by then (the
+    /// push's own func_005F6350 saves read them through `stance_bits`: the mover's, offset [0, 0], leg mode 1) --
+    /// corpseC SEAL 7 behind SEAL 6, the record's `off -2 2` and `mode 6`
+    fn follow_begin(&mut self, _s: usize, _cells: [i32; 2]) -> Result<(), String> {
+        Ok(())
+    }
     /// lane aigoto2: func_005F6350(3)'s SetStanceDelayed(stance, -1) (a draw for the delay when it asks) and
     /// SetAiBit2(bit2) on the host's stance words
     fn stance_restore(&mut self, _s: usize, _stance: i32, _bit2: bool) -> Option<Result<(), String>> {
@@ -2992,6 +3000,11 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                                 ai.follow_master = Some(m);
                                 ai.follow_cells = Some(cells);
                                 ai.effects.push(Effect::FollowMaster { master: m, cells });
+                                // (lane ai8) the pushed follow's own words: OnSignal(SIGNAL_0)'s and CTState's SetOffset(cells)
+                                // on the host's follow words when the controller's words are already made
+                                if let Err(e) = h.follow_begin(d, cells) {
+                                    h.ctl(d).unwrap().refuse(e);
+                                }
                             }
                             None => ai.refuse("ai::STATE: a follow pushed without a SEAL named (its master none: not written)".into()),
                         }

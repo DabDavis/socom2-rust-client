@@ -17,12 +17,15 @@ use crate::followai::{self, AlertIn, Body, Follower, Out};
 
 /// A controller fresh for ai::GOTO: CSealCtrlAi's constructor's words as the follow's frame reads them, the leg in
 /// mode 3, the 0x264 bits clear (not a Navy SEAL; m_aibit2 / m_aibit3 the constructor's false: none of their
-/// writers runs record-free for an enemy), the stack word m_14 0 (read only by a goal of type 4).
+/// writers runs record-free for an enemy), the stack word m_14 0 (read only by a goal of type 4), m_do_aimap_collide
+/// InitAiBrain's true.
 pub fn mover(here: Option<Loc>) -> Follower {
     let mut f = Follower::new([0, 0]);
     f.leg = crate::ai::LegIn { mode: 3, ss: 0, bits: 0, speed: 1.0, ..Default::default() };
     f.bit2 = Some(false);
     f.here = here;
+    // (lane ai8) InitAiBrain's SetDoAiMapCollide(true) (the constructor's false before it)
+    f.collide = true;
     f
 }
 

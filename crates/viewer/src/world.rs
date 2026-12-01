@@ -339,7 +339,7 @@ impl Scene {
                     let (_, d0) = *s0.get_or_insert((r.state, r.draws));
                     if let Some((p, _)) = cur.take() {
                         // (lane ai5) AI p's body's PreTick half, its picks before the next AI's sensing
-                        me.body_turn(p, f, r);
+                        me.body_turn(p, f, maps, r);
                         if let Some(e) = ends.get_mut(p) {
                             *e = r.draws - d0;
                         }

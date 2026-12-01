@@ -1306,6 +1306,18 @@ impl Scene {
                 fol: fol.get(&x.idx).map(|s| s.as_str()),
                 refused: refused.get(x.idx).and_then(|e| e.as_ref()),
             };
+            let rp = match self.mz.as_ref().and_then(|m| m.free.as_ref().map(|f| (m.aimaps.as_ref(), f))) {
+                Some((maps, f)) => repel_in(maps, f, x.idx, x.play.player.pos, x.play.player.body.alive, sim::ai::Brain::repel(&self.ovl.zsealetc)),
+                None => Ok(None),
+            };
+            match rp {
+                Ok(r) => x.play.ai_repel = r,
+                Err(e) => {
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e);
+                    continue;
+                }
+            }
             if !Self::body_pre_in(&mut body_cx!(self), x, thr_held, pi) {
                 continue;
             }
@@ -1469,6 +1481,27 @@ impl Scene {
                 }
             }
         }
+        // (lane ai8) the AI map's repels' func_00558030(&m_stamp, ai, &cell, false, dT) (PrePostTick's, after every
+        // CollidePlayers' raise above: a push on a stamp those raised to bit 0 was not the game's -- refused)
+        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
+            let ak = f.follow.ai9.as_ref().map(|a| a.alert);
+            let clock = f.follow.clock;
+            for x in fl.iter_mut() {
+                let Some(cell) = x.play.repelled.take() else { continue };
+                let mode = f.ctls.get(x.idx).and_then(|c| c.as_ref()).map(|c| c.mode);
+                let (Some(fo), Some(ak)) = (f.follow.followers.get_mut(&x.idx), ak.as_ref()) else {
+                    x.refused.get_or_insert("the AI map's repel's raise (func_00558030): the alert record not carried".into());
+                    continue;
+                };
+                if fo.alert.level & 1 != 0 {
+                    x.refused.get_or_insert("the AI map's repel: CollidePlayers' raise set the stamp's bit 0 before the push (the push read it before)".into());
+                    continue;
+                }
+                let dt = x.play.tick_dt.unwrap_or(1.0 / 60.0);
+                fo.alert.cell(mode, cell.word(), false, dt, clock, ak);
+                self.ab.repels += 1;
+            }
+        }
         // (lane aistate3) every 100 frames: each awake AI controller -- its stack, alertness band, speed and weapon kind, or
         // what refused it
         if let Some(x) = fl.first()
@@ -1589,7 +1622,7 @@ impl Scene {
     /// and pushes (PickVariant's draws) -- before the next AI's. The effects its StateTick left (`drain_fx`; the band's
     /// takes kept for its Tick), its PreTick's inputs, then the half, its picks on the stream `r` here. Its Tick half
     /// waits for `followers_tick` (after the walk, whose effects apply between the two).
-    pub(crate) fn body_turn(&mut self, j: usize, f: &mut client::mzfree::Free, r: &mut client::particles::Rand) {
+    pub(crate) fn body_turn(&mut self, j: usize, f: &mut client::mzfree::Free, maps: Option<&sim::aimap::AiMaps>, r: &mut client::particles::Rand) {
         let Some(n) = self.followers.iter().position(|x| x.idx == j && x.refused.is_none()) else { return };
         let Some((held, sleep, suspended)) = self.pre_sleep.clone() else { return };
         let hk = sim::hold::Consts::new(&self.ovl.zsealetc);
@@ -1612,7 +1645,15 @@ impl Scene {
                 fol: None,
                 refused: ctl_refused.as_ref(),
             };
-            if Self::body_pre_in(&mut body_cx!(self), x, thr_held, pi)
+            match repel_in(maps, f, j, x.play.player.pos, x.play.player.body.alive, sim::ai::Brain::repel(&self.ovl.zsealetc)) {
+                Ok(r) => x.play.ai_repel = r,
+                Err(e) => {
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e);
+                }
+            }
+            if x.refused.is_none()
+                && Self::body_pre_in(&mut body_cx!(self), x, thr_held, pi)
                 && let Some(w) = self.world.as_ref()
             {
                 let pad = crate::play::Pad { down: [false; 16], raw: [0x80; 4], pressure: 0.0 };
@@ -2257,6 +2298,8 @@ pub(crate) struct AbCounts {
     pub stances: usize,
     /// (lane aibody10) CZSealBody::TeleportTo on a woken body (the suspended state's pop)
     pub teleports: usize,
+    /// (lane ai8) the AI map's repels that pushed a body (each one's raise made)
+    pub repels: usize,
     /// (lane aibody12) CZKit::Reload asked by the reload state: began, refused by the kit (busy, no magazine)
     pub reloads: usize,
     pub reloads_not: usize,
@@ -2277,6 +2320,39 @@ fn f_awake(s: &Scene) -> usize {
 /// taken from the mission's at the body's place in the frame and handed back after (main.rs's `rand_in`/`rand_out` for
 /// the player). Before, each body drew from its own `Lcg::srand(1)`: cb-die-1 frame 0's three teammates' picks (the
 /// record's PickVariant after each one's ScanTick) were off the stream.
+/// (lane ai8) ComputeNextPosition's AI-map repel for body `j` this frame (`sim::play::Input::ai_repel`): its controller's
+/// m_do_aimap_collide (InitAiBrain's true for a controller with no words here; mode 7 off; the follow's SIGNAL_0 and
+/// dispatch carried on its words), its m_mapLoc and off-map bit as UpdateAiMapLoc leaves them at entity_pre_tick (the
+/// body's place now: a cell found on the maps, traversable or within a cell of m_mapLocValid), and its alert stamp's
+/// bit 0 clear. `Err`: a test that cannot be made here (m_mapLocValid not carried).
+pub(crate) fn repel_in(maps: Option<&sim::aimap::AiMaps>, f: &client::mzfree::Free, j: usize, pos: [f32; 3], alive: bool, k: Option<[f32; 2]>) -> Result<Option<sim::play::AiRepel>, String> {
+    let Some(maps) = maps else { return Ok(None) };
+    // OnDeath's SetDoAiMapCollide(false); a SEAL with no AI controller (the player) never sets it
+    let Some(c) = f.ctls.get(j).and_then(|c| c.as_ref()) else { return Ok(None) };
+    if !alive || c.mode == 7 {
+        return Ok(None);
+    }
+    let fo = f.follow.followers.get(&j);
+    if !fo.is_none_or(|f| f.collide) {
+        return Ok(None);
+    }
+    let Some(loc) = maps.location(pos) else { return Ok(None) };
+    let Some(map) = maps.map(loc.map) else { return Ok(None) };
+    if !map.cell(loc).is_some_and(sim::aimap::Map::traversable) {
+        let valid = fo.and_then(|f| f.here).ok_or("the AI map's repel: m_mapLocValid not carried (the off-map bit on an untraversable cell)")?;
+        if (valid.x as i32 - loc.x as i32).abs() > 1 || (valid.y as i32 - loc.y as i32).abs() > 1 {
+            return Ok(None);
+        }
+    }
+    let Some(cell) = map.repel_cell(loc, maps.action_offset) else { return Ok(None) };
+    let [range, cap] = k.ok_or("the AI map's repel: data_0064FD18/20 not read")?;
+    // no controller words: the stamp not carried -- the step refuses a push (`AiRepel::known`)
+    if fo.is_some_and(|fo| fo.alert.level & 1 != 0) {
+        return Ok(None);
+    }
+    Ok(Some(sim::play::AiRepel { cell, range, cap, known: fo.is_some() }))
+}
+
 pub(crate) fn shared_rand_in(mz: &Option<client::mzanim::Mission>, p: &mut crate::play::Play) {
     if let Some(m) = mz.as_ref().filter(|m| m.free.is_some()) {
         p.player.rand = sim::ai::Lcg(m.ps.rand.state);
