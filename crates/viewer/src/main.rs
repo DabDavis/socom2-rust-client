@@ -4059,6 +4059,22 @@ fn main() {
                         Some([sim::machine::Draws::of(v, 0), tick])
                     };
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
+                    // (lane n22) PADREC_REMOTE=ID: the LAN record's remote SEAL in the player's online target list
+                    // (ComputeNextPosition's CollidePlayers, func_0054F7E0): where the frame before left it -- the
+                    // target list's m_distSq is UpdateTargetList's at the frame's start -- its state the record's, its
+                    // weapon weight 0 (the record carries none: lane n6's default)
+                    if let Ok(rid) = std::env::var("PADREC_REMOTE")
+                        && let Some((pos, st)) = k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote)
+                    {
+                        let me = p.player.pos;
+                        let d = [pos[0] - me[0], pos[1] - me[1], pos[2] - me[2]];
+                        let other = sim::players::Other { active: true, state: st, weight: 0.0, pos, ai: false, carries_me: false, carried_by_me: false };
+                        p.player.online = Some(sim::play::OnlineTargets {
+                            targets: vec![sim::players::Target { id: rid.parse().unwrap_or(0), ty: 2, dist_sq: d[0] * d[0] + d[1] * d[1] + d[2] * d[2], seal: Some(other) }],
+                            check: true,
+                            meet: 0.65,
+                        });
+                    }
                     if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_mut()) {
                         ms.begin(k as usize, mz);
                     }
@@ -4091,7 +4107,9 @@ fn main() {
                     }
                     {
                         let id = |c: usize| s.tlive.as_ref().map_or(c as u32 + 2, |l| l.seal_id(c));
-                        let mut ours = vec![diverge::Seal::of(id(0), &p.player)];
+                        // (lane n22) PADREC_PLAYER_ID: a LAN record's player id (the host's 3), not M51's 2
+                        let pid = std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(id(0));
+                        let mut ours = vec![diverge::Seal::of(pid, &p.player)];
                         ours.extend(s.followers.iter().map(|x| diverge::Seal::of(id(x.idx), &x.play.player)));
                         dv.frame(k, &r.frames[k as usize].seals, &ours);
                         let (n, last) = s.mz.as_ref().map_or((0, None), |m| {
@@ -4297,7 +4315,7 @@ fn main() {
                 }
                 let dir = pos("--pad-rec").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_default();
                 let name = dir.file_name().map_or("record".into(), |n| n.to_string_lossy().into_owned());
-                dv.report(&name, s.tlive.as_ref().map_or(2, |l| l.seal_id(0)), pos("--diverge-out").and_then(|i| args.get(i + 1)).map(std::path::Path::new));
+                dv.report(&name, std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(s.tlive.as_ref().map_or(2, |l| l.seal_id(0))), pos("--diverge-out").and_then(|i| args.get(i + 1)).map(std::path::Path::new));
             }
             if let Some(r) = padrec.as_ref() {
                 match r.compare(&rec_hits, rec_ran) {

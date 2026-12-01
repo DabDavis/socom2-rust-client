@@ -26,6 +26,9 @@ pub struct Frame {
     pub landing_rand: Vec<i32>,
     /// (lane pplayer18) PADREC_SEAL=ID (the record's id: census + 2): that SEAL's place and quat after the frame
     pub other: Option<([u32; 3], [u32; 4])>,
+    /// (lane n22) PADREC_REMOTE=ID: that SEAL's place and state after the frame (`[sim] S ID .. pos .. st`) -- a LAN
+    /// record's remote SEAL, the player's online CollidePlayers target
+    pub remote: Option<([f32; 3], i32)>,
     /// (lane pplayer19) the camera's CheckDIShoot entry this frame (`[sim] Ac`: its eye, matrix, mid plane, `_AutoAim`,
     /// the reticule) and the SetAimPointW calls after the player's `e` line (`[sim] Ap`: the point, normal, keep)
     pub cam: Option<sim::record::ShootLine>,
@@ -162,7 +165,7 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, remote: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
                 let p = std::mem::take(&mut pr.pending);
                 if let Some(f) = pr.frames.last_mut() {
                     (f.cam, f.aps, f.e_seen, f.top, f.variants, f.held, f.landing_rand) = (p.cam, p.aps, p.e_seen, p.top, p.variants, p.held, p.landing_rand);
@@ -172,6 +175,15 @@ impl PadRec {
                 let t: Vec<&str> = x.split_whitespace().collect();
                 if let (Some(s), Some(f)) = (crate::diverge::Seal::parse(&t), pr.frames.last_mut()) {
                     f.seals.push(s);
+                }
+                // (lane n22) the LAN record's remote SEAL (its place and state)
+                if let Ok(rid) = std::env::var("PADREC_REMOTE")
+                    && t.first() == Some(&rid.as_str())
+                    && let Some(f) = pr.frames.last_mut()
+                {
+                    let at = |w: &str| t.iter().position(|x| *x == w);
+                    let g = |i: usize, k: usize| t.get(i + k).and_then(|v| hexf(v));
+                    f.remote = (|| Some(([g(at("pos")?, 1)?, g(at("pos")?, 2)?, g(at("pos")?, 3)?], t.get(at("st")? + 1)?.parse().ok()?)))();
                 }
                 let other = std::env::var("PADREC_SEAL").ok();
                 if other.as_deref().is_some_and(|o| t.first() == Some(&o))
