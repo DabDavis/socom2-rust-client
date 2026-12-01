@@ -407,8 +407,8 @@ pub fn mode3(
         leg.alert = i.aware;
         leg.look_mode = if i.look9 { 9 } else { 0 };
         let map0 = maps.map(here.map).ok_or("the SEAL's map")?;
-        let nx = map0.nx as usize;
-        let occ = |k: usize| -> bool { occupied(Loc { map: here.map, x: (k % nx) as u32, y: (k / nx) as u32 }) };
+        // (lane ai8) the walk's cell index is the layer's (the runs'), not y * nx + x
+        let occ = |k: usize| -> bool { map0.loc_of_index(k).is_some_and(occupied) };
         // func_0056A760 with no vehicle in the world: CEntity::invalidId for every soil-3 cell the walk asks (the line walk
         // reaches 30 units: far fewer cells than these)
         let noveh = std::cell::RefCell::new(std::collections::VecDeque::from(vec![u32::MAX; if i.vehicles == Some(0) { 256 } else { 0 }]));

@@ -412,8 +412,8 @@ pub fn line_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f3
     leg.stance = f.stance;
     leg.body_state = body.state;
     let map0 = maps.map(here.map).ok_or("the follower's map")?;
-    let nx = map0.nx as usize;
-    let occ = |i: usize| -> bool { occupied(Loc { map: here.map, x: (i % nx) as u32, y: (i / nx) as u32 }) };
+    // (lane ai8) the walk's cell index is the layer's (the runs'), not y * nx + x
+    let occ = |i: usize| -> bool { map0.loc_of_index(i).is_some_and(occupied) };
     let t = crate::ai::TickIn {
         leg,
         path_len: 0,
@@ -960,11 +960,9 @@ pub fn frame(
             let occ_idx = |_: usize| false;
             let _ = occ_idx;
             let map0 = maps.map(here.map).ok_or("the follower's map")?;
-            let occ = |i: usize| -> bool {
-                let (nx, _) = (map0.nx as usize, 0);
-                let l = Loc { map: here.map, x: (i % nx) as u32, y: (i / nx) as u32 };
-                occupied(l)
-            };
+            // (lane ai8) the walk's cell index is the layer's (the runs'), not y * nx + x: the occupied cells were never
+            // met (corpseC SEAL 5 at 1006: able2 on its line, the record's func_00558440 and StopThrottles(true))
+            let occ = |i: usize| -> bool { map0.loc_of_index(i).is_some_and(occupied) };
             let noveh = std::cell::RefCell::new(std::collections::VecDeque::from(vec![u32::MAX; if al.vehicles == Some(0) { 256 } else { 0 }]));
             let live = std::cell::RefCell::new(crate::ai::LiveAlert { a: f.alert, mode: 6, clock: al.clock, k: al.k, me: al.me, at_cell: al.at_cell });
             let t = crate::ai::TickIn {

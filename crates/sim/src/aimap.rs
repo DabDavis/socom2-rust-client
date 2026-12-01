@@ -372,6 +372,16 @@ impl Map {
         (l.x >= s as u32 && l.x < e as u32).then(|| (i + (l.x - s as u32) as i32) as usize).filter(|&k| k < self.cells.len())
     }
 
+    /// (lane ai8) The cell at layer index `i` ([`Map::cell_index`]'s inverse): the walk's steps carry the index
+    /// (`WalkStep::index`), not y * nx + x -- the cells are stored by runs.
+    pub fn loc_of_index(&self, i: usize) -> Option<Loc> {
+        self.runs.iter().enumerate().find_map(|(y, &(s, e, k))| {
+            let k = k as i64;
+            let n = (e as i64) - (s as i64);
+            ((i as i64) >= k && (i as i64) < k + n).then(|| Loc { map: self.id, x: (s as i64 + i as i64 - k) as u32, y: y as u32 })
+        })
+    }
+
     /// `CAiMap::GetMapEx(loc)` (lane M14): the cell's extra data, none without any or off the runs.
     pub fn map_ex(&self, l: Loc) -> Option<&[u8]> {
         if self.ex_bytes == 0 || l.x >= self.nx {
