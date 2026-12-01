@@ -30,18 +30,25 @@ use std::os::unix::net::UnixStream;
 use net::vlan::{Dgram, Peer};
 use ui::fe::record::{Frame, parse};
 
-const ME: [u8; 4] = [10, 0, 0, 2];
-
-/// The kinds made here: a refresh broadcast (18 bytes to .255) and an info request (22 bytes, id 0x021a).
+/// The kinds made here: a refresh broadcast (18 bytes to .255) and an info request (22 bytes, id 0x021a); (lane n13)
+/// on the host a refresh's answer (ServerResponse, 22 bytes, DME column 0x14) and a game info (414 bytes, app 0x1b).
 fn generated_kind(d: &Dgram) -> Option<&'static str> {
     if d.dst[3] == 255 && d.data.len() == 18 {
         Some("refresh")
     } else if d.data.len() == 22 && d.data[12..14] == [2, 0x1a] {
         Some("info request")
+    } else if d.data.len() == 22 && d.data[12..14] == [0, 0x14] {
+        Some("server response")
+    } else if d.data.len() == 414 && d.data[12..14] == [2, 0x1b] {
+        Some("game info")
     } else {
         None
     }
 }
+
+/// (lane n13) A host's game info carries the UI variables' string pool past `m_name`'s NUL (CopyField's 64): those
+/// bytes are the record's (the same kind, in order), the rest made.
+const NAME_AT: usize = 14 + 0x4c;
 
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -60,10 +67,20 @@ struct Live {
     ins: VecDeque<net::record::Line>,
     /// What went out, by how it was come by.
     how: BTreeMap<&'static str, usize>,
+    /// (lane n13) Standing in for the session master.
+    host: bool,
 }
 
 struct Harness {
     peer: Peer<UnixStream>,
+    /// (lane n13) This side's address: 10.0.0.2 standing in for the joiner (instance 1), 10.0.0.1 for the host.
+    me: [u8; 4],
+    /// (lane n13) The host has made its DME world (`LanSend::Host`): a refresh read is answered.
+    hosting: bool,
+    /// (lane n13) Info requests read (their fields), each answered by the front end's next `LanSend::GameInfo`.
+    asked: VecDeque<u32>,
+    /// (lane n13) The record's game infos in order: the string pool's bytes past `m_name`'s NUL.
+    pool: VecDeque<Vec<u8>>,
     send: Option<Live>,
     /// The record's instance-1 datagrams out, by field (the generated kinds left out).
     replayed: BTreeMap<u32, Vec<Dgram>>,
@@ -191,7 +208,7 @@ impl Harness {
         if field <= self.sent_upto && self.held != Some(field) {
             self.late.push(format!("{what} for field {field} (sent through {})", self.sent_upto));
         }
-        let d = Dgram { src: ME, dst, sport: 3658, dport: 3658, data };
+        let d = Dgram { src: self.me, dst, sport: 3658, dport: 3658, data };
         self.lobby.push((field, d.clone()));
         self.made.entry(field).or_default().push(d);
     }
@@ -267,6 +284,15 @@ impl ui::replay::Live for Harness {
         }
         // DME's answer to a host's ServerResponse: the info request, out after the read
         for (field, d) in reads {
+            // (lane n13) the host's DME answers a refresh while it hosts (RequestServersPacketHandler: its port and
+            // address, to the asker), out after the read; an info request waits for the front end's game info
+            if self.hosting && d.data.len() == 18 && d.data[12..14] == [0, 0x13] {
+                let q = net::lobby::server_response(3658, self.me).expect("the answer");
+                self.make(field + 1, q, d.src, "server response");
+            }
+            if d.data.len() == 22 && d.data[12..14] == [2, 0x1a] && self.me[3] == 1 {
+                self.asked.push_back(field);
+            }
             if d.data.len() == 22 && d.data[12..14] == [0, 0x14] {
                 let port = i32::from_le_bytes(d.data[14..18].try_into().unwrap());
                 let addr = i32::from_le_bytes(d.data[18..22].try_into().unwrap());
@@ -282,6 +308,20 @@ impl ui::replay::Live for Harness {
         for (k, s) in sent.iter().enumerate() {
             if *s == ui::lan::LanSend::Refresh {
                 self.make(a + 1, net::lobby::refresh().expect("the refresh"), [10, 0, 0, 255], "refresh");
+            }
+            if *s == ui::lan::LanSend::Host {
+                self.hosting = true;
+            }
+            // (lane n13) the host's game info: cbLANInfoRequest's answer to the request read (func_0030CA80), out
+            // after the read; the string pool past the name's NUL the record's
+            if let ui::lan::LanSend::GameInfo(g) = s {
+                let mut b = net::lobby::game_info((**g).clone()).expect("the game info");
+                if let Some(p) = self.pool.pop_front() {
+                    let nul = b[NAME_AT..NAME_AT + 64].iter().position(|&c| c == 0).unwrap_or(64);
+                    b[NAME_AT + nul..NAME_AT + 64].copy_from_slice(&p[nul..64]);
+                }
+                let at = self.asked.pop_front().map_or(a + 1, |f| f + 1);
+                self.make(at, b, [10, 0, 0, 2], "game info");
             }
             // (lane n12) an update's callbacks' calls reach DME now (this update's events run after this frame); the
             // menus' after the update's
@@ -309,16 +349,23 @@ fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
         // at that design's load (each LoadSpec's GetUIVar).
         ui::lan::LanSend::Objects { persona, blather } => {
             let mut persona = persona.clone();
-            let next = l.sender.client.as_ref().map_or(0, |c| c.next_index());
+            // (lane n13) on the host ftsNetworkGameInit's game object took index 0 first (its block starts at 0); its
+            // bytes are the record's, so the send side makes it only at its first full update: the persona is 1
+            let next = l.sender.client.as_ref().map_or(0, |c| c.next_index()).max(l.host as u16);
             persona[0xc..0xe].copy_from_slice(&(next + 1).to_le_bytes());
-            l.sender.objects.push((1, b"PersonaObject".to_vec(), persona, None));
-            l.sender.objects.push((2, b"BlatherObject".to_vec(), blather.clone(), None));
+            // (lane n13) the call's net time is the update's before it (the host makes them long before their first
+            // full update: CreateLocalPersona at dlgGameLobby's entry, sent when the joiner joins)
+            let at = Some(l.sender.net_time() as i32);
+            l.sender.objects.push((1, b"PersonaObject".to_vec(), persona, at));
+            l.sender.objects.push((2, b"BlatherObject".to_vec(), blather.clone(), at));
             2
         }
         ui::lan::LanSend::Persona(p) => {
             let mut p = p.clone();
             let c = l.sender.client.as_ref();
-            let blather = c.and_then(|c| c.object(2, b"BlatherObject")).map_or(c.map_or(0, |c| c.next_index() + 1), |o| o.index);
+            let blather = c
+                .and_then(|c| c.object(2, b"BlatherObject"))
+                .map_or(c.map_or(0, |c| c.next_index()).max(l.host as u16) + 1, |o| o.index);
             p[0xc..0xe].copy_from_slice(&blather.to_le_bytes());
             l.sender.set_object(1, b"PersonaObject", &p);
             0
@@ -331,11 +378,15 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (dir, rec) = (&a[1], &a[2]);
     let dme = a.get(3).is_some_and(|m| m == "dme");
+    let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
+    // (lane n13) the record's instance: 0 (the host, 10.0.0.1) listens and the port's instance 1 connects
+    let host = log.lines().any(|l| l.starts_with("[net] lan: instance 0 "));
     // (lane n11) the persona's field updates DME's pass over the Rust front end's bytes, not the record's `field out`
     // lines (which become the comparison); (lane n12) the default in `dme`, the harness's order inside an update
     // being the game's (the update's callbacks, then its object pass)
-    let own = dme;
-    let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
+    // (lane n13) not yet on the host: its persona's field update at 9576 comes one update early (with the game object's
+    // major-state update, where the record sends it at 9578) -- the record's `field out` lines drive it there
+    let own = dme && !host;
     let frames = parse(&log);
     let (mut replayed, mut want): (BTreeMap<u32, Vec<Dgram>>, BTreeMap<u32, Vec<Dgram>>) = Default::default();
     for l in log.lines() {
@@ -363,20 +414,38 @@ fn main() {
         let mut sender = net::send::Sender::new(key.clone().expect("the software key"));
         sender.wire = Some(vec![]);
         sender.own_fields = own;
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new() }
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host }
     });
     let path = format!("{dir}/lan.sock");
-    let sock = (0..1200)
-        .find_map(|_| {
-            UnixStream::connect(&path).ok().or_else(|| {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                None
+    let me = if host { [10, 0, 0, 1] } else { [10, 0, 0, 2] };
+    let pool: VecDeque<Vec<u8>> = want
+        .values()
+        .flatten()
+        .filter(|d| generated_kind(d) == Some("game info"))
+        .map(|d| d.data[NAME_AT..NAME_AT + 64].to_vec())
+        .collect();
+    let sock = if host {
+        let _ = std::fs::remove_file(&path);
+        let l = std::os::unix::net::UnixListener::bind(&path).expect("listen on DIR/lan.sock");
+        eprintln!("vlan_join: the host (instance 0) waiting for the port's instance 1 on {path}");
+        l.accept().expect("the port's instance 1").0
+    } else {
+        (0..1200)
+            .find_map(|_| {
+                UnixStream::connect(&path).ok().or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    None
+                })
             })
-        })
-        .expect("instance 0 never listened");
+            .expect("instance 0 never listened")
+    };
     let want_all = want.clone();
     let mut h = Harness {
         peer: Peer { sock },
+        me,
+        hosting: false,
+        asked: VecDeque::new(),
+        pool,
         send,
         replayed,
         want,

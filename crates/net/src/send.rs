@@ -878,6 +878,12 @@ impl Sender {
         }
     }
 
+    /// (lane n13) DME's `CurrentNetTime` as the last update left it (the `time net` its zNetUpdate ended with): the net
+    /// time a game call made between two updates is stamped with (`zNetCreateObject`'s `field_24`).
+    pub fn net_time(&self) -> u32 {
+        self.last_time
+    }
+
     /// (lane n11) The game's bytes of one of this client's objects now (by class and name: `PersonaObject` ...).
     pub fn set_object(&mut self, class: u8, name: &[u8], data: &[u8]) {
         for o in self.objects.iter_mut().filter(|o| o.0 == class && o.1 == name && o.2.len() == data.len()) {
