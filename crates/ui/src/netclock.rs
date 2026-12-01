@@ -11,14 +11,35 @@
 //! (JoinAccept's, the session master's ping re-bases).
 use net::census::{Between, Census, Interval};
 use net::clock::{FIELD_NS, NetTime, READ_NS, SPIN_NS};
+use net::rtconn::{ConnUpdate, Rd};
 use std::collections::{BTreeMap, VecDeque};
 
 /// The census sources the model makes; any other in an update's census makes it taken.
 pub const MODELLED: [&str; 8] = ["rt_local", "rt_elapsed", "rt_metric", "sched", "zvid", "voice", "voice_dc0", "voice_c20"];
 
+/// (lane n16) The census sources rt_udp's connection model makes.
+pub const CONN_SRC: [&str; 5] = ["flush", "flush_start", "recv", "ack", "ping"];
+
 /// RT's datagrams and DME's milestones in one update's interval (between two `time net` lines).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ev {
+    /// (lane n16) RT's reads in order, as RT tells them apart.
+    pub rd: Vec<Rd>,
+    /// (lane n16) The record's sends: the clock at each, its header's flags and sequence, whether connected, and
+    /// (decoded, given the key) 1 a DME ping request, 2 a ping answer.
+    pub sends: Vec<(i64, u8, u32, bool, u8)>,
+    /// (lane n16) The record's datagrams carrying DME's and rt_p2p's own records (not pings, field updates or
+    /// application messages): the clock at the send, RT's type, the records queued before tNow (DME's answers at
+    /// rt_p2p's poll) and after (the object pass's full updates).
+    pub own: Vec<(i64, u8, u32, u32)>,
+    /// (lane n16) DME's own records queued in this update (by [`own_queues`]): RT's type, before tNow.
+    pub own_q: Vec<(u8, bool)>,
+    /// (lane n16) The object pass's payloads (`field out`): RT's type and length.
+    pub post: Vec<(u8, usize)>,
+    /// (lane n16) Application messages (`msg out`) in the interval.
+    pub msgs: u32,
+    /// (lane n16) The record's reads with the clock at each (a taken update's state follows them).
+    pub rd_rec: Vec<(i64, Rd)>,
     pub lobby_reads: u32,
     pub voice_reads: u32,
     pub conn_reads: u32,
@@ -33,10 +54,53 @@ fn lobby(b: &[u8]) -> bool {
     b.len() >= 14 && matches!((b[12], b[13]), (0, 0x13) | (0, 0x14) | (2, 0x1a) | (2, 0x1b))
 }
 
+/// (lane n16) A datagram RT read, as RT tells it apart (its clear header).
+pub fn rd_of(b: &[u8]) -> Rd {
+    if b.len() >= 8 && b[4..8] != [0, 0, 0, 0] {
+        if b[0] & 0x60 == 0x20 { Rd::Ack } else { Rd::Data { flags: b[0], len: b.len() } }
+    } else if lobby(b) {
+        Rd::Lobby
+    } else {
+        Rd::Voice
+    }
+}
+
 /// A record's RT events per update interval, and its boot lines (RT's first read, its base, the read after the
 /// boot's gap).
-pub fn events(log: &str) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
+pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
+    let mut sess = key.map(|k| net::rt::Session::new(k.clone()));
+    let mut kinds: VecDeque<(u8, u32, u32)> = VecDeque::new();
+    // (lane n16) the out datagrams' kinds first (an `out` line prints a field after its send's `call` line)
+    for d in log.lines().filter_map(net::record::datagram) {
+            // (lane n16) what DME put in it (decoded with the key)
+        if d.dir == net::record::Dir::Out {
+            let mut k = (0u8, 0u32, 0u32);
+            if let Some(Ok(g)) = sess.as_mut().map(|s| s.decode(d.peer(), &d.bytes)) {
+                match &g.body {
+                    net::rt::Body::Dme(recs) => {
+                        for r in recs {
+                            match r {
+                                net::dme::Record::Dme(net::dme::Dme::Ping(p)) => k.0 = if p.request != 0 { 1 } else { 2 },
+                                net::dme::Record::Dme(net::dme::Dme::FullUpdate(_)) => k.2 += 1,
+                                net::dme::Record::Dme(net::dme::Dme::FieldUpdate(_)) | net::dme::Record::App(_) => {}
+                                _ => k.1 += 1,
+                            }
+                        }
+                    }
+                    net::rt::Body::P2p(_) => k.1 += 1,
+                    _ => {}
+                }
+            }
+            if d.bytes.len() >= 8 && d.bytes[4..8] != [0, 0, 0, 0] {
+                kinds.push_back(k);
+            }
+        } else if let Some(s) = sess.as_mut() {
+            let _ = s.decode(d.peer(), &d.bytes);
+        }
+    }
     let (mut first, mut base, mut gap) = (None, None, None);
+    let mut send_ns = None;
+    let mut recv_ns = None;
     let mut ev = vec![Ev::default()];
     let mut queue: VecDeque<Vec<u8>> = VecDeque::new();
     // an `rt_comm_send_to` call is the next `out` line's datagram (which prints a field later)
@@ -50,6 +114,8 @@ pub fn events(log: &str) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
                 Some(&"cop0") if w[2] == "1" => first = v("ns"),
                 Some(&"cop0") if first.is_some() && gap.is_none() => gap = v("ns"),
                 Some(&"rtbase") => base = v("l"),
+                Some(&"send") => send_ns = v("ns"),
+                Some(&"recv") => recv_ns = v("ns"),
                 _ => {}
             }
             continue;
@@ -67,13 +133,39 @@ pub fn events(log: &str) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
                 queue.push_back(d.bytes);
             }
         } else if rest.starts_with("call rt_comm_send_to(") {
+            let ns = send_ns.take().unwrap_or(0);
             match outs.pop_front() {
-                Some(b) if b.len() >= 8 && b[4..8] == [0, 0, 0, 0] => e.unc_sends += 1,
+                Some(b) if b.len() >= 8 && b[4..8] == [0, 0, 0, 0] => {
+                    e.unc_sends += 1;
+                    e.sends.push((ns, b[0], 0, false, 0));
+                }
+                Some(b) if b.len() >= 12 => {
+                    e.conn_sends += 1;
+                    let k = kinds.pop_front().unwrap_or_default();
+                    // the key exchange's datagram (`0x408000`: 64 bytes, the shared byte's top bit): 3
+                    let kind = if b.len() == 80 && b[1] & 0x80 != 0 { 3 } else { k.0 };
+                    e.sends.push((ns, b[0], u32::from_le_bytes(b[8..12].try_into().unwrap()), true, kind));
+                    if k.1 + k.2 > 0 {
+                        e.own.push((ns, b[0] & 7, k.1, k.2));
+                    }
+                }
                 _ => e.conn_sends += 1,
+            }
+        } else if rest.starts_with("field out ") || rest.starts_with("msg out ") {
+            match net::record::event(l) {
+                Some(net::record::Event::FieldOut { class, pairs, .. }) => {
+                    if let Some(mc) = net::send::update_class(class, &pairs) {
+                        e.post.push((net::send::rt_type(mc), 6 + pairs.len()));
+                    }
+                }
+                Some(net::record::Event::MsgOut { .. }) => e.msgs += 1,
+                _ => {}
             }
         } else if let Some(x) = rest.strip_prefix("call sceBInetRecvFrom(") {
             if x.split("-> ").nth(1).and_then(|y| y.split(' ').next()).and_then(|y| y.parse::<u32>().ok()).unwrap_or(0) > 0 {
                 let Some(b) = queue.pop_front() else { continue };
+                e.rd.push(rd_of(&b));
+                e.rd_rec.push((recv_ns.take().unwrap_or(0), rd_of(&b)));
                 if b.len() >= 8 && b[4..8] != [0, 0, 0, 0] {
                     e.conn_reads += 1;
                 } else if lobby(&b) {
@@ -89,6 +181,30 @@ pub fn events(log: &str) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
         }
     }
     (ev, first.zip(base).zip(gap).map(|((a, b), c)| (a, b, c)))
+}
+
+/// (lane n16) Where DME queued its own records (`own`): at rt_p2p's poll after the latest connected data read before
+/// the send (an answer to it), its object pass's full updates after that update's tNow. The record's instants: the
+/// state machines that make these records (`net::client`) run on the send side, not here.
+pub fn own_queues(ev: &mut [Ev], census: &[Interval]) {
+    let read_before = |ev: &[Ev], top: usize, ns: i64| {
+        // the flush holds a datagram 30 ms at most: within the two updates before; past them a game call's (zNetJoin's)
+        (top.saturating_sub(2)..=top).rev().find(|&j| ev[j].rd_rec.iter().any(|(t, r)| matches!(r, Rd::Data { .. }) && *t < ns)).unwrap_or(top)
+    };
+    for u in 0..ev.len() {
+        for (ns, ty, pre, post) in ev[u].own.clone() {
+            let q = read_before(ev, u, ns);
+            // a full update sent before its update's tNow was queued by an earlier update's object pass
+            let early = census.get(u).and_then(|c| c.tnow_ns).is_some_and(|t| ns < t);
+            let qp = if early && u > 0 { read_before(ev, u - 1, ns) } else { q };
+            for _ in 0..pre {
+                ev[q].own_q.push((ty, true));
+            }
+            for _ in 0..post {
+                ev[qp].own_q.push((ty, false));
+            }
+        }
+    }
 }
 
 /// How an update's net time was come by.
@@ -118,6 +234,8 @@ pub struct Driver {
     pub wrong: Vec<String>,
     /// Taken updates by the source that made them so.
     pub why: BTreeMap<String, u64>,
+    /// The taken updates' fields and why.
+    pub taken_at: Vec<(u32, Vec<String>)>,
     /// (lane n14) DME's seed array (`func_00616820`'s `setNewSeed`), made at the first update.
     pub seed: Option<Vec<u32>>,
     /// The RTC's time of day at RT's start (seconds: the port's `PLAT_CLOCK` modulo a day) and the platform's seed
@@ -128,6 +246,18 @@ pub struct Driver {
     /// by field: lobby, voice, connected. Through `reads_through` an update's read counts are these, not the record's
     /// `call sceBInetRecvFrom` lines (which become the comparison: `reads_differ`).
     reads: BTreeMap<u32, (u32, u32, u32)>,
+    /// (lane n16) The same reads as RT tells them apart, in order.
+    rd: BTreeMap<u32, Vec<Rd>>,
+    /// (lane n16) DME's ping timer (`data_00651184`: the net time of the last round), learned from the record's first
+    /// ping request in a taken update.
+    pub ping_round: Option<u32>,
+    /// (lane n16) DME's records flow on the connection (a sequenced reliable datagram read: past rt_p2p's key exchange
+    /// and tags, whose timers -- the key's retransmission, `func_00640940`'s -- the model does not make).
+    pub dme_up: bool,
+    /// (lane n16) Connected updates made by the rt_udp model whose sends (count) are not the record's: taken.
+    pub conn_differ: Vec<String>,
+    /// (lane n16) Connected updates made whose sends' places (before or after tNow) are not the record's clock's.
+    pub sends_placed: (usize, usize),
     pub reads_through: u32,
     pub reads_differ: Vec<String>,
 }
@@ -135,9 +265,16 @@ pub struct Driver {
 impl Driver {
     /// From a clock record and its census.
     pub fn new(log: &str, census: &str) -> Option<Self> {
-        let (ev, boot) = events(log);
+        Self::keyed(log, census, None)
+    }
+
+    /// (lane n16) With the software key pair: the record's datagrams decoded (DME's pings and own records told apart).
+    pub fn keyed(log: &str, census: &str, key: Option<&net::crypt::KeyPair>) -> Option<Self> {
+        let (mut ev, boot) = events(log, key);
+        let census = net::census::parse(census);
+        own_queues(&mut ev, &census);
         Some(Driver {
-            census: net::census::parse(census),
+            census,
             ev,
             boot: boot?,
             c: None,
@@ -147,10 +284,16 @@ impl Driver {
             times: BTreeMap::new(),
             wrong: Vec::new(),
             why: BTreeMap::new(),
+            taken_at: Vec::new(),
             seed: None,
             tod: 0,
             seed_word: 0,
             reads: BTreeMap::new(),
+            rd: BTreeMap::new(),
+            ping_round: None,
+            dme_up: false,
+            conn_differ: Vec::new(),
+            sends_placed: (0, 0),
             reads_through: 0,
             reads_differ: Vec::new(),
         })
@@ -163,6 +306,7 @@ impl Driver {
 
     /// (lane n15) RT read one datagram (`bytes`) in the update at `field`.
     pub fn read(&mut self, field: u32, bytes: &[u8]) {
+        self.rd.entry(field).or_default().push(rd_of(bytes));
         let r = self.reads.entry(field).or_default();
         if bytes.len() >= 8 && bytes[4..8] != [0, 0, 0, 0] {
             r.2 += 1;
@@ -175,11 +319,12 @@ impl Driver {
 
     /// The update `i`'s RT events: the record's, its reads the harness's through `reads_through`.
     fn ev_at(&mut self, i: usize) -> Ev {
-        let mut e = self.ev.get(i).copied().unwrap_or_default();
+        let mut e = self.ev.get(i).cloned().unwrap_or_default();
         let (Some(pv), Some(iv)) = (i.checked_sub(1).and_then(|j| self.census.get(j)), self.census.get(i)) else { return e };
         if iv.field > self.reads_through {
             return e;
         }
+        e.rd = self.rd.range(pv.field + 1..=iv.field).flat_map(|(_, v)| v.iter().copied()).collect();
         let (mut l, mut v, mut c) = (0, 0, 0);
         for (_, r) in self.reads.range(pv.field + 1..=iv.field) {
             (l, v, c) = (l + r.0, v + r.1, c + r.2);
@@ -265,7 +410,67 @@ impl Driver {
                 if e.spin_fields > 0 || iv.vsyncs != b.vsyncs {
                     other.push(("DME's blocking wait (connect, join)".into(), e.spin_fields));
                 }
-                if other.is_empty() && iv.spins == 0 {
+                // (lane n16) on a connection: rt_udp's reads from the model ([`net::rtconn`]) -- unless a path it does
+                // not make is in the update (a blocking wait, the voice library's rarer reads, a site not RT's)
+                let soft = |k: &str| CONN_SRC.contains(&k) || k.ends_with(" beyond the model") && !k.starts_with("voice") || k.starts_with("connected datagrams");
+                let mut conn_made = None;
+                // (a burst of pings read in one update -- the joiner's blocking join's -- is not: its answers' callbacks
+                // read the clock unlike a lone one's)
+                let burst = e.rd.iter().filter(|r| matches!(r, Rd::Data { flags: 0xC1, len: 26 })).count() > 1;
+                if c.conn_rt.is_some() && self.dme_up && !burst && iv.spins == 0 && e.msgs == 0 && other.iter().all(|(k, _)| soft(k)) {
+                    let mut c2 = c.clone();
+                    let mut post = e.post.clone();
+                    post.extend(e.own_q.iter().filter(|x| !x.1).map(|x| (x.0, 0)));
+                    let dispatch = e.own_q.iter().filter(|x| x.1).map(|x| (x.0, 0)).collect();
+                    let u = ConnUpdate { reads: e.rd.clone(), unc_sends: b.sends, post, pings: 0, dispatch };
+                    let b2 = Between { sends: 0, ..b.clone() };
+                    let (nt, mut round) = (self.nt.clone(), self.ping_round);
+                    let mut rule = |local: u32| {
+                        let mut t = nt.clone();
+                        t.update(local);
+                        let now = t.current as u32;
+                        match round {
+                            Some(r) if r.wrapping_add(3000) < now => {
+                                round = Some(now);
+                                1
+                            }
+                            _ => 0,
+                        }
+                    };
+                    let (s, out) = c2.update_conn(&b2, &u, &mut rule);
+                    let rec: Vec<bool> = e.sends.iter().filter(|x| x.3).map(|x| Some(x.0) < iv.tnow_ns).collect();
+                    let mine: Vec<bool> = out.iter().map(|x| x.pre).collect();
+                    if rec.len() == mine.len() {
+                        if rec == mine {
+                            self.sends_placed.0 += 1;
+                        } else {
+                            self.sends_placed.1 += 1;
+                        }
+                        *c = c2;
+                        self.ping_round = round;
+                        conn_made = Some(s);
+                    } else if self.conn_differ.len() < 16 {
+                        self.conn_differ.push(format!(
+                            "update at {}: {} sends made, the record's {} (ring before {:?}, reads {:?})",
+                            iv.field,
+                            mine.len(),
+                            rec.len(),
+                            c.conn_rt.as_ref().map(|k| k.ring.iter().map(|m| (m.ty, m.seq, m.sends)).collect::<Vec<_>>()),
+                            e.rd
+                        ));
+                    }
+                }
+                if let Some(s) = conn_made {
+                    if Some(s.tnow_ns) != iv.tnow_ns {
+                        self.wrong.push(format!(
+                            "field {}: made tNow {} ({:+} us from the record's; connected)",
+                            iv.field,
+                            s.tnow_ns,
+                            (s.tnow_ns - iv.tnow_ns.unwrap_or(0)) / READ_NS
+                        ));
+                    }
+                    s
+                } else if other.is_empty() && iv.spins == 0 {
                     let s = c.update(&b);
                     if Some(s.tnow_ns) != iv.tnow_ns {
                         self.wrong.push(format!(
@@ -280,9 +485,45 @@ impl Driver {
                     for (k, _) in &other {
                         *self.why.entry(k.clone()).or_default() += 1;
                     }
+                    self.taken_at.push((iv.field, other.iter().map(|(k, v)| format!("{k}={v}")).collect()));
                     let r = (iv.tnow_ns.unwrap() - pv.tnow_ns.unwrap() - iv.vsyncs as i64 * FIELD_NS - iv.spins as i64 * SPIN_NS) / READ_NS;
                     let why: Vec<(&str, u32)> = other.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-                    c.update_taken(r, iv.vsyncs, iv.spins, iv.after.unwrap_or(3), iv.get("rt_metric") > 0, &why)
+                    // (lane n16) rt_udp's state follows the record's reads and sends, at their instants
+                    let mut rt0 = c.rt.clone();
+                    let st = c.update_taken(r, iv.vsyncs, iv.spins, iv.after.unwrap_or(3), iv.get("rt_metric") > 0, &why);
+                    let mut evs: Vec<(i64, Option<Rd>, u8, u32)> = e.rd_rec.iter().map(|(ns, r)| (*ns, Some(*r), 0, 0)).collect();
+                    // (the key exchange's datagrams are not followed: no update reads their timers)
+                    evs.extend(e.sends.iter().filter(|x| x.3 && x.4 != 3).map(|x| (x.0, None, x.1, x.2)));
+                    evs.sort_by_key(|x| x.0);
+                    if c.conn_rt.is_none() && e.conn_reads + e.conn_sends > 0 {
+                        c.conn_rt = Some(net::rtconn::RtConn::default());
+                    }
+                    for (ns, r, flags, seq) in evs {
+                        let stamp = rt0.update(net::clock::cop0_count(ns));
+                        match r {
+                            Some(r @ Rd::Data { flags: 0xC1, len: 26 }) => {
+                                c.ping_out = c.ping_out.saturating_sub(1);
+                                if let Some(k) = c.conn_rt.as_mut() {
+                                    k.record_read(stamp, r);
+                                }
+                            }
+                            Some(r) => {
+                                if let Some(k) = c.conn_rt.as_mut() {
+                                    k.record_read(stamp, r);
+                                }
+                            }
+                            None => {
+                                if flags == 0xC1 && self.ev.get(i).is_some_and(|x| x.sends.iter().any(|y| y.0 == ns && y.4 == 1)) {
+                                    self.ping_round = Some(iv.time);
+                                    c.ping_out += 1;
+                                }
+                                if let Some(k) = c.conn_rt.as_mut() {
+                                    k.record_send(stamp, flags, seq);
+                                }
+                            }
+                        }
+                    }
+                    st
                 }
             }
         };
@@ -290,6 +531,10 @@ impl Driver {
         self.nt.update(step.local);
         let how = if self.nt.current as u32 != iv.time {
             // DME's own: JoinAccept's NetResetTime, the master's ping re-base
+            // (lane n16) a jump (JoinAccept's) leaves DME's ping timer in the old time: unknown until a round shows
+            if (self.nt.current as u32).abs_diff(iv.time) > 1000 {
+                self.ping_round = None;
+            }
             self.nt.reset(iv.time as i32);
             How::DmeSet
         } else if made {
@@ -307,6 +552,12 @@ impl Driver {
         }
         if e.conn_reads > 0 && c.conn == 1 {
             c.conn = 4;
+        }
+        if e.rd.iter().any(|r| matches!(r, Rd::Data { flags: 0xC6, .. })) {
+            self.dme_up = true;
+        }
+        if c.conn == 4 && c.conn_rt.is_none() {
+            c.conn_rt = Some(net::rtconn::RtConn::default());
         }
         let episode = e.spin_fields > 0 && i > 0 && self.ev.get(i - 1).is_none_or(|p| p.spin_fields == 0);
         if episode {

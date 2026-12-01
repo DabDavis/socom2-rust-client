@@ -27,6 +27,7 @@ pub mod p2p;
 pub mod record;
 pub mod recv;
 pub mod rt;
+pub mod rtconn;
 pub mod schema;
 pub mod send;
 pub mod vlan;

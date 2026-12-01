@@ -350,6 +350,19 @@ that cannot fail will lie).
     binary and mode gave them two ways (lane n14's host run against two of n15's: its `[ms] C` heap word already
     differed at field 0, the caller's environment moving the host's layout). Compare live runs with `net`'s `netcmp`
     (every `Pad` and every `Str` past its NUL masked, the rest field by field), not `cmp`.
+  - (lane n16) **A connected update's receive runs BEFORE rt_p2p's flush**: the voice library's endpoint polls the shared
+    channel first (`func_0061BC68` -> `func_00643878`), so a reliable read's ack is queued before the tick's flush and goes
+    in the same update; DME's answers at rt_p2p's poll come after that flush and usually find the 30 ms gate shut (they go
+    at the next update's flush). The flush reads `tLastSend`'s age even when it stops; every send is `rt_comm_send_to`'s
+    metric read, `tSent`'s start when its sequence is the awaited one (an unreliable one's is 0: with nothing awaited it
+    starts `tSent` too), a reliable one's own start, then `tLastSend`'s stamp (`net::rtconn`).
+  - (lane n16) The key exchange's datagram (80 bytes, `0x408000`) is not `func_00641490`'s: no `tLastRecv` stamp; the
+    update loop never reads its retransmit age. An ack's payload is sealed: on one connection it acks the oldest reliable
+    datagram not yet acked.
+  - (lane n16) **JoinAccept's NetResetTime strands DME's ping timer** (`data_00651184`, net time) in the old clock: the
+    joiner's first round after the join is 306 fields later, not 180. Learn the timer from the first round after a jump.
+  - (lane n16) A blocking wait restarts RT's metric every second inside one update interval: place the restarts when due,
+    never at the interval's tNow, or the next made restart lands one update late.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

@@ -112,6 +112,8 @@ pub struct Census {
     pub metric_start: Option<(u32, u32)>,
     /// The per-update metric query runs (from the update that first reads a datagram).
     pub metric_on: bool,
+    /// (lane n16) The clock at the metric's last start.
+    pub metric_ns: i64,
     /// The voice library's COP0 reads an update (`func_0062C060`: 2 under `func_0062BF78` once DME's world is up --
     /// the host's NetHostPeerToPeer, the joiner's connect --, 3 with `func_00624DC0`'s once the client has joined:
     /// the host at once, the joiner after zNetJoin).
@@ -120,7 +122,11 @@ pub struct Census {
     /// with a connection up -- rt_udp's flush gate and state-12 checks, rt_p2p's).
     pub conn: u32,
     /// Reads from the last tNow through its NetGetTime (3 in a modelled update: L3, L4 and NetGetTime's).
-    after: u32,
+    pub(crate) after: u32,
+    /// (lane n16) rt_udp's connection as the clock sees it ([`crate::rtconn`]), once one is up.
+    pub conn_rt: Option<crate::rtconn::RtConn>,
+    /// (lane n16) DME's ping requests sent and not yet answered.
+    pub ping_out: u32,
     /// Reads taken from a record, by source (counts of reads).
     pub taken: BTreeMap<String, u64>,
     /// Updates made from the model alone, and taken (their reads, some or all, the record's).
@@ -142,7 +148,7 @@ impl Census {
     pub fn new(first: i64, base: i64) -> Self {
         let mut rt = Rt::new(cop0_count(first));
         rt.set_base(cop0_count(base));
-        Census { ns: base, rt, metric_start: None, metric_on: false, voice: 0, conn: 0, after: 3, last_made: false, taken: BTreeMap::new(), made: 0, taken_updates: 0 }
+        Census { ns: base, rt, metric_start: None, metric_on: false, metric_ns: 0, voice: 0, conn: 0, after: 3, conn_rt: None, ping_out: 0, last_made: false, taken: BTreeMap::new(), made: 0, taken_updates: 0 }
     }
 
     /// A main-thread read of a timer (no RT stamp).
@@ -194,6 +200,7 @@ impl Census {
         let Some(start) = self.metric_start else { return };
         if elapsed_ms(start, now) > 1000 {
             self.metric_start = Some(self.rt_read());
+            self.metric_ns = self.ns;
         }
     }
 
@@ -201,6 +208,7 @@ impl Census {
     pub fn metric_init_at(&mut self, ns: i64) {
         let save = self.ns;
         self.metric_start = Some(self.rt_read_at(ns));
+        self.metric_ns = ns;
         self.ns = save.max(ns);
     }
 
@@ -266,9 +274,24 @@ impl Census {
         self.last_made = false;
         // the model stands at NetGetTime's read, `after` past the last tNow
         self.ns += vsyncs as i64 * FIELD_NS + spins as i64 * SPIN_NS + (reads - 1 - self.after as i64) * READ_NS;
+        // (lane n16) a blocking wait (an update spanning more than 3 fields: the joiner's connect) restarts the metric
+        // each time more than 1000 ms have passed -- placed at that instant (the wait's checks are dense), not at
+        // tNow: the next made restart (lane n13's joiner at 7530, a second after the connect) falls right only so
+        let from = self.ns - (vsyncs as i64 * FIELD_NS + spins as i64 * SPIN_NS + (reads - 1 - self.after as i64) * READ_NS);
+        let mut rt0 = self.rt.clone();
         let step = self.tnow();
         if metric {
-            self.metric_start = Some(self.rt.update(cop0_count(step.tnow_ns)));
+            let long = step.tnow_ns - from > 3 * FIELD_NS;
+            if long && self.metric_ns + 1_001_000_000 < step.tnow_ns {
+                while self.metric_ns + 1_001_000_000 < step.tnow_ns {
+                    let at = (self.metric_ns + 1_001_000_000).max(from).min(step.tnow_ns);
+                    self.metric_start = Some(rt0.update(cop0_count(at)));
+                    self.metric_ns = at;
+                }
+            } else {
+                self.metric_start = Some(self.rt.update(cop0_count(step.tnow_ns)));
+                self.metric_ns = step.tnow_ns;
+            }
         }
         self.ns += (after as i64 - 3) * READ_NS;
         self.after = after;

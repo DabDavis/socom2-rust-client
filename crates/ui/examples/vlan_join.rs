@@ -575,7 +575,7 @@ fn main() {
         menu: vec![],
         own_until: u32::MAX,
         clock: a.get(4).map(|c| {
-            let mut d = ui::netclock::Driver::new(&log, &std::fs::read_to_string(c).expect("the census")).expect("a clock record (PLAT_NET_CLOCK=2)");
+            let mut d = ui::netclock::Driver::keyed(&log, &std::fs::read_to_string(c).expect("the census"), key.as_ref()).expect("a clock record (PLAT_NET_CLOCK=2)");
             // the instance's platform seed word (z_ee_seed_word) and the RTC's time of day (lan_record.sh's
             // PLAT_CLOCK 1068508800: midnight)
             d.seed_word = 0x9E37_79B9u32.wrapping_mul(if host { 1 } else { 2 });
