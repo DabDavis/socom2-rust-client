@@ -20,8 +20,10 @@ impl Scene {
     }
 
     pub(crate) fn world_start(&mut self, db: &str, seals: &[crate::mission::Seal], teams: &[(u32, bool)], rand: u64) -> bool {
+        // (lane n24) an MP map's script is RUN/MP/<MAP>/MZANIM.ZAR (in its package): `/run/sp/` left every MP map's free
+        // loop -- the target lists, the sightings, the script -- unstarted
         let (Some(mz), Some(cz)) = (
-            ui::zanim::load(&mut self.files, &format!("/run/sp/{db}/mzanim.zar")),
+            ui::zanim::load(&mut self.files, &format!("/run/{}/{db}/mzanim.zar", crate::run_dir(db))),
             ui::zanim::load(&mut self.files, "/run/czanim.zar"),
         ) else {
             eprintln!("[pw] no mzanim.zar / czanim.zar: the mission's ZAnim not run");

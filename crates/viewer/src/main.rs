@@ -238,6 +238,12 @@ struct Times {
     n: u32,
 }
 
+/// (lane n24) A map's directory under RUN: an MP map's files are RUN/MP/<MAP>/ (in its package), a campaign map's
+/// RUN/SP/<MAP>/ -- `run/sp/` everywhere had left every MP map's mission data unread.
+fn run_dir(db: &str) -> &'static str {
+    if db.to_ascii_lowercase().starts_with("mp") { "mp" } else { "sp" }
+}
+
 fn map_name(p: &str) -> String {
     p.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_ascii_uppercase()
 }
@@ -436,28 +442,28 @@ impl Scene {
             .ok();
         // (lane aibody3) the sensor rays' inputs
         self.sight_k = (|| {
-            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let f = self.files.open(&format!("run/{}/{db}/readerm.zar", run_dir(&db)))?;
             let z = gamez::zar::Zar::open(&f, 0, 1)?;
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some((sim::sight::Vision::read(&m), sim::vis::Consts::new(&self.ovl.zsealetc)?))
         })();
         // (lane aibody5) theMission's ai_params.ambient_noise (HandleEvent's CanSeePoint range factor)
         self.hear.ambient = (|| {
-            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let f = self.files.open(&format!("run/{}/{db}/readerm.zar", run_dir(&db)))?;
             let z = gamez::zar::Zar::open(&f, 0, 1)?;
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::handle::ambient_noise(&m))
         })();
         // (lane aibody14) theMission's ai_params.stealth_noise (the footstep's factor)
         self.hear.stealth_noise = (|| {
-            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let f = self.files.open(&format!("run/{}/{db}/readerm.zar", run_dir(&db)))?;
             let z = gamez::zar::Zar::open(&f, 0, 1)?;
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::aievent::stealth_noise(&m))
         })();
         // (lane aibody7) theMission's AI limits (the snoozer's)
         self.snooze_limits = (|| {
-            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let f = self.files.open(&format!("run/{}/{db}/readerm.zar", run_dir(&db)))?;
             let z = gamez::zar::Zar::open(&f, 0, 1)?;
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::snooze::limits(&m))
@@ -678,7 +684,7 @@ impl Scene {
         if let Some(mz) = self.mz.as_mut() {
             let iso = std::env::var_os("SOCOM_ISO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("run/socom.iso"));
             let mission = (|| {
-                let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+                let f = self.files.open(&format!("run/{}/{db}/readerm.zar", run_dir(&db)))?;
                 let z = gamez::zar::Zar::open(&f, 0, 1)?;
                 z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
             })();
@@ -2481,7 +2487,7 @@ impl Scene {
         let Some(log) = std::env::var_os("SOCOM_MSTART_REC") else { return };
         let log = std::path::PathBuf::from(log);
         let (Some(mz), Some(cz)) = (
-            ui::zanim::load(&mut self.files, &format!("/run/sp/{db}/mzanim.zar")),
+            ui::zanim::load(&mut self.files, &format!("/run/{}/{db}/mzanim.zar", run_dir(&db))),
             ui::zanim::load(&mut self.files, "/run/czanim.zar"),
         ) else {
             eprintln!("[mz] no mzanim.zar / czanim.zar");
@@ -2888,7 +2894,7 @@ impl Scene {
     /// The ripples made from the mission's MZANIM (`ui::zanim`), their rest heights read from the
     /// surfaces as loaded.
     fn ripples_start(&mut self, db: &str) {
-        let Some(sets) = ui::zanim::load(&mut self.files, &format!("/run/sp/{db}/mzanim.zar")) else {
+        let Some(sets) = ui::zanim::load(&mut self.files, &format!("/run/{}/{db}/mzanim.zar", run_dir(&db))) else {
             eprintln!("[ms] ripples: no mzanim.zar");
             return;
         };
