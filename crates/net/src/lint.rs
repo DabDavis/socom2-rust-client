@@ -483,9 +483,9 @@ mod tests {
 
     #[test]
     fn tests_as_the_game_has_them() {
-        // 1,000,000,007 is prime; 3 is a non-residue mod it ((p mod 12) = 11), so the game's LucasTest passes it.
-        // 1,000,000,009 is prime with 3 a residue (p mod 12 = 1): refused. 561 (Carmichael) fails the strong test.
-        let (p1, p2) = (from_u128(1_000_000_007), from_u128(1_000_000_009));
+        // 3 is a residue mod a prime p exactly when p = +-1 mod 12: 1,000,000,087 (7 mod 12) passes the game's
+        // LucasTest, 1,000,000,007 (11 mod 12) is refused though prime. 561 (Carmichael) fails the strong test.
+        let (p1, p2) = (from_u128(1_000_000_087), from_u128(1_000_000_007));
         assert!(is_sprp(&p1, &small(2)) && lucas(&p1, &small(3)));
         assert!(is_sprp(&p2, &small(2)) && !lucas(&p2, &small(3)));
         assert!(!is_sprp(&small(561), &small(2)));
