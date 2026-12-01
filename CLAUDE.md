@@ -264,6 +264,15 @@ that cannot fail will lie).
   - The network's answers the commands wait on are `lan::NetAnswer`s, given per frame (InitNetwork's link: the
     port's IOP stand-in timing; the valve is set the call BEFORE the one that answers done).
   - The port is x86: `(int)(1.0f / 0.0f)` is 0x80000000, so a VCLOCK record's procTime 0 keeps lodLevel 100.
+  - (lane n8) `CUIVariable::Set(rdr)` tells no watcher when the value is `zrdr_equal` -- and two EMPTY arrays are never
+    equal (`n && n == count`): a refresh over the same one game runs no list event 46, over an empty list it does.
+  - (lane n8) The net game is not made by HostLANGame: CMission::Init's `new CZNetGame` Initializes it at boot (its
+    valves -- aiteam_00/08 -- are in the boot frame's list); CreateNetGame only Initializes it again.
+  - (lane n8) dlgCreateGame's SetMission(NONE) has no mission.rdr: PreOpen reads a null rdr (no valves, no UI
+    variables, no custom types, the default names still emptied) and leaves DBNAME "NONE".
+  - (lane n8) The network's events reach the menus at RT's read or the handler's entry, not at the datagram's
+    arrival line: a game info at `call sceBInetRecvFrom(..) -> 414` (a frame after its `in` line), the Game Signal at
+    `msg in Game Signal`, the net time (`zNetGetTime` is `m_net_time`, the frame's DME update) before the menus.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
