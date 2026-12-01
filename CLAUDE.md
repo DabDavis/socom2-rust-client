@@ -398,6 +398,12 @@ that cannot fail will lie).
   - (lane n21) `ui` cannot depend on `lan` (lan depends on ui): `vlan_join` takes it as a dev-dependency (examples only).
   - (lane n21) The viewer's `--pad-rec` insists on the record's PickVariant draws (`PLAT_RAND_TRACE`); the LAN pairs carry
     none -- `PADREC_DRAWS=0` runs the live stream (said in the comment, never read until this lane).
+  - (lane n22) **The Sender sends on the record's schedule, and a diverged send with nothing made went out as the
+    RECORD's datagram** -- harmless while the record is what is played, a leak once this side plays its own SEAL (the
+    record host's places reached the port joiner). `Sender::play` sends nothing there.
+  - (lane n22) A LAN round's player is not M51's id 2 (the host's 3, the joiner's 102: `PADREC_PLAYER_ID`), and its
+    weapon state follows m_targetSum -- the other SEAL coming into view raises it (both sides of the contact pair at
+    743/785): the viewer's player has no sightings of a remote SEAL (a stand-in 0).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
