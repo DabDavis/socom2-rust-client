@@ -527,10 +527,9 @@ impl Driver {
                 // not make is in the update (a blocking wait, the voice library's rarer reads, a site not RT's)
                 let soft = |k: &str| CONN_SRC.contains(&k) || k.ends_with(" beyond the model") && !k.starts_with("voice") || k.starts_with("connected datagrams");
                 let mut conn_made = None;
-                // (a burst of pings read in one update -- the joiner's blocking join's -- is not: its answers' callbacks
-                // read the clock unlike a lone one's)
-                let burst = e.rd.iter().filter(|r| matches!(r, Rd::Data { flags: 0xC1, len: 26 })).count() > 1;
-                if c.conn_rt.is_some() && self.dme_up && !burst && iv.spins == 0 && e.msgs == 0 && other.iter().all(|(k, _)| soft(k)) {
+                // (lane n18: a burst of ping reads is no longer refused -- the host's 7797 reads the answers to the three
+                // NewClient pings, each answer's callback as a lone one's once `ping_out` counts those pings)
+                if c.conn_rt.is_some() && self.dme_up && iv.spins == 0 && e.msgs == 0 && other.iter().all(|(k, _)| soft(k)) {
                     let mut c2 = c.clone();
                     let mut post = e.post.clone();
                     post.extend(e.own_q.iter().filter(|x| !x.pre).map(|x| (x.ty, x.len)));
