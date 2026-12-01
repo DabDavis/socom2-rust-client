@@ -582,6 +582,31 @@ pub struct Player {
     pub online: Option<OnlineTargets>,
     /// (lane n6) The frames an online CollidePlayers moved this SEAL's motion (counted).
     pub online_moved: usize,
+    /// (lane snd7) HandleSealStep's footfalls (an observation: nothing in the simulation reads them).
+    pub steps: Steps,
+}
+
+/// (lane snd7) `CZSealBody::HandleSealStep` (seal_env.cpp, OVL2 0x5A3570; PrePostTick's last but one call) as
+/// the sound hears it: the latches (`m_didlstep`, `m_didrstep`), `m_onMaterial` (PostCheckDIDown's: the held
+/// ground's polygon's material, kept while there is none; the constructor's 0) and the footfalls the steps
+/// made since the caller last drained them. It observes the body: no state the simulation reads is written
+/// (the footfall anims' ActivateArg and the footprint decals are not run).
+#[derive(Clone, Debug, Default)]
+pub struct Steps {
+    pub left: bool,
+    pub right: bool,
+    pub on_material: usize,
+    pub falls: Vec<Footfall>,
+}
+
+/// A footfall (HandleFootfallSound's inputs): where, the material underfoot, the gait's sound (0 STEPSOUND, 1
+/// STEALTH_STEPSOUND, 2 CRAWLSOUND), and whether the player hears it flat (its own, looking through its eyes).
+#[derive(Clone, Debug)]
+pub struct Footfall {
+    pub pos: P,
+    pub material: usize,
+    pub gait: u8,
+    pub flat: bool,
 }
 
 /// (lane n6) A SEAL's node box's longest corner from its place: the constructor's CDIBBox (seal.cpp 0x553EA0: x -12..12,
@@ -1118,6 +1143,7 @@ impl Player {
             remote: false,
             online: None,
             online_moved: 0,
+            steps: Steps::default(),
             node_quat: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
@@ -1307,6 +1333,7 @@ impl Player {
             remote: false,
             online: None,
             online_moved: 0,
+            steps: Steps::default(),
             node_quat: None,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
             // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
@@ -1459,6 +1486,80 @@ impl Player {
         gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
         m[12..15].copy_from_slice(&self.pos);
         m
+    }
+
+    /// (lane snd7) `CZSealBody::HandleSealStep`: on a looping top blend, the left foot's step as its phase
+    /// enters (0, 0.5) and the right's as it enters (0.5, 1), each once, on the ground -- the foot's place
+    /// (`PartInSpace`, turned by `m_quat`, at `m_posW`) and HandleFootfallSound's choice kept in `steps.falls`
+    /// (the left's not in the prone state 2). Still, or in a state other than standing, only with the
+    /// controller's third throttle past 0.1 either way, or moving in states 1, 2 and 9.
+    fn seal_step(&mut self, st: &Statics, vu0: &mut Vu0, inp: &Input) -> R<()> {
+        let s = &self.body;
+        let cx = st.cx;
+        let animate = self.ws.as_ref().is_some_and(|ws| self.ai_steps.unwrap_or(ws.animate_footsteps || self.gate_computed));
+        if !animate {
+            return Ok(());
+        }
+        let parts = &self.ps.parts;
+        let (Some(lf), Some(rf)) = (crate::pose::named(parts, "lfoot"), crate::pose::named(parts, "rfoot")) else {
+            return Ok(());
+        };
+        // (an AI stopped: its controller's PostTick zeroed m_throttle before the step reads it)
+        let thr = if inp.ai_stopped { [0.0f32; 4] } else { self.ctrl.throttle };
+        let v = s.vel_m;
+        let moving = !(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] <= 0.25);
+        let state = s.stack.state;
+        // GetSpeedState: SPEED_STILL (1) below 0.25 (and off the states 0-2), SPEED_SLOW 2, SPEED_FAST 3
+        let speed = if matches!(state, 0..=2) && moving { 2 } else { 1 };
+        if (state != 0 || speed < 2) && !(matches!(state, 1 | 2 | 9) && moving) && thr[2] < 0.1 && !(thr[2] <= -0.1) {
+            return Ok(());
+        }
+        let Some(top) = s.stack.top() else { return Ok(()) };
+        if top.flags & 0x40 == 0 {
+            return Ok(());
+        }
+        let t = top.tfrac - top.tfrac.floor();
+        let airborne = s.airborne;
+        let prone = s.get_stance(cx, false)? == crate::body::STATE_PRONE;
+        let run = [thr[0], thr[1], thr[2]].iter().any(|&x| x > 0.5 || x < -0.5);
+        let gait = if prone {
+            2
+        } else if run {
+            0
+        } else {
+            1
+        };
+        let flat = !s.ai.0 && !self.remote && self.zoom.state > 0;
+        let fall = |vu0: &mut Vu0, part: usize| -> R<Footfall> {
+            let (p, _) = parts.part_in_space(vu0, part, None)?;
+            let p = vu0.apply(&self.quat, p).ok_or("CQuat::Apply")?;
+            let pos = [p[0] + self.pos[0], p[1] + self.pos[1], p[2] + self.pos[2]];
+            Ok(Footfall { pos, material: self.steps.on_material, gait, flat })
+        };
+        let mut falls = vec![];
+        let (mut left, mut right) = (self.steps.left, self.steps.right);
+        if t > 0.0 && t < 0.5 {
+            if !left && !airborne {
+                left = true;
+                if state != 2 {
+                    falls.push(fall(vu0, lf)?);
+                }
+            }
+        } else if left {
+            left = false;
+        }
+        if t > 0.5 && t < 1.0 && !airborne {
+            if !right {
+                right = true;
+                falls.push(fall(vu0, rf)?);
+            }
+        } else if right {
+            right = false;
+        }
+        self.steps.left = left;
+        self.steps.right = right;
+        self.steps.falls.extend(falls);
+        Ok(())
     }
 
     fn snap(&self) -> Snap {
@@ -2412,6 +2513,10 @@ impl Player {
         let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, dead } = mid;
         let cx = st.cx;
         let dt = inp.dt;
+        // (lane snd7) PostCheckDIDown's m_onMaterial (this frame's Tick: the held ground as the last PostTick left it)
+        if self.alt.flags != 0 {
+            self.steps.on_material = st.mats.of_poly((self.alt.flags >> 10) & 0xFF);
+        }
         out.foot = (if inp.ai_stopped { [0.0; 2] } else { [out.thr[0], out.thr[1]] }, self.vel_w, (self.alt.flags != 0).then(|| st.mats.ex(((self.alt.flags >> 10) & 0xFF) as usize).stealth_factor));
         // PostPreTick's first writes: m_254 = -1, m_258's bit 0 set (the Tick's clears undone before
         // the kit's Tick and the next PreTick read it)
@@ -2696,6 +2801,8 @@ impl Player {
             }
         }
         out.d = Some(self.snap());
+        // (lane snd7) HandleSealStep (after the kit's Tick and TickStun): an observation for the sound
+        self.seal_step(st, vu0, inp)?;
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
         // (lane ai13) m_altitude_characters (CollidePlayers met a prone or dead SEAL upright) puts the characters

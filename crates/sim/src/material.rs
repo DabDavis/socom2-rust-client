@@ -37,6 +37,9 @@ pub struct Material {
     /// (lane aibody6) `m_stealth_factor` (0x34: STEALTH_FACTOR; the constructor's 0.5, the defaults' too) --
     /// func_00550A80's footstep soil weight.
     pub stealth_factor: f32,
+    /// (lane snd7) The sounds' names (GetSoundByName's when read): STEPSOUND, STEALTH_STEPSOUND, CRAWLSOUND,
+    /// LANDSOUND, FALLSOUND.
+    pub sounds: [Option<Vec<u8>>; 5],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -98,6 +101,11 @@ impl Materials {
             }
             if rdr::find_real(item, b"IMPACT_RADIUS_MOD", &mut v) {
                 m.impact_radius_mod = v[0];
+            }
+            for (k, t) in [&b"STEPSOUND"[..], b"STEALTH_STEPSOUND", b"CRAWLSOUND", b"LANDSOUND", b"FALLSOUND"].iter().enumerate() {
+                if let Some(Some(n)) = rdr::find_string(item, t) {
+                    m.sounds[k] = Some(n.to_vec());
+                }
             }
             m.underwater = rdr::findtag(item, b"UNDERWATER").is_some();
             m.pickup = rdr::findtag(item, b"PICKUP").is_some();

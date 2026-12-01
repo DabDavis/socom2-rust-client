@@ -32,6 +32,9 @@ pub struct MissionSound {
     jb: std::collections::HashMap<Option<(usize, usize, usize)>, usize>,
     pub frame: usize,
     prev_cam: Option<[f32; 16]>,
+    /// (lane snd7) The message pop-ups' opens and closes already sounded.
+    popup_opens: usize,
+    popup_closes: usize,
     /// The first difference already said (frames compared so far).
     said: bool,
 }
@@ -86,6 +89,17 @@ fn port_calls(text: &str) -> (Vec<(usize, Rec)>, Vec<Rec>) {
     (out, start)
 }
 
+/// (lane snd7) The SEALs' footfalls since the last drain (`sim::play::Steps`), the player's (census 0) and the
+/// followers' (their census places) in census order -- the scheduler's entity order, each SEAL's PrePostTick.
+pub fn falls<'a>(player: &mut sim::play::Player, others: impl Iterator<Item = (usize, &'a mut sim::play::Player)>) -> Vec<sim::play::Footfall> {
+    let mut v: Vec<(usize, sim::play::Footfall)> = std::mem::take(&mut player.steps.falls).into_iter().map(|f| (0, f)).collect();
+    for (c, p) in others {
+        v.extend(std::mem::take(&mut p.steps.falls).into_iter().map(|f| (c, f)));
+    }
+    v.sort_by_key(|f| f.0);
+    v.into_iter().map(|f| f.1).collect()
+}
+
 impl MissionSound {
     /// The mission's sound for mission `db` when asked (`VIEW_SND_PORT`, `VIEW_SOUND`,
     /// `VIEW_SOUND_WAV`): booted as the front end leaves it (CSnd::Init, the tuners, the menus'
@@ -128,7 +142,7 @@ impl MissionSound {
         eprintln!("[msnd] mission.rdr {}: reverbs indoor {:?} outdoor {:?}", mission.is_some(), s.game.reverbs_in, s.game.reverbs_out);
         mz.sound = Some(Box::new(s));
         eprintln!("[msnd] the mission's sound ({}): elevation {elevation:?}", if port.is_some() { "held to VIEW_SND_PORT, the stand-in server" } else { "the live server" });
-        Some(MissionSound { port, start, audio, elevation, films: 0, cams: 0, cleanups: 0, cam_vol: None, jb: Default::default(), frame: 0, prev_cam: None, said: false })
+        Some(MissionSound { port, start, audio, elevation, films: 0, cams: 0, cleanups: 0, cam_vol: None, jb: Default::default(), frame: 0, prev_cam: None, said: false, popup_opens: 0, popup_closes: 0 })
     }
 
     /// The record frame `k` begins: the calls made from here are its.
@@ -144,9 +158,53 @@ impl MissionSound {
     /// (UIPlayMPEG's cinematic state: CCinematicState::Init's PauseAllSounds and WaitForCDRead, the
     /// film's movie sound opened and closed -- the port's film ends at once -- and its exit's
     /// ResumeAllSounds).
-    pub fn after_walk(&mut self, mz: &mut client::mzanim::Mission, listener: [f32; 16], cam: Option<&sim::camera::Camera>, dt: f32) {
+    pub fn after_walk(&mut self, mz: &mut client::mzanim::Mission, listener: [f32; 16], cam: Option<&sim::camera::Camera>, dt: f32, falls: &[sim::play::Footfall], mats: Option<&sim::material::Materials>, popups: Option<&client::popup::Popups>) {
         let Some(mut s) = mz.sound.take() else { return };
         let g = &mut s.game;
+        // a message pop-up the walk opened (hudOpenPopup's OpeningSound: `Play(1, 0, 255)`, a one-shot, flat)
+        if let Some(pp) = popups {
+            while self.popup_opens < pp.opened.len() {
+                self.popup_opens += 1;
+                if let Some(snd) = pp.common.open_sound.as_deref().and_then(|n| g.by_name(n)) {
+                    g.play_as(snd, true, 1.0, -1, 0, None, 255);
+                }
+            }
+        }
+        // the SEALs' footfalls (HandleFootfallSound, PrePostTick's: before PostTick): the material's sound for the
+        // gait, played flat for the player looking through its own eyes, else at the foot (PlaySound3D, the
+        // listener the last PostTick's)
+        // LANE SWITCH (snd7, delete): MSND_FALL_LISTENER=cur|prev the listener the falls hear
+        let alt = std::env::var("MSND_FALL_LISTENER").ok();
+        let saved = g.listener;
+        match alt.as_deref() {
+            Some("cur") => g.set_listener(Some(std::array::from_fn(|r| std::array::from_fn(|k| listener[r * 4 + k])))),
+            Some("prev") => {
+                if let Some(c) = self.prev_cam {
+                    g.set_listener(Some(std::array::from_fn(|r| std::array::from_fn(|k| c[r * 4 + k]))));
+                }
+            }
+            _ => {}
+        }
+        if let Some(m) = mats {
+            for f in falls {
+                if f.material >= m.list.len() {
+                    continue;
+                }
+                let Some(snd) = m.ex(f.material).sounds[f.gait as usize].as_deref().and_then(|n| g.by_name(n)) else { continue };
+                if std::env::var_os("MSND_FALL_DBG").is_some() {
+                    let d = |c: &[f32; 16]| ((f.pos[0] - c[12]).powi(2) + (f.pos[1] - c[13]).powi(2) + (f.pos[2] - c[14]).powi(2)).sqrt();
+                    eprintln!("[msnd] fall frame {} {f:?} snd {snd} cur {:?} d {} prev {:?} d {:?} calc {:?}", self.frame, &listener[12..15], d(&listener), self.prev_cam.map(|c| [c[12], c[13], c[14]]), self.prev_cam.map(|c| d(&c)), g.calc_vol_pan(snd, f.pos, 1.0));
+                }
+                if f.flat {
+                    g.play(snd, 1.0, -1, 0, None, 255);
+                } else {
+                    g.play_3d(snd, f.pos, 1.0, 0, None, 255);
+                }
+            }
+        }
+        if alt.is_some() {
+            g.set_listener(saved);
+        }
         // the mission cameras
         if let Some(f) = mz.film.as_ref() {
             while self.cams < f.played.len() {
@@ -241,6 +299,18 @@ impl MissionSound {
         mz.sound = Some(s);
         if let Some(a) = &mut self.audio {
             a.advance(dt);
+        }
+    }
+
+    /// (lane snd7) After the frame's HUD tick (hudTickScorePopup, CHUD::Tick's last call: paused frames too): a message
+    /// pop-up closed plays its ClosingSound (`Play(1, 0, 255)`).
+    pub fn after_hud(&mut self, mz: &mut client::mzanim::Mission, popups: Option<&client::popup::Popups>) {
+        let (Some(pp), Some(s)) = (popups, mz.sound.as_deref_mut()) else { return };
+        while self.popup_closes < pp.closes {
+            self.popup_closes += 1;
+            if let Some(snd) = pp.common.close_sound.as_deref().and_then(|n| s.game.by_name(n)) {
+                s.game.play_as(snd, true, 1.0, -1, 0, None, 255);
+            }
         }
     }
 

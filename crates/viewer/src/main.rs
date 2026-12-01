@@ -1484,10 +1484,16 @@ impl Scene {
         }
         // (lane snd6) the mission's sound for the frame: the cameras' PlayCamera, CSnd::PostTick (the listener this
         // frame's world camera), the walk's late calls, CleanupCamera's, a film's
+        // (lane snd7) the frame's footfalls (each SEAL's HandleSealStep, in census order), drained
+        let falls = msound::falls(&mut p.player, self.followers.iter_mut().map(|x| (x.idx, &mut x.play.player)));
         if walked
             && let (Some(ms), Some(mz)) = (self.msound.as_mut(), self.mz.as_mut())
         {
-            ms.after_walk(mz, cam, p.cam.as_ref().map(|c| &c.0), dt);
+            ms.after_walk(mz, cam, p.cam.as_ref().map(|c| &c.0), dt, &falls, self.sight_mats.as_ref(), p.popups.as_ref());
+        }
+        // (lane snd7) the frame's HUD tick (CHUD::Tick after the scheduler, paused frames too): a pop-up's closing sound
+        if let (Some(ms), Some(mz)) = (self.msound.as_mut(), self.mz.as_mut()) {
+            ms.after_hud(mz, p.popups.as_ref());
         }
         // (lane ai12) AI12_CAM=1: a DEBUG view, not the game's -- from above and behind the player, looking at the
         // middle of the player and the followers (the walk still reads the game's camera, above); AI12_CAM_UP and
