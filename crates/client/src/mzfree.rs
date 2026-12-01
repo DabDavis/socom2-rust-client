@@ -2939,7 +2939,10 @@ fn follow_frame(
             }
             known.push((j as u32 + 1, ppos, pvel, f.valid, None));
         } else if let (Some(b), Some(fo)) = (f.bodies.get(&j), f.followers.get(&j)) {
-            known.push((j as u32 + 1, b.pos, b.vel, fo.here, Some(fo.stance)));
+            // (lane ai8) m_mapLocValid as UpdateAiMapLoc left it at entity_pre_tick (every SEAL's, before any PreTick:
+            // `ai_valid`), not as the SEAL's own frame last wrote it -- a later follower's cell was the last frame's
+            // (corpseC SEAL 3 at 1017: bravo1 on its met cell, func_00569AA0 none)
+            known.push((j as u32 + 1, b.pos, b.vel, f.ai_valid.get(&j).copied().or(fo.here), Some(fo.stance)));
         }
     }
     let me = i as u32 + 1;
@@ -3131,7 +3134,10 @@ fn goto_frame(
                 known.push((j as u32 + 1, p, v, f.valid, None));
             }
         } else if let (Some(b), Some(fo)) = (f.bodies.get(&j), f.followers.get(&j)) {
-            known.push((j as u32 + 1, b.pos, b.vel, fo.here, Some(fo.stance)));
+            // (lane ai8) m_mapLocValid as UpdateAiMapLoc left it at entity_pre_tick (every SEAL's, before any PreTick:
+            // `ai_valid`), not as the SEAL's own frame last wrote it -- a later follower's cell was the last frame's
+            // (corpseC SEAL 3 at 1017: bravo1 on its met cell, func_00569AA0 none)
+            known.push((j as u32 + 1, b.pos, b.vel, f.ai_valid.get(&j).copied().or(fo.here), Some(fo.stance)));
         }
     }
     let me = i as u32 + 1;
