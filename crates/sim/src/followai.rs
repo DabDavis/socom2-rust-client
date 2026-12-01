@@ -954,7 +954,9 @@ pub fn frame(
             leg.thr = [f.thr[0], f.thr[1]];
             leg.stance = f.stance;
             leg.body_state = body.state;
-            leg.bits = 2 | if bit2 { 4 } else { 0 };
+            // (lane ai8) bit 1 m_navyseal: an enemy behind an AI master is none (its turn slowed in the low bands: corpseC
+            // SEAL 7 at 994, thg -0.885 = 2 * (0.35 * (1 - m_speed) + m_speed))
+            leg.bits = (if f.navy { 2 } else { 0 }) | if bit2 { 4 } else { 0 };
             let occ_idx = |_: usize| false;
             let _ = occ_idx;
             let map0 = maps.map(here.map).ok_or("the follower's map")?;
