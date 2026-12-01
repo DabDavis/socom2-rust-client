@@ -236,6 +236,10 @@ pub struct Report {
     pub fields_sent: usize,
     pub schedule_early: Vec<String>,
     pub least_gap: BTreeMap<u32, u32>,
+    /// (lane n17) Sends placed by the clock model ([`Event::Flush`]), those whose datagram reaches the wire at the
+    /// record's field, and the first that do not.
+    pub flush: (usize, usize),
+    pub flush_differ: Vec<String>,
 }
 
 impl Report {
@@ -360,6 +364,11 @@ pub struct Sender {
     own_want: Vec<(u16, u8, u8, Vec<u8>)>,
     /// (lane n11) What the records read in this update made, queued when the reads are done.
     pending: Vec<(String, Vec<Up>)>,
+    /// (lane n17) RT's flush in this update is the clock model's ([`Event::Flush`]): a payload queued never closes the
+    /// ring by the two-field rule (only a send does).
+    pub gate_model: bool,
+    /// (lane n17) This console's RSA public key ([`crate::lint`]): handed to the DME client it makes.
+    pub rsa_public: Option<[u8; 64]>,
 }
 
 /// (lane n10) One datagram this console sends, as the generator has it: the record's line (its field, addresses), the
@@ -375,7 +384,7 @@ pub struct Wire {
 impl Sender {
     pub fn new(sw: KeyPair) -> Self {
         let rec = Session::new(sw.clone());
-        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None }
+        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None, gate_model: false, rsa_public: None }
     }
 
     fn key(&self, peer: &str) -> Option<RcKey> {
@@ -412,7 +421,7 @@ impl Sender {
         // payload queued after it starts a datagram of its own. RT's clock is not recorded: 30 ms is read as two
         // fields (16.7 ms each) since the last send the record shows. Measured over the reference records (lane
         // netsend): one field gives 1,581 divergences, two and three none -- the records do not separate those.
-        if ty & 1 != 0 || c.last_send.is_none_or(|f| field >= f + 2) {
+        if !self.gate_model && (ty & 1 != 0 || c.last_send.is_none_or(|f| field >= f + 2)) {
             c.last_send = Some(field);
             for q in c.ring.iter_mut().filter(|q| q.ty != 0xFF) {
                 q.closed = true;
@@ -560,7 +569,25 @@ impl Sender {
                     self.report.divergences.push(format!("field {field}: the send ({dst}, {n}) is not the next out line"));
                 }
                 self.ahead = outs.iter().take(24).cloned().collect();
-                self.send(&l, next_time);
+                self.send(&l, next_time, None);
+            }
+            Event::Flush { field } => {
+                // (lane n17) the model's send: the record's next connected datagram is the comparison (its field the
+                // check of the instant), what goes out the ring's
+                self.update_starts();
+                let Some(i) = outs.iter().position(|l| l.bytes.len() >= 8 && l.bytes[4..8] != [0, 0, 0, 0]) else {
+                    self.report.divergences.push(format!("field {field}: the model's send has no connected datagram in the record"));
+                    return;
+                };
+                let l = outs.remove(i).unwrap();
+                self.report.flush.0 += 1;
+                if l.field == field + 1 {
+                    self.report.flush.1 += 1;
+                } else if self.report.flush_differ.len() < 8 {
+                    self.report.flush_differ.push(format!("the model's send at field {field} is the record's at {}", l.field - 1));
+                }
+                self.ahead = outs.iter().take(24).cloned().collect();
+                self.send(&l, next_time, Some(field + 1));
             }
             Event::Datagram(_) => {}
         }
@@ -592,7 +619,9 @@ impl Sender {
                     };
                     let ((me, port), (_, pport)) = (addr(&l.dst), addr(&l.src));
                     let pip = l.src.split_once(':').map_or(l.src.as_str(), |x| x.0).to_string();
-                    self.client = Some(crate::client::Client::host(me, port, (pip, pport)));
+                    let mut cl = crate::client::Client::host(me, port, (pip, pport));
+                    cl.rsa_public = self.rsa_public;
+                    self.client = Some(cl);
                 }
                 let c = self.conns.get_mut(&peer).unwrap();
                 c.key_in = true;
@@ -712,7 +741,9 @@ impl Sender {
         c.ring.iter().position(|q| q.sent == 0 && q.ty != 0xFF)
     }
 
-    fn send(&mut self, l: &Line, next_time: u32) {
+    /// A send of the record's datagram `l` (its line the comparison); `at`, the field it reaches the wire when the clock
+    /// model placed it ([`Event::Flush`]), else the record's.
+    fn send(&mut self, l: &Line, next_time: u32, at: Option<u32>) {
         if self.wire.is_none() {
             return self.send_one(l, next_time);
         }
@@ -728,7 +759,9 @@ impl Sender {
             let why = self.report.taken.iter().find(|(k, n)| taken0.get(*k) != Some(n)).map_or("taken", |(k, _)| *k);
             (l.bytes.clone(), why)
         };
-        self.wire.as_mut().unwrap().push(Wire { line: l.clone(), bytes, how });
+        let mut line = l.clone();
+        line.field = at.unwrap_or(l.field);
+        self.wire.as_mut().unwrap().push(Wire { line, bytes, how });
     }
 
     fn send_one(&mut self, l: &Line, next_time: u32) {
@@ -809,7 +842,9 @@ impl Sender {
                 for (x, p) in a.iter_mut().zip(ip.split('.')) {
                     *x = p.parse().unwrap_or(0);
                 }
-                self.client = Some(crate::client::Client::new(a, port.parse().unwrap_or(0)));
+                let mut cl = crate::client::Client::new(a, port.parse().unwrap_or(0));
+                cl.rsa_public = self.rsa_public;
+                self.client = Some(cl);
             }
             c.ring.retain(|q| !(q.shared & 0x80 != 0 && q.payload.len() == 64));
             c.ring.push(Queued { ty: d.flags & 0x7F, shared: d.shared, seq: d.seq, payload: k.to_vec(), sent: 1, last: l.bytes.clone(), taken: 1, closed: true, holes: Vec::new() });

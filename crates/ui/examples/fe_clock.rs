@@ -35,13 +35,16 @@ fn main() {
     let key = {
         let mut disc = oracle::disc().expect("the disc");
         let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).expect("the overlays");
-        net::crypt::KeyPair::software(|va, n| ovl.zsealetc.at(va, n).map(|s| s.to_vec()))
+        let read = |va: u32, n: usize| ovl.zsealetc.at(va, n).map(|s| s.to_vec());
+        (net::crypt::KeyPair::software(read), net::lint::Tables::read(read))
     };
+    let (key, tables) = key;
     let mut d = Driver::keyed(&log, &std::fs::read_to_string(cen).expect("the census"), key.as_ref()).expect("a clock record");
     let id = if log.lines().any(|l| l.starts_with("[net] lan: instance 0 ")) { 0 } else { 1 };
     d.seed_word = 0x9E37_79B9u32.wrapping_mul(id + 1);
     d.tod = (1_068_508_800u64 % 86_400) as u32;
     let mut p = Probe { last: 0, d, field: 0 };
+    let sw = key.clone();
     let r = ui::replay::run_live(fe, &frames, "dlgIntroScreen.rdr", usize::MAX, false, key, Some(&mut p)).expect("the boot screen");
     eprintln!("fe_clock: the front end {} of {} frames held", r.frames_same, r.frames);
     p.d.upto(u32::MAX);
@@ -61,6 +64,43 @@ fn main() {
         }
     }
     println!("  reads taken by source {:?}", p.d.census().taken);
+    // (lane n17) the send side over the record with RT's flush the model's where it made the update (`Resend`): the
+    // datagrams against the record's (field, bytes)
+    let events: Vec<net::record::Event> = log.lines().filter_map(net::record::event).collect();
+    let (mut outs, mut ins) = (std::collections::VecDeque::new(), std::collections::VecDeque::new());
+    for e in &events {
+        if let net::record::Event::Datagram(l) = e {
+            if l.dir == net::record::Dir::Out { outs.push_back(l.clone()) } else { ins.push_back(l.clone()) }
+        }
+    }
+    let rec: Vec<(u32, Vec<u8>)> = outs.iter().map(|l: &net::record::Line| (l.field, l.bytes.clone())).collect();
+    let mut s = net::send::Sender::new(sw.expect("the software key"));
+    s.wire = Some(vec![]);
+    s.rsa_public = tables.as_ref().map(|t| net::lint::boot_pair(t, (1_068_508_800u64 % 86_400) as u32, 0x9E37_79B9u32.wrapping_mul(id + 1)).0);
+    let mut rs = ui::netclock::Resend::new(&events);
+    let all: Vec<net::rtconn::Sent> = p.d.flushes.values().flatten().copied().collect();
+    println!("  the model's sends: before tNow {}, after it before the object pass {}, in it {}", all.iter().filter(|x| x.pre).count(), all.iter().filter(|x| !x.pre && x.post == 0).count(), all.iter().filter(|x| x.post > 0).count());
+
+    for (e, t) in net::send::timed(&events) {
+        s.gate_model = p.d.flushes.contains_key(&e.field());
+        for (e, t) in rs.feed(&p.d, &e, t) {
+            s.event(&e, &mut outs, &mut ins, t);
+        }
+    }
+    let mut wire: Vec<(u32, Vec<u8>)> = s.wire.take().unwrap().into_iter().map(|w| (w.line.field, w.bytes)).collect();
+    wire.sort_by_key(|w| w.0);
+    let same = wire.iter().zip(&rec).take_while(|(a, b)| a == b).count();
+    println!("  the send side's records made: {:?}; taken {:?}", s.report.made, s.report.taken);
+    println!(
+        "  the send side with the model's flush: {} record sends dropped, {} placed; {} sent, {} at the record's field; {} divergences; wire {} / the record's {}: {same} equal (field, bytes) in order",
+        rs.dropped, rs.placed, s.report.flush.0, s.report.flush.1, s.report.divergences.len(), wire.len(), rec.len()
+    );
+    for x in s.report.flush_differ.iter().chain(s.report.divergences.iter().take(4)) {
+        println!("    {x}");
+    }
+    if let (Some(a), Some(b)) = (wire.get(same), rec.get(same)) {
+        println!("    first differs: made at {} {} bytes, the record's at {} {} bytes", a.0, a.1.len(), b.0, b.1.len());
+    }
     let seed = p.d.seed.clone().unwrap_or_default();
     println!("  DME's seed from the clock: {}", seed.iter().take(12).map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "));
     let mut mt = net::mt::Mt::from_array(&seed);

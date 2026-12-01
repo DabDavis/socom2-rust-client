@@ -138,6 +138,9 @@ pub struct Client {
     /// This console's address and port (the voice peer's, the ClientConnects').
     pub ip: [u8; 4],
     pub port: u16,
+    /// (lane n17) The boot's RSA public key (`KM_GenerateRSAKeyPair`: [`crate::lint::key_pair`] over the boot's
+    /// draws), when the caller made it: the ClientConnects' key is then made, not the record's.
+    pub rsa_public: Option<[u8; 64]>,
     /// rt_p2p: the index the master's Info gave (`KM_SetLocalClientID`), the ready sent, the tag.
     pub me: Option<u8>,
     ready: bool,
@@ -235,8 +238,8 @@ impl Client {
                 "StreamAnnounce",
             ));
             out.push(dme_out(
-                Dme::ClientConnects(Box::new(ClientConnects { same_world: 0, client: me, ip: self.ip, pad6: Pad([0; 2]), key: [0; 64] })),
-                vec![(6..8, OPAQUE), (8..72, RSA_KEY)],
+                Dme::ClientConnects(Box::new(ClientConnects { same_world: 0, client: me, ip: self.ip, pad6: Pad([0; 2]), key: self.rsa_public.unwrap_or([0; 64]) })),
+                if self.rsa_public.is_some() { vec![(6..8, OPAQUE)] } else { vec![(6..8, OPAQUE), (8..72, RSA_KEY)] },
                 "ClientConnects",
             ));
         }

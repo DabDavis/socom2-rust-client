@@ -260,6 +260,9 @@ pub struct Driver {
     pub sends_placed: (usize, usize),
     pub reads_through: u32,
     pub reads_differ: Vec<String>,
+    /// (lane n17) The sends of RT's flush in each connected update the model made, by the update's field (its `time
+    /// net` line's): the send side's sends there ([`Resend`]), the record's `rt_comm_send_to` lines the comparison.
+    pub flushes: BTreeMap<u32, Vec<net::rtconn::Sent>>,
 }
 
 impl Driver {
@@ -296,6 +299,7 @@ impl Driver {
             sends_placed: (0, 0),
             reads_through: 0,
             reads_differ: Vec::new(),
+            flushes: BTreeMap::new(),
         })
     }
 
@@ -449,6 +453,7 @@ impl Driver {
                         *c = c2;
                         self.ping_round = round;
                         conn_made = Some(s);
+                        self.flushes.insert(iv.field, out);
                     } else if self.conn_differ.len() < 16 {
                         self.conn_differ.push(format!(
                             "update at {}: {} sends made, the record's {} (ring before {:?}, reads {:?})",
@@ -578,5 +583,93 @@ impl Driver {
     pub fn counts(&self) -> (usize, usize, usize) {
         let n = |h: How| self.times.values().filter(|x| x.1 == h).count();
         (n(How::Made), n(How::Taken), n(How::DmeSet))
+    }
+}
+
+/// (lane n17) The send side's event stream with RT's flush placed by the model: in a connected update the model made
+/// ([`Driver::flushes`]) the record's connected `rt_comm_send_to` lines are dropped and the model's sends go in as
+/// [`net::record::Event::Flush`] at their places -- before tNow and a ping's after the update's reads (before its
+/// first `field out`), the object pass's after the `field out` whose queueing flushed them, the rest (the full
+/// updates the pass queued) before its `time net`. Elsewhere (a taken update, past the front end) the record's sends.
+#[derive(Default)]
+pub struct Resend {
+    /// Whether each of the record's `out` lines is connected (a session id), in order: tells the record's sends apart.
+    out_conn: Vec<bool>,
+    out_at: usize,
+    /// The update being fed (its field) and the model's sends not yet placed in it; `None` when not the model's.
+    at: Option<u32>,
+    sends: VecDeque<net::rtconn::Sent>,
+    outs: u32,
+    /// The last update fed (its field): not fed twice.
+    fed: Option<u32>,
+    /// The record's connected sends dropped, the model's placed.
+    pub dropped: usize,
+    pub placed: usize,
+}
+
+impl Resend {
+    /// Over the record's events (their `out` lines tell its sends apart).
+    pub fn new(events: &[net::record::Event]) -> Self {
+        let out_conn = events
+            .iter()
+            .filter_map(|e| match e {
+                net::record::Event::Datagram(l) if l.dir == net::record::Dir::Out => Some(l.bytes.len() >= 8 && l.bytes[4..8] != [0, 0, 0, 0]),
+                _ => None,
+            })
+            .collect();
+        Resend { out_conn, ..Default::default() }
+    }
+
+    fn place(&mut self, upto: u32, field: u32, t: Option<u32>, out: &mut Vec<(net::record::Event, Option<u32>)>) {
+        while self.sends.front().is_some_and(|s| s.post <= upto) {
+            self.sends.pop_front();
+            self.placed += 1;
+            out.push((net::record::Event::Flush { field }, t));
+        }
+    }
+
+    /// The events to run for the record's event `e` (its update's net time `t`), the model's [`Driver`] stepped
+    /// through `e`'s field by the caller.
+    pub fn feed(&mut self, d: &Driver, e: &net::record::Event, t: Option<u32>) -> Vec<(net::record::Event, Option<u32>)> {
+        use net::record::Event;
+        let f = e.field();
+        if self.at.is_some_and(|a| a != f) {
+            self.at = None;
+        }
+        if self.at.is_none()
+            && !matches!(e, Event::Datagram(_))
+            && self.fed != Some(f)
+            && let Some(s) = d.flushes.get(&f)
+        {
+            self.at = Some(f);
+            self.sends = s.iter().copied().collect();
+            self.outs = 0;
+            self.fed = Some(f);
+        }
+        let mut out = Vec::new();
+        match e {
+            Event::Send { .. } => {
+                let conn = self.out_conn.get(self.out_at).copied().unwrap_or(false);
+                self.out_at += 1;
+                if conn && self.at.is_some() {
+                    self.dropped += 1;
+                    return out;
+                }
+            }
+            Event::FieldOut { .. } | Event::MsgOut { .. } if self.at.is_some() => {
+                self.place(self.outs, f, t, &mut out);
+                out.push((e.clone(), t));
+                self.outs += 1;
+                self.place(self.outs, f, t, &mut out);
+                return out;
+            }
+            Event::TimeNet { .. } if self.at.is_some() => {
+                self.place(u32::MAX, f, t, &mut out);
+                self.at = None;
+            }
+            _ => {}
+        }
+        out.push((e.clone(), t));
+        out
     }
 }

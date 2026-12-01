@@ -21,6 +21,7 @@ pub mod client;
 pub mod clock;
 pub mod crypt;
 pub mod dme;
+pub mod lint;
 pub mod lobby;
 pub mod mt;
 pub mod p2p;

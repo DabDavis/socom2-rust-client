@@ -85,6 +85,10 @@ pub enum Event {
     Send { field: u32, dst: String, n: usize },
     /// A datagram as it left or reached the instance (`out` / `in`).
     Datagram(Line),
+    /// (lane n17) One send of RT's flush on the connection as the clock model placed it (`net::rtconn`, not a record
+    /// line): [`crate::send::Sender`] sends what its ring holds then, the record's next connected `out` line the
+    /// comparison.
+    Flush { field: u32 },
 }
 
 impl Event {
@@ -94,7 +98,8 @@ impl Event {
             | Event::MsgOut { field, .. }
             | Event::TimeNet { field, .. }
             | Event::Recv { field, .. }
-            | Event::Send { field, .. } => *field,
+            | Event::Send { field, .. }
+            | Event::Flush { field } => *field,
             Event::Datagram(l) => l.field,
         }
     }

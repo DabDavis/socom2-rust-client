@@ -76,6 +76,8 @@ struct Live {
     how: BTreeMap<&'static str, usize>,
     /// (lane n13) Standing in for the session master.
     host: bool,
+    /// (lane n17) The record's sends replaced by the model's where it made the update (CENSUS given).
+    resend: Option<ui::netclock::Resend>,
 }
 
 struct Harness {
@@ -226,16 +228,28 @@ impl Harness {
                     }
                     self.sread_at += 1;
                 }
-                self.send = Some(l);
-                let (ev, t) = self.clocked(&ev, t);
-                l = self.send.take().unwrap();
-                // (lane n14) DME's seed from the clock, once the first update placed it: the key exchange's words
-                if l.sender.mt.is_none() {
-                    if let Some(seed) = self.clock.as_ref().and_then(|d| d.seed.as_ref()) {
-                        l.sender.mt = Some(net::mt::Mt::from_array(seed));
+                // (lane n17) RT's flush in a connected update the model made: its sends the model's (`Resend`), the
+                // record's `rt_comm_send_to` lines dropped there
+                let evs = match (self.clock.as_mut(), l.resend.as_mut()) {
+                    (Some(d), Some(rs)) => {
+                        d.upto(ev.field());
+                        rs.feed(d, &ev, t)
                     }
+                    _ => vec![(ev, t)],
+                };
+                for (ev, t) in evs {
+                    self.send = Some(l);
+                    let (ev, t) = self.clocked(&ev, t);
+                    l = self.send.take().unwrap();
+                    // (lane n14) DME's seed from the clock, once the first update placed it: the key exchange's words
+                    if l.sender.mt.is_none() {
+                        if let Some(seed) = self.clock.as_ref().and_then(|d| d.seed.as_ref()) {
+                            l.sender.mt = Some(net::mt::Mt::from_array(seed));
+                        }
+                    }
+                    l.sender.gate_model = self.clock.as_ref().is_some_and(|d| d.flushes.contains_key(&ev.field()));
+                    l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
                 }
-                l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
                 l.at += 1;
             }
             // the menus' calls after the update they followed
@@ -511,8 +525,10 @@ fn main() {
     let key = {
         let mut disc = oracle::disc().expect("the disc");
         let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).expect("the overlays");
-        net::crypt::KeyPair::software(|va, n| ovl.zsealetc.at(va, n).map(|s| s.to_vec()))
+        let read = |va: u32, n: usize| ovl.zsealetc.at(va, n).map(|s| s.to_vec());
+        (net::crypt::KeyPair::software(read), net::lint::Tables::read(read))
     };
+    let (key, tables) = key;
     let send = dme.then(|| {
         let events: Vec<net::record::Event> = log.lines().filter_map(net::record::event).collect();
         let outs = events
@@ -522,7 +538,11 @@ fn main() {
         let mut sender = net::send::Sender::new(key.clone().expect("the software key"));
         sender.wire = Some(vec![]);
         sender.own_fields = own;
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host }
+        // (lane n17) the boot's RSA key pair (LargeInt.c's search over the boot's draws: the platform's seed word,
+        // the RTC's midnight): the ClientConnects' key made, not the record's
+        sender.rsa_public = tables.as_ref().map(|t| net::lint::boot_pair(t, (1_068_508_800u64 % 86_400) as u32, 0x9E37_79B9u32.wrapping_mul(if host { 1 } else { 2 })).0);
+        let resend = a.get(4).map(|_| ui::netclock::Resend::new(&events));
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend }
     });
     let path = format!("{dir}/lan.sock");
     let me = if host { [10, 0, 0, 1] } else { [10, 0, 0, 2] };
@@ -629,6 +649,15 @@ fn main() {
             "vlan_join: made by DME's/rt_p2p's state machines: {:?}; opaque bytes carried {}; the game's calls' instants {:?}; objects from the front end {} ({} not taken up); own objects' field updates made {}, the record's {}, equal {}",
             r.made, r.opaque_carried, r.instants, h.objects, l.sender.objects.len(), r.own_fields.0, r.own_fields.1, r.own_fields.2
         );
+        if let Some(rs) = &l.resend {
+            eprintln!(
+                "vlan_join: RT's flush from the model: the record's {} connected sends dropped, {} placed; {} sent, {} reaching the wire at the record's field",
+                rs.dropped, rs.placed, r.flush.0, r.flush.1
+            );
+            for x in &r.flush_differ {
+                eprintln!("  flush differs: {x}");
+            }
+        }
         for d in l.sender.report.divergences.iter().take(3) {
             eprintln!("  send side DIVERGED: {d}");
         }

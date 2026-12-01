@@ -100,6 +100,9 @@ pub struct Sent {
     pub seq: u32,
     pub pre: bool,
     pub ns: i64,
+    /// (lane n17) After tNow: the object pass's payloads queued when it went (the one whose queueing flushed it
+    /// counted; 0 before the first -- a ping's, or before tNow).
+    pub post: u32,
 }
 
 impl Census {
@@ -125,7 +128,7 @@ impl Census {
             }
             // the send: rt_comm_send_to's metric read
             self.metric_add();
-            out.push(Sent { ty: m.ty, seq: m.seq, pre, ns: self.ns });
+            out.push(Sent { ty: m.ty, seq: m.seq, pre, ns: self.ns, post: 0 });
             let mut keep = false;
             if m.seq == self.conn_rt.as_ref().unwrap().await_seq {
                 if expired {
@@ -317,8 +320,12 @@ impl Census {
             self.queue(1, 10, false, &mut out);
             self.ping_out += 1;
         }
-        for (ty, len) in &u.post {
+        for (k, (ty, len)) in u.post.iter().enumerate() {
+            let at = out.len();
             self.queue(*ty, *len, false, &mut out);
+            for s in &mut out[at..] {
+                s.post = k as u32 + 1;
+            }
         }
         for p in &ping {
             if *p == Some(false) {
