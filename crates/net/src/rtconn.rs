@@ -90,6 +90,9 @@ pub struct ConnUpdate {
     pub post: Vec<(u8, usize)>,
     /// DME's own records queued at rt_p2p's poll (its answers: type, length).
     pub dispatch: Vec<Disp>,
+    /// (lane n18) The application messages zNetFlushMessages queues at zNetUpdate's start, before NetUpdate's L1
+    /// (RT's type, the payload's length).
+    pub start: Vec<(u8, usize)>,
     /// DME's pings this update besides the ones the caller's 3 s rule answers (`update_conn`'s `pings`, given the
     /// local time at tNow).
     pub pings: u32,
@@ -119,6 +122,8 @@ pub struct Sent {
     /// (lane n17) After tNow: the object pass's payloads queued when it went (the one whose queueing flushed it
     /// counted; 0 before the first -- a ping's, or before tNow).
     pub post: u32,
+    /// (lane n18) Sent at zNetUpdate's start (zNetFlushMessages' queueing), before NetUpdate.
+    pub start: bool,
 }
 
 impl Census {
@@ -144,7 +149,7 @@ impl Census {
             }
             // the send: rt_comm_send_to's metric read
             self.metric_add();
-            out.push(Sent { ty: m.ty, seq: m.seq, pre, ns: self.ns, post: 0 });
+            out.push(Sent { ty: m.ty, seq: m.seq, pre, ns: self.ns, post: 0, start: false });
             let mut keep = false;
             if m.seq == self.conn_rt.as_ref().unwrap().await_seq {
                 if expired {
@@ -287,6 +292,13 @@ impl Census {
         }
         self.timer(2 * b.tasks + 2 * b.frames);
         self.ns += b.vsyncs as i64 * crate::clock::FIELD_NS;
+        // (lane n18) zNetUpdate first sends the queued application messages (each func_0063E928: placed, then the flush)
+        for (ty, len) in &u.start {
+            self.queue(*ty, *len, true, &mut out);
+        }
+        for s in &mut out {
+            s.start = true;
+        }
         // L1, then the voice library's poll of the shared channel: every datagram's metric read and RT's handling
         self.rt_read();
         for r in &u.reads {

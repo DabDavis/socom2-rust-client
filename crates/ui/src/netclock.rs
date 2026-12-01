@@ -38,9 +38,15 @@ pub struct Ev {
     /// (lane n17) The datagrams of DME's own records queued in this update and sent in a later one (RT's type): a
     /// taken update leaves them in the ring unsent; (lane n18) with their payload's length.
     pub own_later: Vec<(u8, usize)>,
+    /// (lane n18) The application messages zNetFlushMessages hands DME at this update's start, before L1 (RT's type, the
+    /// payload's length): queued by the game in the interval before.
+    pub start_msgs: Vec<(u8, usize)>,
+    /// (lane n18) Application messages queued in this update and sent in a later one (RT's type, the payload's length):
+    /// a taken update leaves them in the ring before DME's own (zNetFlushMessages runs first).
+    pub msg_later: Vec<(u8, usize)>,
     /// (lane n16) The object pass's payloads (`field out`): RT's type and length.
     pub post: Vec<(u8, usize)>,
-    /// (lane n16) Application messages (`msg out`) in the interval.
+    /// (lane n16) Application messages (`msg out`) in the interval -- (lane n18) those sent at once (`now`).
     pub msgs: u32,
     /// (lane n16) The record's reads with the clock at each (a taken update's state follows them).
     pub rd_rec: Vec<(i64, Rd)>,
@@ -96,12 +102,12 @@ pub fn rd_of(b: &[u8]) -> Rd {
 /// boot's gap).
 pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
     let mut sess = key.map(|k| net::rt::Session::new(k.clone()));
-    let mut kinds: VecDeque<(u8, Vec<(usize, u32)>, Vec<usize>)> = VecDeque::new();
+    let mut kinds: VecDeque<(u8, Vec<(usize, u32)>, Vec<usize>, u32)> = VecDeque::new();
     // (lane n16) the out datagrams' kinds first (an `out` line prints a field after its send's `call` line)
     for d in log.lines().filter_map(net::record::datagram) {
             // (lane n16) what DME put in it (decoded with the key)
         if d.dir == net::record::Dir::Out {
-            let mut k = (0u8, Vec::new(), Vec::new());
+            let mut k = (0u8, Vec::new(), Vec::new(), 0u32);
             if let Some(Ok(g)) = sess.as_mut().map(|s| s.decode(d.peer(), &d.bytes)) {
                 match &g.body {
                     net::rt::Body::Dme(recs) => {
@@ -112,7 +118,8 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                             match r {
                                 net::dme::Record::Dme(net::dme::Dme::Ping(p)) => k.0 = if p.request != 0 { 1 } else { 2 },
                                 net::dme::Record::Dme(net::dme::Dme::FullUpdate(_)) => k.2.push(n),
-                                net::dme::Record::Dme(net::dme::Dme::FieldUpdate(_)) | net::dme::Record::App(_) => {}
+                                net::dme::Record::Dme(net::dme::Dme::FieldUpdate(_)) => {}
+                                net::dme::Record::App(_) => k.3 += 1,
                                 // (lane n18) the master's NewClient (`func_0061FE18`): JoinAccept, the delay value,
                                 // then three ping requests -- after the record that follows the JoinAccept
                                 _ => {
@@ -139,6 +146,8 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
     let mut recv_ns = None;
     let mut ev = vec![Ev::default()];
     let mut queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut msgs: VecDeque<(usize, (u8, usize))> = VecDeque::new();
+    let mut pending: Vec<(u8, usize)> = Vec::new();
     // an `rt_comm_send_to` call is the next `out` line's datagram (which prints a field later)
     let mut outs: VecDeque<Vec<u8>> =
         log.lines().filter_map(net::record::datagram).filter(|d| d.dir == net::record::Dir::Out).map(|d| d.bytes).collect();
@@ -168,7 +177,11 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
         }
         let e = ev.last_mut().unwrap();
         if rest.starts_with("time net ") {
-            ev.push(Ev::default());
+            let start_msgs = std::mem::take(&mut pending);
+            for &m in &start_msgs {
+                msgs.push_back((ev.len(), m));
+            }
+            ev.push(Ev { start_msgs, ..Ev::default() });
         } else if let Some(d) = net::record::datagram(l) {
             if d.dir == net::record::Dir::In {
                 queue.push_back(d.bytes);
@@ -189,6 +202,15 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                     if !k.1.is_empty() || !k.2.is_empty() {
                         e.own.push((ns, b[0] & 7, k.1, k.2));
                     }
+                    // (lane n18) the application messages it carries, in the order they were queued
+                    let at = ev.len() - 1;
+                    for _ in 0..k.3 {
+                        if let Some((u, m)) = msgs.pop_front()
+                            && u < at
+                        {
+                            ev[u].msg_later.push(m);
+                        }
+                    }
                 }
                 _ => e.conn_sends += 1,
             }
@@ -198,6 +220,11 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                     if let Some(mc) = net::send::update_class(class, &pairs) {
                         e.post.push((net::send::rt_type(mc), 6 + pairs.len()));
                     }
+                }
+                // (lane n18) a queued application message waits in CZNetwork's list until the NEXT zNetUpdate's
+                // zNetFlushMessages, before NetUpdate (zNetDme.cpp); one sent `now` is not modelled
+                Some(net::record::Event::MsgOut { class, now: false, data, .. }) => {
+                    pending.push((net::send::rt_type(class), 2 + data.len()));
                 }
                 Some(net::record::Event::MsgOut { .. }) => e.msgs += 1,
                 _ => {}
@@ -490,7 +517,7 @@ impl Driver {
                     let mut post = e.post.clone();
                     post.extend(e.own_q.iter().filter(|x| !x.pre).map(|x| (x.ty, x.len)));
                     let dispatch = e.own_q.iter().filter(|x| x.pre).map(|x| net::rtconn::Disp { ty: x.ty, len: x.len, after: x.after, pings: x.pings }).collect();
-                    let u = ConnUpdate { reads: e.rd.clone(), unc_sends: b.sends, post, pings: 0, dispatch };
+                    let u = ConnUpdate { reads: e.rd.clone(), unc_sends: b.sends, post, pings: 0, dispatch, start: e.start_msgs.clone() };
                     let b2 = Between { sends: 0, ..b.clone() };
                     let (nt, mut round) = (self.nt.clone(), self.ping_round);
                     let mut rule = |local: u32| {
@@ -506,6 +533,9 @@ impl Driver {
                         }
                     };
                     let (s, out) = c2.update_conn(&b2, &u, &mut rule);
+                    if std::env::var("N18_DBG").ok().and_then(|x| x.parse::<u32>().ok()) == Some(iv.field) {
+                        eprintln!("dbg {}: u {:?} b {:?} out {:?} tnow {} rec sends {:?} rec tnow {:?}", iv.field, u, b2, out, s.tnow_ns, e.sends, iv.tnow_ns);
+                    }
                     let rec: Vec<bool> = e.sends.iter().filter(|x| x.3).map(|x| Some(x.0) < iv.tnow_ns).collect();
                     let mine: Vec<bool> = out.iter().map(|x| x.pre).collect();
                     if rec.len() == mine.len() {
@@ -594,7 +624,7 @@ impl Driver {
                     }
                     // (lane n17) what DME queued here and the record sends later stays in the ring
                     if let Some(k) = c.conn_rt.as_mut() {
-                        for &(ty, len) in &e.own_later {
+                        for &(ty, len) in e.msg_later.iter().chain(&e.own_later) {
                             let ty = ty | 0x40;
                             let seq = if ty & 4 != 0 {
                                 let s = k.next_seq;
@@ -729,6 +759,17 @@ impl Resend {
             self.sends = s.iter().copied().collect();
             self.outs = 0;
             self.fed = Some(f);
+            // (lane n18) zNetFlushMessages' sends come before the update's own events
+            let mut out = Vec::new();
+            while self.sends.front().is_some_and(|s| s.start) {
+                self.sends.pop_front();
+                self.placed += 1;
+                out.push((Event::Flush { field: f }, t));
+            }
+            if !out.is_empty() {
+                out.extend(self.feed(d, e, t));
+                return out;
+            }
         }
         let mut out = Vec::new();
         match e {
