@@ -43,8 +43,18 @@ pub(crate) struct CollideState {
     pub clean: std::collections::HashMap<usize, gamez::chars::Seal>,
     pub satchel: std::collections::HashMap<usize, bool>,
     pub person: Option<usize>,
+    /// (lane ai3) the player's materials (the rays' batch in `sense_pass`'s rest), taken at the first collide_seen
+    pub mats: Option<sim::material::Materials>,
     /// (lane aibody2) the sensing pass's VU0 (the heads and necks: PartInSpace)
     pub vu0: Option<sim::body::Vu0>,
+}
+
+/// (lane ai3) A part of the sensing frame (`Scene::sense_pass`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SensePart {
+    PlayerPre,
+    Ai(usize),
+    Rest,
 }
 
 impl Scene {
@@ -63,6 +73,9 @@ impl Scene {
         let mut fl = std::mem::take(&mut self.followers);
         let mut bodies = vec![];
         let cs = &mut self.collide;
+        if cs.mats.is_none() {
+            cs.mats = Some(mats.clone());
+        }
         if cs.person.is_none() {
             let name: Vec<u8> = self.ovl.ftscore.at(0x3FD328, 32).map(|b| b.iter().take_while(|&&c| c != 0).copied().collect()).unwrap_or_default();
             cs.person = Some(mats.resolve(&name));
@@ -100,12 +113,6 @@ impl Scene {
         self.collide.bodies = bodies;
         self.followers = fl;
         // lane sense4: UpdateTargetList at PreTickAll over m_list (the turrets, then the census), the places as above
-        let mut aws_out = None;
-        let mut ledger_out: Option<Vec<u64>> = None;
-        // (lane ai20) the controllers' goals AttackTick left, written back with the alertness
-        let mut goals_out: Vec<(usize, sim::goal::Goal)> = vec![];
-        let mut pushes_out: (Vec<(usize, bool)>, u32) = (vec![], 0);
-        let mut reloads_out: Vec<usize> = vec![];
         if let Some(live) = self.tlive.as_mut() {
             let ins: Vec<crate::tlist::SealIn> = f
                 .seals
@@ -134,7 +141,27 @@ impl Scene {
         if self.mz.is_some() && self.tlive.is_some() {
             self.hear_pool(self.sn4_dt);
         }
-        let f = self.mz.as_ref()?.free.as_ref()?;
+        self.collide.last = self.collide.now.take();
+        self.collide.now = Some(v.clone());
+        Some(v)
+    }
+
+    /// (lane ai3) The sensing frame in the game's order, a part at a time: `PlayerPre` -- the player's PreTick's
+    /// UpdateViewCone and base SensorPreTick (before its body's picks); `Ai(j)` -- AI j's CSealCtrlAi::PreTick's sensing
+    /// (a dozing or sleeping AI's EventTick alone; an awake one's SensorPreTick: AttackTick, the callout, EventTick, the
+    /// sightings), run by the walk's `ai_tick` at AI j's turn, before its StateTick -- each AI's whole PreTick in turn,
+    /// its draws straight on the game's stream (`rand`); `Rest` -- after every AI's PreTick: the rays, each AI's
+    /// SensorTick, the player's PostTick, the Navy's queued choices. Its outputs written back on `fm` at once.
+    /// Before lane ai3 the whole pass ran ahead of the player's PreTick on a copy of the stream, and the walk's ai_tick
+    /// seated each AI's state draws after its share: an AI's sensing draws sat on the values of the state draws of the
+    /// AIs before it (cb-die-1 frame 0: AIs 2-36's AttackTick draws each off by the earlier AIs' three).
+    pub(crate) fn sense_pass(&mut self, part: SensePart, fm: &mut client::mzfree::Free, aimaps: Option<&sim::aimap::AiMaps>, rand: &mut client::particles::Rand, clock0: f32) -> Option<()> {
+        let mut aws_out = None;
+        // (lane ai20) the controllers' goals AttackTick left, written back with the alertness
+        let mut goals_out: Vec<(usize, sim::goal::Goal)> = vec![];
+        let mut pushes_out: (Vec<(usize, bool)>, u32) = (vec![], 0);
+        let mut reloads_out: Vec<usize> = vec![];
+        let f: &client::mzfree::Free = fm;
         let mut heard: Vec<(usize, sim::aitask::Ctl)> = vec![];
         if let Some(live) = self.tlive.as_mut() {
             // each awake AI's sightings while computable (none asked: `Live::ai_sight`), the camera's reach the world's
@@ -168,7 +195,8 @@ impl Scene {
                 Ok(r.then_some((head, neck)))
             };
             let dt = self.sn4_dt;
-            let clock = f.follow.clock;
+            // (theMission's clock as the frame's start had it: the pass ran ahead of CMission::Tick's += dT before lane ai3)
+            let clock = clock0;
             let awake: Vec<usize> = (0..f.seals.len())
                 // (lane aibody9) a dozing AI's PreTick returns before SensorPreTick too (now that the doze's push is
                 // computed, its controller is not refused)
@@ -189,7 +217,7 @@ impl Scene {
             // after the pass), SensorChance's draws from the game's rand (a copy, put back), the player's 0x400 reads
             let mut aws: std::collections::HashMap<usize, sim::aware::Aware> =
                 awake.iter().filter_map(|&j| Some((j, f.ctls.get(j)?.as_ref()?.aware))).collect();
-            let rnd = std::cell::RefCell::new(self.mz.as_ref().map(|m| m.ps.rand));
+            let rnd = std::cell::RefCell::new(Some(*rand));
             let delay = f.ai_consts.as_ref().and_then(|c| c.aware_delay());
             let master = f.follow.master_body;
             let player_at = f.seals.iter().position(|s| s.player);
@@ -292,17 +320,8 @@ impl Scene {
             }
             // CSealCtrlAi::PreTick for each AI in the census's (entity) order: a dozing or sleeping AI's EventTick alone
             // (PreTick's own branch), an awake one's SensorPreTick (AttackTick, the callout, EventTick, the sightings)
-            // (lane rand1) each AI's SensorPreTick draws counted (`Mission::ai_ledger`): in the game each AI's whole PreTick
-            // runs in turn (SensorPreTick, then StateTick and the mode's tick), so an AI's state draws sit between its own
-            // sensing draws and the next AI's -- the walk's `ai_tick` seats each AI's after its sensing share
-            let base_rand = rnd.borrow().as_ref().map(|r| r.state);
-            let mut sense_n: Vec<u64> = vec![0; f.seals.len()];
-            let mut seat: Option<(usize, u64)> = None;
-            for j in 0..f.seals.len() {
-                let now = rnd.borrow().as_ref().map_or(0, |r| r.draws);
-                if let Some((pj, d)) = seat.replace((j, now)) {
-                    sense_n[pj] = now - d;
-                }
+            // (lane ai3) one AI's at a time (`SensePart::Ai`): the walk's ai_tick runs each AI's whole PreTick in turn
+            for j in (0..f.seals.len()).filter(|&j| part == SensePart::Ai(j)) {
                 if !awake.contains(&j) {
                     // (lane aibody25) PreTick's suspended arm returns before EventTick
                     if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
@@ -356,7 +375,7 @@ impl Scene {
                             rand: &mut draw,
                             k: gate_k,
                             ctl: Some(k),
-                            maps: self.mz.as_ref().and_then(|m| m.aimaps.as_ref()),
+                            maps: aimaps,
                             goal: Some(&mut goal),
                             face,
                             spot: Some(&mut spot),
@@ -423,7 +442,7 @@ impl Scene {
             let pvis = vc.zip(wmid).map(|(vc, m)| {
                 (sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(m))), sim::sense::set_view_fov(&vc, 1.3962634).1)
             });
-            if let (Some(me), true) = (me_at, live.seeded) {
+            if let (Some(me), true, true) = (me_at, live.seeded, part == SensePart::PlayerPre) {
                 let cone = (|| -> Result<sim::sense::Cone, String> {
                     let (m, zoom, _) = pview.ok_or("the player's view not given")?;
                     let m = m.ok_or("the game camera (appCamera->m_bc the player) not run")?;
@@ -456,6 +475,9 @@ impl Scene {
                     eprintln!("[ab7] the player's sightings stop being computed (frame {}): {e}", live.frames);
                 }
             }
+            // (lane ai3) the rest of the sensing frame after every AI's PreTick: the rays, SensorTick (each AI's entity tick), the
+            // player's PostTick, the Navy's queued choices
+            if part == SensePart::Rest {
             // (lane aibody3) target_pretick: the pool's registered rays answered by the world's delayed batch (type 2,
             // every region, character hits off, the viewer's node ignored: no SEAL body is in the world's walk)
             if let (Some(w), Some(_)) = (self.world.as_ref(), live.seeded.then_some(())) {
@@ -467,7 +489,7 @@ impl Scene {
                         return vec![];
                     }
                     let mut col = sim::collide::Collide::new(w, assets);
-                    col.materials = Some(mats);
+                    col.materials = self.collide.mats.as_ref();
                     let mut sets: Vec<_> = rays
                         .iter()
                         .map(|r| sim::collide::Set { word0: 2, tail: r.tail, tip: r.tip, buf: sim::dipool::HITS, mask: u32::MAX, ignore: None, hits: vec![] })
@@ -488,7 +510,7 @@ impl Scene {
             // stance are the frame's start (said: the game reads them where its tick order leaves them)
             let (w, c) = (sim::vis::weights(), self.sight_k.as_ref());
             let sightk = c.copied();
-            let maps = self.mz.as_ref().and_then(|m| m.aimaps.as_ref());
+            let maps = aimaps;
             let lights = self.light_grid.as_ref();
             for &j in &awake {
                 let s = &f.seals[j];
@@ -649,24 +671,20 @@ impl Scene {
                     live.sight_lost.entry(c).or_insert(format!("a Navy SEAL's SetTarget: {e}"));
                 }
             }
+            }
             // (lane aibody8) EnemyCallout's share is applied at the call (Live::share_target); `told` kept for the bench
             pushes_out = (std::mem::take(&mut live.target_pushes), live.frames as u32);
             reloads_out = std::mem::take(&mut live.reload_pushes);
-            if let Some((pj, d)) = seat {
-                sense_n[pj] = rnd.borrow().as_ref().map_or(0, |r| r.draws) - d;
-            }
-            // the stream's place handed back at the AIs' start (the draws counted): the walk's ai_tick seats them
-            let rnd = rnd.into_inner().map(|r| client::particles::Rand { state: base_rand.unwrap_or(r.state), draws: r.draws });
-            ledger_out = Some(sense_n);
+            let rnd = rnd.into_inner();
             aws_out = Some((aws, rnd, std::mem::take(&mut heard)));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
-        if let (Some((aws, rnd, heard)), Some(m)) = (aws_out, self.mz.as_mut()) {
+        if let Some((aws, rnd, heard)) = aws_out {
             if let Some(r) = rnd {
-                m.ps.rand = r;
-                m.ai_ledger = ledger_out.take();
+                *rand = r;
             }
-            if let Some(f) = m.free.as_mut() {
+            {
+                let f = &mut *fm;
                 // (lane aibody14) the controllers the EventTicks worked on (their alertness the pass's, put back below)
                 for (j, c) in heard {
                     if let Some(slot) = f.ctls.get_mut(j) {
@@ -687,8 +705,8 @@ impl Scene {
                             client::mzfree::ShotFx::Voice => {
                                 if let Some(pos) = pos {
                                     let last = live.voice_time.get(&j).copied().unwrap_or(0.0);
-                                    if f.follow.clock - last > 0.0 {
-                                        live.voice_time.insert(j, f.follow.clock);
+                                    if clock0 - last > 0.0 {
+                                        live.voice_time.insert(j, clock0);
                                         live.voices.push((j, pos));
                                     }
                                 }
@@ -742,9 +760,7 @@ impl Scene {
                 }
             }
         }
-        self.collide.last = self.collide.now.take();
-        self.collide.now = Some(v.clone());
-        Some(v)
+        Some(())
     }
 
     /// The followers' tunings (OVL2) handed to the walk's AI and their bodies made (`followers_start`).

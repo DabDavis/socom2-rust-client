@@ -3223,11 +3223,8 @@ pub struct Mission {
     /// (lane rand1) noise50.tif's pixel count: CCoreState::Tick's RandomizeOverlay draws one a pixel each frame the
     /// mission runs unpaused (`overlay_draws`); None: the texture not found (no draws: the stream parts)
     pub noise_pixels: Option<u64>,
-    /// (lane rand1) the frame's SensorPreTick draws by SEAL (the viewer's sensing pass, run before the walk): the
-    /// walk's `ai_tick` seats each AI's own state draws after its share, as the game's per-AI PreTick orders them
-    pub ai_ledger: Option<Vec<u64>>,
-    /// (lane ai2) the walk's `ai_tick` as it seated the AIs: the stream's state at the AIs' start and, by SEAL, the
-    /// offset past its PreTick's draws (its sensing share and its state draws) -- where the game's CZSealBody::PreTick
+    /// (lane ai2) the walk's `ai_tick` as it ran the AIs: the stream's state at the AIs' start and, by SEAL, the
+    /// offset past its PreTick's draws (its sensing and its state draws) -- where the game's CZSealBody::PreTick
     /// draws its body's picks (PickVariant) after its controller's PreTick, before the next entity's
     pub ai_slots: Option<(u64, Vec<u64>)>,
     pub z: Zanim,
@@ -3574,7 +3571,6 @@ impl Mission {
             drawn: None,
             others_after_overlay: 0,
             noise_pixels: None,
-            ai_ledger: None,
             ai_slots: None,
             feed_anims: std::env::var("MZ_FEED_ANIMS")
                 .unwrap_or_else(|_| "drop_item".into())

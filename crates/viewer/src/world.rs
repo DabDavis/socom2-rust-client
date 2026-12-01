@@ -195,6 +195,57 @@ impl Scene {
         true
     }
 
+    /// (lane ai3) Whether AI `i`'s sensing is computed this frame (its sightings and its hearing), as its StateTick asks.
+    fn sense_of(&self, i: usize) -> Result<(), String> {
+        let sight = match self.tlive.as_ref().map(|l| (l.seeded, &l.sight_lost)) {
+            Some((true, lost)) => match lost.get(&i) {
+                Some(e) => Err(format!("the sightings: {e}")),
+                None => Ok(()),
+            },
+            _ => Err("the sightings (the target lists not live)".to_string()),
+        };
+        match (sight, self.hear.of(i)) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(a), Ok(())) => Err(format!("{a} (hearing computed: nothing)")),
+            (Ok(()), Err(b)) => Err(format!("{b} (the sightings computed: none)")),
+            (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        }
+    }
+
+    /// (lane ai22) What the target state reads of AI `i`: its own target (the lists'), StayPut (its kit's sniper rifle;
+    /// not a Navy SEAL in a region of kind 6 at its cell), m_718 (the constructor's 0 until a round hits it); `clock`
+    /// theMission's as its Tick reads it.
+    fn target_view(&self, f: &client::mzfree::Free, aimaps: Option<&sim::aimap::AiMaps>, clock: f32, i: usize) -> Result<client::mzfree::TargetView, String> {
+        let l = self.tlive.as_ref().ok_or("the target lists not live")?;
+        let tg = l.own_tg(i);
+        let navy = client::mzfree::loaded_team(&f.seals[i]) & 2 != 0;
+        let body = self.followers.iter().find(|x| x.idx == i && x.refused.is_none()).ok_or("the AI's body (its kit)")?;
+        let kit = &body.play.player.body.kit;
+        let sniper = kit.cur().is_some_and(|w| sim::zoom::id_type(w.id) == 101) && kit.cur_item_has_ammo();
+        let pos = f.follow.bodies.get(&i).map(|b| b.pos).ok_or("the AI's place (no body)")?;
+        let region6 = if navy {
+            false
+        } else {
+            let maps = aimaps.ok_or("the AI maps")?;
+            let c = maps.location(pos).ok_or("the AI's cell (m_mapLocValid) off the maps: its last not carried")?;
+            maps.maps().any(|mp| mp.regions.iter().any(|r| r.kind == 6 && r.contains(c)))
+        };
+        let hit = self.combat.as_ref().map(|c| c.hit.contains(&i));
+        Ok(client::mzfree::TargetView {
+            valid: tg.valid,
+            held: tg.held(),
+            since: sim::target::time_since_last_sighting(clock, tg.time_lost_sight),
+            pos: (tg.ent != 0).then_some(tg.pos),
+            stay_put: sniper || region6,
+            // (lane aibody11) m_underfire's value, func_00572240's takes carried (Ctl::underfire); a hit's
+            // (HandleEvent's AIE_WEPHIT take) is not
+            m718: (hit == Some(false)).then(|| f.ctls.get(i).and_then(|k| k.as_ref()).map_or(0.0, |k| k.underfire.value)),
+            full_auto: kit.cur().map(|w| w.max_fire_mode >= 3),
+            last_pos: (tg.ent != 0).then_some(tg.last_pos),
+            seal: if tg.ent != 0 { l.census_of(tg.ent) } else { None },
+        })
+    }
+
     /// A frame of the walk at `dt` from the camera `cam` (the last frame's); the anims' instances put on the grid.
     pub(crate) fn world_tick(&mut self, dt: f32, cam: [f32; 16]) {
         // lane pworld5: the AI SEALs' bodies ticked on as far as computed; lane ai5: each SEAL's frame from the walk's
@@ -226,66 +277,64 @@ impl Scene {
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             f.snooze_in = Some(si);
         }
-        if let Some(m) = self.mz.as_mut() {
+        if let Some(mut mz) = self.mz.take() {
             // (lane aibody3) the sightings are computed through the ray's frame; (lane aibody4) OnSetTargetVisible's reactions
             // that write the alertness, the CTargets and the own target are applied (`Live::react`): an AI is lost to the
             // alertness only where its sightings are refused (`Live::sight_lost`)
-            let lost = self.tlive.as_ref().map(|l| (l.seeded, l.sight_lost.clone()));
-            let hear = &self.hear;
-            // (lane ai22) what the target state reads of each AI: its own target (the lists'), StayPut (its kit's sniper
-            // rifle; not a Navy SEAL in a region of kind 6 at its cell), m_718 (the constructor's 0 until a round hits it)
-            let views: Vec<Result<client::mzfree::TargetView, String>> = match (self.tlive.as_ref(), m.free.as_ref()) {
-                (Some(l), Some(f)) => (0..f.seals.len())
-                    .map(|i| {
-                        let tg = l.own_tg(i);
-                        let navy = client::mzfree::loaded_team(&f.seals[i]) & 2 != 0;
-                        let body = self.followers.iter().find(|x| x.idx == i && x.refused.is_none()).ok_or("the AI's body (its kit)")?;
-                        let kit = &body.play.player.body.kit;
-                        let sniper = kit.cur().is_some_and(|w| sim::zoom::id_type(w.id) == 101) && kit.cur_item_has_ammo();
-                        let pos = f.follow.bodies.get(&i).map(|b| b.pos).ok_or("the AI's place (no body)")?;
-                        let region6 = if navy {
-                            false
-                        } else {
-                            let maps = m.aimaps.as_ref().ok_or("the AI maps")?;
-                            let c = maps.location(pos).ok_or("the AI's cell (m_mapLocValid) off the maps: its last not carried")?;
-                            maps.maps().any(|mp| mp.regions.iter().any(|r| r.kind == 6 && r.contains(c)))
-                        };
-                        let hit = self.combat.as_ref().map(|c| c.hit.contains(&i));
-                        Ok(client::mzfree::TargetView {
-                            valid: tg.valid,
-                            held: tg.held(),
-                            // theMission's clock as the Tick reads it (ai_tick runs CMission::Tick's += dT first)
-                            since: sim::target::time_since_last_sighting(f.follow.clock + dt, tg.time_lost_sight),
-                            pos: (tg.ent != 0).then_some(tg.pos),
-                            stay_put: sniper || region6,
-                            // (lane aibody11) m_underfire's value, func_00572240's takes carried (Ctl::underfire); a hit's
-                            // (HandleEvent's AIE_WEPHIT take) is not
-                            m718: (hit == Some(false)).then(|| f.ctls.get(i).and_then(|k| k.as_ref()).map_or(0.0, |k| k.underfire.value)),
-                            full_auto: kit.cur().map(|w| w.max_fire_mode >= 3),
-                            last_pos: (tg.ent != 0).then_some(tg.last_pos),
-                            seal: if tg.ent != 0 { l.census_of(tg.ent) } else { None },
-                        })
-                    })
-                    .collect(),
-                _ => vec![],
-            };
-            m.ai_tick(dt, &|i| {
-                let sight = match &lost {
-                    Some((true, lost)) => match lost.get(&i) {
-                        Some(e) => Err(format!("the sightings: {e}")),
-                        None => Ok(()),
-                    },
-                    _ => Err("the sightings (the target lists not live)".to_string()),
+            // (lane ai3) each AI's whole PreTick in turn, as entity_pre_tick runs them: its sensing (`sense_pass`'s
+            // `SensePart::Ai`) at its turn in the walk's ai_tick, then its StateTick -- what its state reads of its sensing
+            // (whether computed, its own target) taken after its own sensing; then the rest of the sensing frame. The
+            // stream's place at each AI's end kept (`Mission::ai_slots`: the bodies' picks)
+            let clock0 = mz.free.as_ref().map_or(0.0, |f| f.follow.clock);
+            let n = mz.free.as_ref().map_or(0, |f| f.seals.len());
+            let views: std::cell::RefCell<Vec<Result<client::mzfree::TargetView, String>>> = std::cell::RefCell::new(match mz.free.as_ref() {
+                Some(f) => (0..n).map(|i| self.target_view(f, mz.aimaps.as_ref(), f.follow.clock + dt, i)).collect(),
+                None => vec![],
+            });
+            let senses: std::cell::RefCell<Vec<Result<(), String>>> = std::cell::RefCell::new((0..n).map(|i| self.sense_of(i)).collect());
+            // (the stream's state at the first AI's turn, each AI's end past it, the AI running and the draws then)
+            let mut s0: Option<(u64, u64)> = None;
+            let mut ends: Vec<u64> = vec![0; n];
+            let mut cur: Option<(usize, u64)> = None;
+            {
+                let me = &mut *self;
+                let mut pre_ai = |i: Option<usize>, f: &mut client::mzfree::Free, maps: Option<&sim::aimap::AiMaps>, r: &mut client::particles::Rand| {
+                    let (_, d0) = *s0.get_or_insert((r.state, r.draws));
+                    if let Some((p, _)) = cur.take()
+                        && let Some(e) = ends.get_mut(p)
+                    {
+                        *e = r.draws - d0;
+                    }
+                    let Some(i) = i else { return };
+                    me.sense_pass(crate::follow::SensePart::Ai(i), f, maps, r, clock0);
+                    cur = Some((i, 0));
+                    // the view and the sensing's answer its StateTick reads (the clock as the Tick reads it: past += dT)
+                    if let Some(v) = views.borrow_mut().get_mut(i) {
+                        *v = me.target_view(f, maps, f.follow.clock, i);
+                    }
+                    if let Some(v) = f.views.get_mut(i) {
+                        *v = views.borrow()[i].clone();
+                    }
+                    if let Some(v) = senses.borrow_mut().get_mut(i) {
+                        *v = me.sense_of(i);
+                    }
                 };
-                match (sight, hear.of(i)) {
-                    (Ok(()), Ok(())) => Ok(()),
-                    (Err(a), Ok(())) => Err(format!("{a} (hearing computed: nothing)")),
-                    (Ok(()), Err(b)) => Err(format!("{b} (the sightings computed: none)")),
-                    (Err(a), Err(b)) => Err(format!("{a}; {b}")),
-                }
-            }, &|i| views.get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())));
+                mz.ai_tick(
+                    dt,
+                    &|i| senses.borrow().get(i).cloned().unwrap_or_else(|| Err("the sightings (the target lists not live)".to_string())),
+                    &|i| views.borrow().get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())),
+                    &mut pre_ai,
+                );
+            }
+            mz.ai_slots = s0.map(|(s, _)| (s, ends));
+            // (lane ai3) the rest of the sensing frame, after every AI's PreTick
+            if let Some(f) = mz.free.as_mut() {
+                let mut r = mz.ps.rand;
+                self.sense_pass(crate::follow::SensePart::Rest, f, mz.aimaps.as_ref(), &mut r, clock0);
+                mz.ps.rand = r;
+            }
             // (lane ai28) the pursuits' func_0060A5B0 on the own targets
-            if let Some(f) = m.free.as_mut() {
+            if let Some(f) = mz.free.as_mut() {
                 let ups = std::mem::take(&mut f.last_pos_updates);
                 if let Some(l) = self.tlive.as_mut() {
                     for i in ups {
@@ -293,6 +342,7 @@ impl Scene {
                     }
                 }
             }
+            self.mz = Some(mz);
         }
         let frames = self.ai_frames();
         self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));

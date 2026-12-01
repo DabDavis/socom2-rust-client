@@ -1050,6 +1050,18 @@ impl Scene {
             m.particle_tick(&mut w.tree, dt);
         }
         let seen = if paused0 { None } else { self.collide_seen(&mut p.player, p.child, &p.setup.mats) };
+        // (lane ai3) the player's PreTick's sensing (UpdateViewCone, its base SensorPreTick) first of the SEALs' PreTicks;
+        // each AI's runs at its turn in the walk's ai_tick, after the player's PreTick picks (`Scene::sense_pass`)
+        if !paused0
+            && let Some(mut mz) = self.mz.take()
+        {
+            if let Some(f) = mz.free.as_mut() {
+                let (mut r, c) = (mz.ps.rand, f.follow.clock);
+                self.sense_pass(follow::SensePart::PlayerPre, f, mz.aimaps.as_ref(), &mut r, c);
+                mz.ps.rand = r;
+            }
+            self.mz = Some(mz);
+        }
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
             if paused0 {
