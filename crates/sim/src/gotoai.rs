@@ -489,7 +489,7 @@ pub fn mode3(
     Ok((out, after))
 }
 
-/// CSealCtrlAi::PreTick's mode-1 frame (func_00567690 then the ramp): with no target held and no ACTION state the
+/// CSealCtrlAi::PreTick's mode-1 frame (func_00567690 then the ramp): with no own target valid and no ACTION state the
 /// glance's countdown m_3fc runs down -- its expiry (the guarded Rfloat(10, 5)'s draw and SetLookDirW(AIL_NORMAL,
 /// func_00559580's direction) under the look mode) refuses: the look mode is not computed --; then CreepTick(dT,
 /// walk). `target`: CAiTarget valid (func_0060A850). Returns the throttles' out.
@@ -519,11 +519,14 @@ pub fn mode1(
         if !target && i.top != crate::stack::ACTION {
             *m_3fc -= dt;
             if *m_3fc < 0.0 {
-                // (lane ai28) `m_3fc = s_wait` (the static Rfloat(10, 5): 10 less up to 5, one draw), then the glance --
+                // (lane ai28) `m_3fc = s_wait` (the static Rfloat(10, 5), one draw), then the glance --
                 // with no look of a higher mode, SetLookDirW(AIL_NORMAL, func_00559580(&m_mapLocValid, 0, 0x40000, 0, 20,
                 // 0)) and on its answer ModifyLookFlags(1, 2): the host's, on the controller's carried look
                 let draw = i.rand.ok_or("func_00567690: s_wait's draw (the game's stream not given)")?;
-                *m_3fc = 10.0 + -5.0 * (4.656_613e-10f32 * draw() as f32);
+                // (lane ai6) seal_ai.cpp's Rfloat(min, range) keeps the range as given and answers m_min + m_range * r:
+                // 10 to 15 s, not 10 less up to 5 (the Informant's glances at corpseC 447 / cb-die-1 606 as the records')
+                let r = 4.656_613e-10f32 * draw() as f32;
+                *m_3fc = 10.0 + 5.0 * r;
                 glance(f.here)?;
             }
         } else {

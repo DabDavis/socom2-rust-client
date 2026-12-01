@@ -1505,12 +1505,21 @@ impl Scene {
         if let Some(m) = self.mz.as_mut()
             && m.free.is_some()
         {
+            // (lane ai6) CWorld::Update's m_Wind.Tick(zVid.frameTime) runs in every RenderWorld, the pause's too (the
+            // records' 3 draws a frame over corpseC 852-904): with no walk this frame, the frame's time
+            if paused0 && m.wind_free.is_empty() {
+                m.wind_free.push(dt);
+            }
             m.wind_free_tick();
         }
         // (lane rand1) CCoreState::Tick after RenderWorld: `if (running && !m_hud->PauseGame())` RandomizeOverlay -- a
         // draw a pixel of noise50.tif on the game's one stream, after the frame's scheduler and render (the wind's), before
         // CHUD::Tick (CleanupCamera's SetAiEnabled draws come after it: cb-die-1 frame 33)
-        if !p.paused()
+        // (lane ai6) PauseGame as the overlay reads it: the frame's start, or a pop-up / the fade the walk opened this
+        // frame -- not what this frame's HUD tick (CHUD::Tick, after the overlay in CCoreState::Tick) did: the pop-up it
+        // closes still holds the overlay (corpseC 904: the record's 3 draws), the pause menu it opens does not yet
+        let paused_overlay = paused0 || p.popups.as_ref().is_some_and(|q| q.open.is_some()) || p.mission_state != 1;
+        if !paused_overlay
             && let Some(m) = self.mz.as_mut()
             && m.free.is_some()
             && let Some(n) = m.noise_pixels

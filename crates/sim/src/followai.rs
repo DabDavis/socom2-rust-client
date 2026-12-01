@@ -700,7 +700,7 @@ pub fn frame(
         f.path.set_template(Some(aipath::Template::from_snake(snake)));
     }
     aipath::tick_planner(c.plan, &w, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
-    // CSealCtrlAi::PreTick's follow dispatch (func_005FAE70) on the last Tick's flags
+    // CSealCtrlAi::PreTick's follow dispatch (func_005FAE70), after the Tick below
     let face = [-body.row2[0], -body.row2[2]];
     let mut goal = [0.0f32; 3];
     let point = if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
@@ -708,7 +708,7 @@ pub fn frame(
     } else {
         None
     };
-    let see = followtick::SeeIn {
+    let mut see = followtick::SeeIn {
         team,
         master_weapon_state: m.weapon_state,
         master_pos: m.pos,
@@ -761,6 +761,117 @@ pub fn frame(
             Some(_) => {}
         }
     }
+    // (lane ai6) CSealCtrlAi::PreTick's StateTick: the follow's Tick (CAiSFollow::Tick) after the alert tick and BEFORE the
+    // mode's dispatch -- the record's order each frame is F (the Tick), t (after StateTick), f (func_005FAE70's entry):
+    // the dispatch reads the flags this frame's Tick left (corpseC SEAL 7's path follow at 447, a frame late before)
+    let sloc = here;
+    let inp = followtick::In {
+        mpos: m.pos,
+        mvel: m.vel,
+        fdir: m.fdir,
+        mloc: m.loc.word(),
+        spos: body.pos,
+        sloc: sloc.word(),
+        free_navy_seal: f.navy,
+        team,
+        point_mode: false,
+    };
+    let st_in = followtick::StanceIn {
+        stance: f.stance,
+        asked: f.asked,
+        pos: body.pos,
+        master_stance: m.state,
+        master_pos: m.pos,
+        master_row2: m.row2,
+        master_is_player: m.player,
+        navy: f.navy,
+        team,
+    };
+    let fr = followtick::front(c.front, maps, &mut f.st, snake, &inp).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+    match fr {
+        followtick::Front::Start => {
+            // GetDuckStance(master, StanceOf(master)), SetStanceDelayed(stance, -1), CreepTick(dT, false)
+            let mut s = if (0..=2).contains(&m.state) { m.state } else { return Err("the start's StanceOf(the master's state)".into()) };
+            if let Some(d) = followtick::duck_stance(&st_in) {
+                s = d;
+            }
+            if s != f.asked {
+                let r = 4.656_613e-10f32 * rand() as f32;
+                f.m280 = 0.25 + (1.2 - 0.25) * r;
+                f.asked = s;
+            }
+            // (lane ai1) CreepTick(dT, false) on the controller's goal: none valid, StopThrottles(false); else the
+            // throttle goals set (the throttles kept: the body ticks on them -- Road2's turn at its follow's start)
+            if let Some(g) = creep_ctl(c, f, ctl_goal.as_mut(), body, dt) {
+                f.thg = g;
+            }
+        }
+        followtick::Front::PointMode => return Err("the point-out's look not written".into()),
+        followtick::Front::Goal { close, near, in_path } => {
+            if f.st.path_flag8 {
+                f.path.set_flags1c(8, 0);
+            } else {
+                f.path.flags &= !8;
+            }
+            let si = followtick::StepIn {
+                close,
+                near,
+                in_path,
+                at: here,
+                mloc: m.loc,
+                master_speed: crate::follow::length(m.vel),
+                m64: ((f.st.off[1] as f32 * c.front.cell).powi(2) + 0.0 + (-(f.st.off[0] as f32) * c.front.cell).powi(2)).sqrt(),
+                master_max_fwd: m.max_fwd,
+                // the player's CSealCtrl::m_speed: the constructor's 1.0 (seal_control.cpp; only func_00570F90, an
+                // AI's, writes it)
+                master_ctl_speed: m.ctl_speed,
+                master_is_player: m.player,
+                dt,
+                fdir: m.fdir,
+                timer: f.timer,
+            };
+            let mut ops = Ops {
+                path: &mut f.path,
+                w: &w,
+                c: c.plan,
+                snake,
+                here,
+                hide: c.hide,
+                goal: &mut f.goal,
+                unit: f.unit,
+                look: &mut f.look,
+                team,
+                alert_level: f.alert.level,
+                master_hold: (!m.player).then_some(m.hold),
+                navy: f.navy,
+                ctl_look,
+                rand: &mut *rand,
+            };
+            // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
+            let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+            if let Some((s, d)) = followtick::stance_check(&st_in, close || near, hide, &mut *ops.rand) {
+                f.asked = s;
+                f.m280 = d;
+            }
+            let o = followtick::steps_after(c.steps, &mut f.st, &si, hide, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+            // SetAiBit2(close || hide) under GetAiAware() >= 2. STAND-IN, said: the alertness is taken in band 2 --
+            // the follower's m_aware as every follower's first p line of the eight meets has it (0.599, its goal 0.4)
+            // decays toward 0.4 and stays in band 2 (0.4 <= v < 0.6) unless SetAiAware's callers move it: the sense,
+            // DoReaction, the shots (lane sense's, not run record-free)
+            f.bit2 = Some(o.bit2 || o.bit2_direct);
+            if let Some(t) = o.speed {
+                f.speed = crate::follow::speed_factor(c.follow, t, false);
+            }
+        }
+    }
+    // CAiStateStack::Tick: the follow ran (AI_RUNNING): the stack's clock
+    f.timer += dt;
+    // MasterSees' point (FollowMode's: the planned path's last cell) as the Tick left the path
+    see.point = if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
+        maps.cell_center(f.path.points[f.path.points.len() - 1].loc)
+    } else {
+        None
+    };
     if f.goal.is_some() && ctl_goal.as_ref().is_some_and(|g| g.goal.pos_valid || g.goal.dir_valid) {
         return Err("the follow's CreepTick: the controller's goal (ScanTick's SetGoalDir(1)) and the hide point at once (one m_goal in the game: not merged here)".into());
     }
@@ -954,109 +1065,6 @@ pub fn frame(
     // the ramp (CSealCtrlAi's throttles toward the goals)
     let a = crate::ai::ApproachIn { mode: 6, state: 9, look_mode: 0, thr: f.thr, goal, thr3: f.thr[3] };
     f.thr = crate::ai::approach(c.ai, &a, dt);
-    // CSealCtrlAi::Tick: the follow's Tick
-    let sloc = here;
-    let inp = followtick::In {
-        mpos: m.pos,
-        mvel: m.vel,
-        fdir: m.fdir,
-        mloc: m.loc.word(),
-        spos: body.pos,
-        sloc: sloc.word(),
-        free_navy_seal: f.navy,
-        team,
-        point_mode: false,
-    };
-    let st_in = followtick::StanceIn {
-        stance: f.stance,
-        asked: f.asked,
-        pos: body.pos,
-        master_stance: m.state,
-        master_pos: m.pos,
-        master_row2: m.row2,
-        master_is_player: m.player,
-        navy: f.navy,
-        team,
-    };
-    let fr = followtick::front(c.front, maps, &mut f.st, snake, &inp).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
-    match fr {
-        followtick::Front::Start => {
-            // GetDuckStance(master, StanceOf(master)), SetStanceDelayed(stance, -1), CreepTick(dT, false)
-            let mut s = if (0..=2).contains(&m.state) { m.state } else { return Err("the start's StanceOf(the master's state)".into()) };
-            if let Some(d) = followtick::duck_stance(&st_in) {
-                s = d;
-            }
-            if s != f.asked {
-                let r = 4.656_613e-10f32 * rand() as f32;
-                f.m280 = 0.25 + (1.2 - 0.25) * r;
-                f.asked = s;
-            }
-            // (lane ai1) CreepTick(dT, false) on the controller's goal: none valid, StopThrottles(false); else the
-            // throttle goals set (the throttles kept: the body ticks on them -- Road2's turn at its follow's start)
-            if let Some(g) = creep_ctl(c, f, ctl_goal.as_mut(), body, dt) {
-                f.thg = g;
-            }
-        }
-        followtick::Front::PointMode => return Err("the point-out's look not written".into()),
-        followtick::Front::Goal { close, near, in_path } => {
-            if f.st.path_flag8 {
-                f.path.set_flags1c(8, 0);
-            } else {
-                f.path.flags &= !8;
-            }
-            let si = followtick::StepIn {
-                close,
-                near,
-                in_path,
-                at: here,
-                mloc: m.loc,
-                master_speed: crate::follow::length(m.vel),
-                m64: ((f.st.off[1] as f32 * c.front.cell).powi(2) + 0.0 + (-(f.st.off[0] as f32) * c.front.cell).powi(2)).sqrt(),
-                master_max_fwd: m.max_fwd,
-                // the player's CSealCtrl::m_speed: the constructor's 1.0 (seal_control.cpp; only func_00570F90, an
-                // AI's, writes it)
-                master_ctl_speed: m.ctl_speed,
-                master_is_player: m.player,
-                dt,
-                fdir: m.fdir,
-                timer: f.timer,
-            };
-            let mut ops = Ops {
-                path: &mut f.path,
-                w: &w,
-                c: c.plan,
-                snake,
-                here,
-                hide: c.hide,
-                goal: &mut f.goal,
-                unit: f.unit,
-                look: &mut f.look,
-                team,
-                alert_level: f.alert.level,
-                master_hold: (!m.player).then_some(m.hold),
-                navy: f.navy,
-                ctl_look,
-                rand: &mut *rand,
-            };
-            // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
-            let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
-            if let Some((s, d)) = followtick::stance_check(&st_in, close || near, hide, &mut *ops.rand) {
-                f.asked = s;
-                f.m280 = d;
-            }
-            let o = followtick::steps_after(c.steps, &mut f.st, &si, hide, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
-            // SetAiBit2(close || hide) under GetAiAware() >= 2. STAND-IN, said: the alertness is taken in band 2 --
-            // the follower's m_aware as every follower's first p line of the eight meets has it (0.599, its goal 0.4)
-            // decays toward 0.4 and stays in band 2 (0.4 <= v < 0.6) unless SetAiAware's callers move it: the sense,
-            // DoReaction, the shots (lane sense's, not run record-free)
-            f.bit2 = Some(o.bit2 || o.bit2_direct);
-            if let Some(t) = o.speed {
-                f.speed = crate::follow::speed_factor(c.follow, t, false);
-            }
-        }
-    }
-    // CAiStateStack::Tick: the follow ran (AI_RUNNING): the stack's clock
-    f.timer += dt;
     // PostTick: m_stance from the body's state, the asked stance once m_280 runs out (DoSetStance)
     f.stance = match body.state {
         0..=2 => body.state,
