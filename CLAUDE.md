@@ -306,6 +306,21 @@ that cannot fail will lie).
     `zNetJoin` ran alone (state 5, nValue 1, blocks from 0, rt_p2p's nTag 1). A peer's tag != 0 while joined is
     answered with a ClientUpdate (`func_0061D9B8`) -- the master's second at 7801. NetClientJoins' field_00 is
     `CurrentNetTime` (`data_00676698`), so a client joins once.
+  - (lane n13) **The port's virtual clock is fields + main-thread reads + spins, nothing else** (`net::clock`; socom-port's
+    `PLAT_NET_CLOCK` proves it interval by interval): a field 16,683,333 ns, each main-thread timer or COP0 read 1 us
+    (another thread's reads do not move it on the virtual LAN), each `z_ee_spin_wait` turn 100 us, each field the alarm
+    sleep passes. RT's stamp keeps 32-bit Count differences: a gap over 14.6 s between two reads LOSES whole wraps (the
+    joiner's first net time is 3415 ms 61 s after RT's base: 4 wraps lost) -- model every read after a long gap.
+  - (lane n13) DME's tNow is the SECOND of NetUpdate's four `rt_time_get_local` reads, not the last read before
+    NetGetTime (that one is a few us later and crosses a ms boundary every ~300 updates). The first update's net time
+    IS its local time (`data_006511C0` starts 0); the joiner's is set outright at JoinAccept and by the master's ping
+    answers (`NetTime::master_ping`).
+  - (lane n13) A record replays only on its binary: a new port build moves the host pointers and heap words in the bytes
+    DME never writes (ClientUpdate's pads, FullUpdate's head padding) -- prove a port trace neutral against a run of
+    the SAME build without its switch, and keep the environment's length (swap a same-length variable).
+  - (lane n13) On the host the game object (index 0, ftsNetworkGameInit's) precedes the persona: CreateLocalPersona's
+    objects are 1 and 2 (the persona's m_c 2), made at dlgGameLobby's entry and stamped with THAT update's net time,
+    long before their first full update.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
