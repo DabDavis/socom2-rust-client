@@ -28,7 +28,7 @@ pub struct Field {
 
 /// The fields [`Local::write`] computes: x, y, z, the heading, the three controls, the weapon state, the desired state
 /// and stance, the vertical aim.
-pub const COMPUTED: [Field; 14] = [
+pub const COMPUTED: [Field; 22] = [
     Field { id: 0, offset: 0x0, size: 4 },
     Field { id: 1, offset: 0x4, size: 4 },
     Field { id: 2, offset: 0x8, size: 4 },
@@ -43,6 +43,14 @@ pub const COMPUTED: [Field; 14] = [
     Field { id: 32, offset: 0x8b, size: 1 },
     Field { id: 26, offset: 0x8a, size: 1 },
     Field { id: 27, offset: 0x66, size: 2 },
+    Field { id: 17, offset: 0x82, size: 1 },
+    Field { id: 18, offset: 0x83, size: 1 },
+    Field { id: 19, offset: 0x84, size: 1 },
+    Field { id: 20, offset: 0x85, size: 1 },
+    Field { id: 21, offset: 0x86, size: 1 },
+    Field { id: 22, offset: 0x87, size: 1 },
+    Field { id: 24, offset: 0x76, size: 2 },
+    Field { id: 25, offset: 0x89, size: 1 },
 ];
 
 /// (lane n20) One of the kit's items as UpdateLocalSeal reads it: its EQUIP id (-1 none), its fire mode, its ten
@@ -105,6 +113,12 @@ pub struct Local {
     /// m_228 (the aim's pitch a remote's update left; 0: none) and m_aim_goal.y
     pub m_228: f32,
     pub aim_goal_y: f32,
+    /// (lane n20) The body's health by part (`m_ffc[0..6]`), their full values (`m_1014`), the last killer's id and
+    /// the death's kind (`m_fc0`).
+    pub health: [f32; 6],
+    pub health_max: [f32; 6],
+    pub last_killer: u32,
+    pub death_kind: i32,
     /// (lane n20) `m_66` and `m_8a`: the current item and its fire mode ([`kit_current`]).
     pub cur_item: u8,
     pub fire_mode: u8,
@@ -156,9 +170,13 @@ impl Local {
     }
 
     /// (lane n20) `ReCreate` (seal_create.cpp: placement new over the body at a round's start, major state 5) zeroes
-    /// the shots counter.
+    /// the shots counter, and the body's health set-up (seal.cpp:1030-1048) puts the health back to the parameters'
+    /// (full: the records' first `Hp` lines have `m_ffc == m_1014`), the last killer to 255 and the death's kind to -1.
     pub fn recreate(&mut self) {
         self.fire_count = 0;
+        self.health = self.health_max;
+        self.last_killer = 255;
+        self.death_kind = -1;
     }
 
     /// UpdateLocalSeal's stores of the [`COMPUTED`] fields into the object `obj` (0x90 bytes); `m_228` is cleared after
@@ -179,6 +197,13 @@ impl Local {
         let v = if self.m_228 == 0.0 { self.aim_goal_y } else { self.m_228 };
         obj[0x7d] = to_s8(128.0 * v);
         obj[0x8b] = self.fire_count;
+        // six values as fractions of their full ones, rounded up: m_82..m_87 take parts 0, 3, 5, 4, 2, 1
+        for (k, part) in [0usize, 3, 5, 4, 2, 1].into_iter().enumerate() {
+            let f = saturate(self.health[part] / self.health_max[part], 0.0, 1.0);
+            obj[0x82 + k] = (255.0f32 * f).ceil() as i32 as u8;
+        }
+        obj[0x76..0x78].copy_from_slice(&(self.last_killer as u16).to_le_bytes());
+        obj[0x89] = self.death_kind.clamp(0, 255) as u8;
         obj[0x66..0x68].copy_from_slice(&(self.cur_item as u16).to_le_bytes());
         obj[0x8a] = self.fire_mode;
     }

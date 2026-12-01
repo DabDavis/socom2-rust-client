@@ -157,6 +157,23 @@ fn local_updates_held() {
                 }
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("[sim] Hp ") {
+                // <m_health> <m_ffc 0..5> <m_isAlive> <m_lastkiller_id> <m_fc0> max <m_1014 0..5>
+                let f: Vec<&str> = rest.split(' ').collect();
+                for k in 0..6 {
+                    local.health[k] = f.get(1 + k).and_then(|x| hx(x)).unwrap_or(0.0);
+                    local.health_max[k] = f.get(11 + k).and_then(|x| hx(x)).unwrap_or(1.0);
+                }
+                local.last_killer = f.get(8).and_then(|x| x.parse().ok()).unwrap_or(0);
+                local.death_kind = f.get(9).and_then(|x| x.parse().ok()).unwrap_or(0);
+                // a dead SEAL is ticked by the post-mortem path (seal_ai.cpp's, `theNetwork.m_9`), which calls
+                // UpdateLocalSeal itself and prints no `b` line: the object written for it
+                if f.get(7) == Some(&"0") && have_a && have_w {
+                    local.write(&mut obj);
+                    local.m_228 = 0.0;
+                }
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("[sim] Wf ") {
                 // <index> <EQUIP id> <pos xyz> <vel xyz> ...: a gun's round is SaveFireMessage's (vel.y into m_228)
                 let f: Vec<&str> = rest.split(' ').collect();
@@ -257,9 +274,10 @@ fn local_updates_held() {
         assert_eq!(c.differ, 0, "field {id}: a computed field's bytes differ from the record's");
         // (lane n20) the shots counter: the kill record's respawn update sends ReCreate's 0 from a path the trace does not
         // tick (missed), and the object this side last wrote still holds the old count for one update (extra)
-        if *id == 32 {
-            assert!(c.extra <= c.missed && c.missed <= 3, "field 32: missed {} extra {} (lane n20: 3 / 3, the respawn)", c.missed, c.extra);
-            assert!(c.equal >= 226, "field 32: {} equal (lane n20: 226)", c.equal);
+        // -- the same for the killer and the death's kind (fields 24, 25), whose only other sends are their first (taken):
+        // their values are not held by any comparison on these records yet
+        if matches!(*id, 24 | 25 | 32) {
+            assert!(c.extra <= c.missed && c.missed <= 3, "field {id}: missed {} extra {} (lane n20: 3 / 3, the respawn)", c.missed, c.extra);
         } else {
             assert_eq!(c.extra, 0, "field {id}: sent where the record sent none");
             assert!(c.missed <= 6, "field {id}: {} record sends not made (lane n6: 6 at most, the round ends)", c.missed);
@@ -270,6 +288,12 @@ fn local_updates_held() {
     }
     // (lane n20) the vertical aim with the shots' velocities (SaveFireMessage's m_228): lane n6's 110 misses were the
     // updates after a shot
+    // (lane n20) the shots counter and the health bytes (fields 18-22: the kill record's two Hits and the death)
+    assert!(all.get(&32).is_some_and(|c| c.equal >= 226), "field 32: lane n20 held 226");
+    for id in 18u8..=22 {
+        let c = all.get(&id).expect("the health fields");
+        assert!(c.equal >= 6 && c.missed <= 3, "field {id}: equal {} missed {} (lane n20: 6 / 3)", c.equal, c.missed);
+    }
     // (lane n20) the current item and its fire mode from the kit (few changes on the records: every one made)
     for (id, n) in [(26u8, 4usize), (27, 2)] {
         let c = all.get(&id).expect("the kit's fields");
