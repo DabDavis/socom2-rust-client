@@ -24,6 +24,8 @@ client.workspace = true
 ui = { path = "../ui" }
 snd = { path = "../snd" }
 sim = { path = "../sim" }
+# (lane n21) a LAN round's spawn (lan::seal::spawn_matrix) and the play's SEAL feed (lan::local)
+lan = { path = "../lan" }
 texmgr.workspace = true
 wgpu = "30.0.1"
 winit = "0.30.13"

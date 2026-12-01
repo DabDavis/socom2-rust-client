@@ -78,6 +78,10 @@ struct Live {
     host: bool,
     /// (lane n17) The record's sends replaced by the model's where it made the update (CENSUS given).
     resend: Option<ui::netclock::Resend>,
+    /// (lane n21) The play's own SEAL: its SealState object as each update finds it (one entry a `time net`, in order;
+    /// `None` before the SEAL is up), laid over the object (`Sender::set_field`) at the update's first event.
+    seal: Option<VecDeque<Option<Vec<u8>>>>,
+    seal_applied: bool,
 }
 
 struct Harness {
@@ -203,7 +207,12 @@ impl Harness {
         if let Some(mut l) = self.send.take() {
             while l.at < l.events.len() && l.events[l.at].0.field() < field {
                 if l.events[l.at].0.field() > self.own_until {
-                    l.sender.own_fields = false;
+                    // (lane n21) past the front end only the play's own SEAL stays this side's
+                    if l.seal.is_some() {
+                        l.sender.own_only = Some(0);
+                    } else {
+                        l.sender.own_fields = false;
+                    }
                 }
                 let (ev, t) = l.events[l.at].clone();
                 // (lane n15) RT's reads through the front end by the rule (`ups`), the record's the comparison; each
@@ -248,6 +257,22 @@ impl Harness {
                         }
                     }
                     l.sender.gate_model = self.clock.as_ref().is_some_and(|d| d.flushes.contains_key(&ev.field()));
+                    // (lane n21) UpdateLocalSeal's object, before the update's DME pass reads it
+                    let upd = matches!(ev, net::record::Event::FieldOut { .. } | net::record::Event::TimeNet { .. });
+                    if upd && !l.seal_applied {
+                        if let Some(Some(obj)) = l.seal.as_ref().and_then(|q| q.front()) {
+                            for f in lan::local::COMPUTED {
+                                l.sender.set_field(0, f.id, &obj[f.offset..f.offset + f.size]);
+                            }
+                        }
+                        l.seal_applied = true;
+                    }
+                    if matches!(ev, net::record::Event::TimeNet { .. }) {
+                        if let Some(q) = l.seal.as_mut() {
+                            q.pop_front();
+                        }
+                        l.seal_applied = false;
+                    }
                     l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
                 }
                 l.at += 1;
@@ -542,7 +567,36 @@ fn main() {
         // the RTC's midnight): the ClientConnects' key made, not the record's
         sender.rsa_public = tables.as_ref().map(|t| net::lint::boot_pair(t, (1_068_508_800u64 % 86_400) as u32, 0x9E37_79B9u32.wrapping_mul(if host { 1 } else { 2 })).0);
         let resend = a.get(4).map(|_| ui::netclock::Resend::new(&events));
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend }
+        // (lane n21) VLAN_SEAL=trace: the play's own SEAL from the record's own trace (lan::local::TraceFeed);
+        // VLAN_SEAL=PATH: the play's own SEAL from Rust's (the viewer's PADREC_FEED: `tick hex` lines, the SealState
+        // after each tick on the record's pad) -- each update takes the tick whose `b` line came last before it
+        let seal = std::env::var("VLAN_SEAL").ok().map(|how| {
+            let rust: Option<Vec<Vec<u8>>> = (how != "trace").then(|| {
+                std::fs::read_to_string(&how)
+                    .expect("VLAN_SEAL's feed")
+                    .lines()
+                    .filter_map(|l| l.split_once(' ').map(|(_, h)| (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()))
+                    .collect()
+            });
+            let mut feed = lan::local::TraceFeed::new(log.contains("\n[sim] Wf "));
+            let mut ticks = 0usize;
+            let mut q = VecDeque::new();
+            for line in log.lines() {
+                if line.starts_with("[sim] b pos ") {
+                    ticks += 1;
+                }
+                feed.line(line);
+                if matches!(net::record::event(line), Some(net::record::Event::TimeNet { .. })) {
+                    q.push_back(match &rust {
+                        Some(r) => ticks.checked_sub(1).and_then(|k| r.get(k).cloned()),
+                        None => feed.ready().then(|| feed.obj.clone()),
+                    });
+                }
+            }
+            sender.own_class = Some(0);
+            q
+        });
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_applied: false }
     });
     let path = format!("{dir}/lan.sock");
     let me = if host { [10, 0, 0, 1] } else { [10, 0, 0, 2] };

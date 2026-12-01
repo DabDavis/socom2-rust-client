@@ -560,12 +560,21 @@ impl Client {
     pub fn field_pass(&mut self, index: u16, now: u32) -> Option<(u8, u8, Vec<u8>)> {
         let o = self.objects.iter_mut().find(|o| o.index == index && o.sent)?;
         let sched = crate::send::SCHEDULES.get(o.class as usize)?;
-        if sched.iter().any(|f| f.change != crate::send::Change::Any) {
+        // (lane n21) the SealState's position compare (`func_002BD270`) is written: [`position_changed`]; a delta
+        // threshold still refuses
+        if sched.iter().any(|f| matches!(f.change, crate::send::Change::Delta(_))) {
             return None;
         }
         let (mut pairs, mut n, mut len) = (vec![], 0u8, 4usize);
         for (i, r) in o.ranges().into_iter().enumerate() {
-            if len >= 511 || o.stamped[i].wrapping_add(sched[i].rate) >= now || o.data[r.clone()] == o.old[r.clone()] {
+            let changed = match sched[i].change {
+                crate::send::Change::Compare if r.len() == 4 => {
+                    let f = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+                    position_changed(f(&o.data[r.clone()]), f(&o.old[r.clone()]), [0, 0])
+                }
+                _ => o.data[r.clone()] != o.old[r.clone()],
+            };
+            if len >= 511 || o.stamped[i].wrapping_add(sched[i].rate) >= now || !changed {
                 continue;
             }
             if 510 - len < r.len() + 1 {
@@ -582,8 +591,30 @@ impl Client {
         (n > 0).then(|| (o.class, n, pairs))
     }
 
+    /// (lane n21) Lay `bytes` over field `id`'s range of object `index` (the game's write of one field).
+    pub fn set_field(&mut self, index: u16, id: u8, bytes: &[u8]) {
+        if let Some(o) = self.objects.iter_mut().find(|o| o.index == index)
+            && let Some(r) = o.ranges().get(id as usize).cloned()
+            && r.len() == bytes.len()
+        {
+            o.data[r].copy_from_slice(bytes);
+        }
+    }
+
     /// Whether an object pass would send anything.
     pub fn pass_due(&self) -> bool {
         self.joined && (self.objects.iter().any(|o| !o.sent) || self.remotes.values().any(|r| r.owed) && !self.objects.is_empty())
     }
+}
+
+/// (lane n21, from lane n6's `lan::local::position_changed`) `func_002BD270`: the SealState position's change -- more
+/// than 4 sent; any other change only while `ctl`, the two bytes it reads at 0x7a and 0x7c of `zNetGetObject(index)
+/// ->m_data`, are both zero. Every record reads them 0 (lane n6: 166 position sends, none held back, 51 of them under 4
+/// with throttle 0 at 1.0): the callers pass [0, 0], the measured value.
+pub fn position_changed(new: f32, old: f32, ctl: [u8; 2]) -> bool {
+    let d = (new as f64 - old as f64).abs();
+    if d > 4.0 {
+        return true;
+    }
+    d != 0.0 && ctl[0] as i8 as f32 == 0.0 && ctl[1] as i8 as f32 == 0.0
 }

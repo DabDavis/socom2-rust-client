@@ -548,6 +548,11 @@ impl Play {
                     let top = self.player.body.stack.top().map(|t| (t.anim_type, t.state, format!("{:08x}", t.tfrac.to_bits())));
                     eprintln!("[pp18] child {} tick {}: aim {} a {:?} b {:?} top {:?} dt {:08x}", self.child, self.ticks, hx(&self.player.aim.point), sn(&o.a), sn(&o.b), top, self.tick_dt.unwrap_or(0.0).to_bits());
                 }
+                // (lane n21) PADREC_FEED=PATH: this SEAL's SealState as UpdateLocalSeal writes it after the tick (lan::local),
+                // one line a tick -- the live harness's play feed (vlan_join VLAN_SEAL=PATH)
+                if let Ok(path) = std::env::var("PADREC_FEED") {
+                    self.feed_line(&path, &o);
+                }
                 self.ticks += 1;
                 self.foot = [self.foot[1], Some((self.ticks, o.foot))];
                 if let Some(d) = o.down_chars.clone() {
@@ -573,6 +578,52 @@ impl Play {
         }
         self.tail(&mut state, world, assets, effects);
         true
+    }
+
+    /// (lane n21) The SealState object this tick leaves (lan::local's computed fields): the place and quat after PreTick
+    /// (the `a` snapshot: m_posW as UpdateLocalSeal reads it), the throttles, the desired state and stance, the weapon
+    /// state, the aim goal's y, the kit's current item and fire mode, its shots (wrapping past 200). STAND-INS, said: the
+    /// health full (`--play` takes no damage), the shot's velocity y not kept (the vertical aim after a shot is the aim
+    /// goal's).
+    fn feed_line(&self, path: &str, o: &sim::play::Frame) {
+        use std::io::Write;
+        let p = &self.player;
+        let mut l = lan::local::Local::default();
+        if let Some(a) = o.a.as_ref() {
+            l.pos = a.pos;
+            l.quat = a.quat;
+        } else {
+            l.pos = p.pos;
+            l.quat = p.quat.0;
+        }
+        l.throttle = o.thr;
+        l.desired_state = o.desired_state;
+        l.desired_stance = p.body.desired_stance;
+        l.weapon_state = p.weapon_state().unwrap_or(0) as u8;
+        l.aim_goal_y = p.aim.goal[1];
+        l.fire_count = (p.body.kit.shots % 201) as u8;
+        l.health = [1.0; 6];
+        l.health_max = [1.0; 6];
+        l.last_killer = 255;
+        l.death_kind = -1;
+        let k = &p.body.kit;
+        let items: Vec<lan::local::KitItem> = (0..k.weapons.len())
+            .map(|i| lan::local::KitItem {
+                id: k.weapons[i].map_or(-1, |w| w.id as i32),
+                fire_mode: k.fire_modes.get(i).copied().unwrap_or(0),
+                reloads: k.reloads.get(i).copied().unwrap_or([0; 10]),
+            })
+            .collect();
+        if let Some((item, mode)) = lan::local::kit_current(&items, k.selected) {
+            l.cur_item = item;
+            l.fire_mode = mode;
+        }
+        let mut obj = vec![0u8; 0x90];
+        l.write(&mut obj);
+        let hex: String = obj.iter().map(|b| format!("{b:02x}")).collect();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{} {hex}", self.ticks);
+        }
     }
 
     /// (lane pworld9) The deferred camera tick of the frame's last 60 Hz tick (`defer_camera`), after the frame's walk:

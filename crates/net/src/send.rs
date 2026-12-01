@@ -354,6 +354,11 @@ pub struct Sender {
     /// (lane n11) The caller keeps this client's objects' bytes ([`Sender::set_object`]): their field updates are DME's
     /// pass over them (`func_0061A488`), the record's `field out` lines for them the comparison.
     pub own_fields: bool,
+    /// (lane n21) Objects of this class made by the game's calls are this side's (their first bytes the record's full
+    /// update's, laid over by [`Sender::set_field`]): the play's own SEAL.
+    pub own_class: Option<u8>,
+    /// (lane n21) Only objects of this class are passed as own (past the front end: the SEAL, not the persona).
+    pub own_only: Option<u8>,
     /// (lane n14) RT's generator seeded as DME seeds it (`func_00616820`'s `setNewSeed`: `census::Census::dme_seed`
     /// from the clock): this end's first key datagram is then MADE -- the end that connects draws its RC key
     /// (`KM_CreateRandomRCKey`, 16 words), the session id, a word the datagram does not carry and the first
@@ -386,7 +391,7 @@ pub struct Wire {
 impl Sender {
     pub fn new(sw: KeyPair) -> Self {
         let rec = Session::new(sw.clone());
-        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None, gate_model: false, rsa_public: None }
+        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_class: None, own_only: None, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None, gate_model: false, rsa_public: None }
     }
 
     fn key(&self, peer: &str) -> Option<RcKey> {
@@ -512,7 +517,7 @@ impl Sender {
                 // (lane n11) an object of this client's whose bytes the caller keeps: the record's line is the
                 // comparison, the update DME's own pass over the caller's bytes
                 self.own_pass(next_time, index.wrapping_add(1));
-                if self.own_fields && self.client.as_ref().is_some_and(|c| c.objects.iter().any(|o| o.index == *index && !o.taken)) {
+                if self.own_fields && self.client.as_ref().is_some_and(|c| c.objects.iter().any(|o| o.index == *index && !o.taken && self.own_only.is_none_or(|k| k == o.class))) {
                     self.own_want.push((*index, *class, *n, pairs.clone()));
                     return;
                 }
@@ -966,6 +971,16 @@ impl Sender {
         }
     }
 
+    /// (lane n21) The game's write of one field of this side's object(s) of `class` (UpdateLocalSeal's).
+    pub fn set_field(&mut self, class: u8, id: u8, bytes: &[u8]) {
+        if let Some(cl) = self.client.as_mut() {
+            let idx: Vec<u16> = cl.objects.iter().filter(|o| o.class == class && !o.taken).map(|o| o.index).collect();
+            for i in idx {
+                cl.set_field(i, id, bytes);
+            }
+        }
+    }
+
     /// (lane n11) DME's field pass over this client's objects the caller keeps, once an update (`func_0061BA10`'s
     /// walk in index order, `func_0061A6D8` each), at `CurrentNetTime` `now`.
     fn own_pass(&mut self, now: u32, below: u16) {
@@ -979,7 +994,8 @@ impl Sender {
         // (lane n14) DME's pass goes by object index (`func_0061A488`): at an update the record shows for object k our
         // objects through k are passed (k's own, if ours), the rest later -- the host's persona (1) after its game
         // object's (0, the record's) major-state update, as the record sends them
-        let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken && o.index < below && !self.own_passed.contains(&o.index)).map(|o| o.index).collect();
+        let only = self.own_only;
+        let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken && o.index < below && !self.own_passed.contains(&o.index) && only.is_none_or(|k| k == o.class)).map(|o| o.index).collect();
         self.own_passed.extend(&idx);
         let mut recs = vec![];
         for i in idx {
@@ -1146,6 +1162,8 @@ impl Sender {
                                 let o = self.objects.remove(k);
                                 (o.2, false, o.3.unwrap_or(self.last_time as i32))
                             }
+                            // (lane n21) the play's own SEAL: the record's first bytes, this side's from then on
+                            None if self.own_class == Some(u.head.class) => (u.data.clone(), false, u.head.x0c),
                             None => (u.data.clone(), true, u.head.x0c),
                         };
                         // (lane n12) the call's arguments as the head shows them (zNetCreateObject's ownership and

@@ -580,7 +580,20 @@ impl Scene {
             self.make_ai_seals(&seals, &crew);
             self.ai_bodies_start(1.0 / 60.0);
         }
-        let (pos, quat, _) = place.ok_or("LoadVehicles placed no player")?;
+        let (mut pos, mut quat, _) = place.ok_or("LoadVehicles placed no player")?;
+        // (lane n21) PADREC_SPAWN=KIND,CLIENT: a LAN round's spawn (func_002B8100: lan::seal::spawn_matrix), not the
+        // map's single-player start -- the host's contact record starts at kind 0, client 0
+        if let Some((kind, client)) = std::env::var("PADREC_SPAWN").ok().and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        }) {
+            let maps = sim::aimap::AiMaps::load(&mut self.files, &db, &self.ovl.zsealetc)?;
+            let m = lan::seal::spawn_matrix(&maps, kind, client).ok_or("no such spore")?;
+            let (p, q) = sim::play::teleport_place(&m);
+            eprintln!("[play] (lane n21) the LAN spawn kind {kind} client {client}: {p:?} (the map's start {pos:?})");
+            pos = p;
+            quat = q.0;
+        }
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
         let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
         let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
@@ -592,10 +605,14 @@ impl Scene {
         let base_name = ch.cast.chars.types[base].name.clone();
         // (lane pplayer8) DEPLOY's loadout for the player's entry (UiVehicles[0]: crew's UiCharType1) when the
         // run came through the front end; else the documented default
-        let ids: Vec<u8> = match self.deploy_loadout.iter().find(|l| l.index == 0) {
+        let mut ids: Vec<u8> = match self.deploy_loadout.iter().find(|l| l.index == 0) {
             Some(l) => l.weapons.iter().map(|w| w.0).collect(),
             None => PLAY_LOADOUT.to_vec(),
         };
+        // (lane n21) PADREC_LOADOUT=ID,ID,..: the record's kit (a LAN record's player came through its own front end)
+        if let Ok(v) = std::env::var("PADREC_LOADOUT") {
+            ids = v.split(',').filter_map(|x| x.parse().ok()).collect();
+        }
         eprintln!("[play] the loadout {ids:?} ({})", if self.deploy_loadout.is_empty() { "PLAY_LOADOUT: no DEPLOY" } else { "DEPLOY's" });
         let weapons: Vec<gamez::chars::Weapon> = ids
             .iter()
@@ -4031,7 +4048,10 @@ fn main() {
                     };
                     p.rec_feed = std::env::var("PADREC_AIM").is_ok_and(|v| v == "1");
                     p.cast_seen = None;
-                    p.rec_draws = {
+                    // (lane n21) PADREC_DRAWS=0: the live stream's (a record without PLAT_RAND_TRACE: the LAN pairs)
+                    p.rec_draws = if std::env::var("PADREC_DRAWS").is_ok_and(|v| v == "0") {
+                        None
+                    } else {
                         let v = &r.frames[k as usize].variants;
                         // (lane pdive) HandleLanding's plain rand() draws, the record's (play_record's rule)
                         let mut tick = sim::machine::Draws::of(v, 1);

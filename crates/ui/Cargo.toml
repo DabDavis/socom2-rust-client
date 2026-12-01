@@ -19,3 +19,5 @@ oracle.workspace = true
 overlay.workspace = true
 gs.workspace = true
 png = "0.18.1"
+# (lane n21) vlan_join's play feed (lan::local): lan depends on ui, so for the examples only
+lan = { path = "../lan" }
