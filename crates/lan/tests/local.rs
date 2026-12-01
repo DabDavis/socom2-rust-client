@@ -3,6 +3,9 @@
 //! schedule's rate in net time, changed: the position by func_002BD270) -- against the instance's own `field out`
 //! lines for its SealState object.
 //!
+//! (lane n20) The shots counter (field 32) from the kit: a round leaving a gun's magazines (fire class 1, 2, 4 -- a
+//! grenade is thrown, not `SaveFireMessage`'s) is a shot; major state 5 re-creates the SEAL (the counter 0).
+//!
 //! The SEAL's state is TAKEN from the instance's `[sim]` lines for its player (the local SEAL's sim is not held whole
 //! on the LAN records yet): the `a` line (after PreTick: m_posW, the node's quaternion, the throttles, the desired state
 //! and stance) and the `Wa` line (the weapon state, the aim goal), the last before the update. Each field's history is
@@ -70,6 +73,7 @@ fn local_updates_held() {
     for path in &paths {
         let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
         let mut local = lan::local::Local::default();
+        let mut last_rounds: Option<Vec<(u32, u32)>> = None;
         let (mut have_a, mut have_w) = (false, false);
         let mut obj = vec![0u8; 0x90];
         let mut fields = lan::local::Fields::default();
@@ -97,6 +101,31 @@ fn local_updates_held() {
             }
             if line.starts_with("[sim] Wa ") {
                 let at = |k: &str| w.iter().position(|x| *x == k);
+                // (lane n20) a shot: the rounds the kit's items hold (`i ITEM a b` then six magazines) fall
+                let rounds: Vec<(u32, u32)> = w
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| **x == "i")
+                    .filter_map(|(i, _)| {
+                        let item: u32 = w.get(i + 1)?.parse().ok()?;
+                        let n: u32 = (0..6).map(|k| w.get(i + 4 + k).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0)).sum();
+                        Some((item, n))
+                    })
+                    .collect();
+                if let Some(prev) = &last_rounds {
+                    for (item, n) in &rounds {
+                        // a gun's round: a grenade or an explosive (fire class 3) is thrown, not SaveFireMessage's
+                        if !matches!(gamez::chars::fire_class(*item as u8), 1 | 2 | 4) {
+                            continue;
+                        }
+                        if let Some((_, p)) = prev.iter().find(|(i, _)| i == item) {
+                            for _ in *n..*p {
+                                local.fire(None);
+                            }
+                        }
+                    }
+                }
+                last_rounds = Some(rounds);
                 if let (Some(ws), Some(am)) = (at("ws"), at("am")) {
                     local.weapon_state = w.get(ws + 1).and_then(|x| x.parse().ok()).unwrap_or(0);
                     local.aim_goal_y = w.get(am + 7).and_then(|x| hx(x)).unwrap_or(0.0);
@@ -115,6 +144,10 @@ fn local_updates_held() {
             }
             if !line.starts_with("[net] ") {
                 continue;
+            }
+            // (lane n20) a round's start re-creates every SEAL
+            if line.contains(" state major 5 ") {
+                local.recreate();
             }
             match net::record::event(line) {
                 Some(net::record::Event::FieldOut { index, class: 0, pairs, .. }) => {
@@ -188,7 +221,12 @@ fn local_updates_held() {
     // Wa line's nor the Wd line's: the trace does not hold it)
     for (id, c) in &all {
         assert_eq!(c.differ, 0, "field {id}: a computed field's bytes differ from the record's");
-        if *id != 31 {
+        // (lane n20) the shots counter: the kill record's respawn update sends ReCreate's 0 from a path the trace does not
+        // tick (missed), and the object this side last wrote still holds the old count for one update (extra)
+        if *id == 32 {
+            assert!(c.extra <= c.missed && c.missed <= 3, "field 32: missed {} extra {} (lane n20: 3 / 3, the respawn)", c.missed, c.extra);
+            assert!(c.equal >= 226, "field 32: {} equal (lane n20: 226)", c.equal);
+        } else if *id != 31 {
             assert_eq!(c.extra, 0, "field {id}: sent where the record sent none");
             assert!(c.missed <= 6, "field {id}: {} record sends not made (lane n6: 6 at most, the round ends)", c.missed);
         }

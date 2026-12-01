@@ -13,8 +13,9 @@
 //! Written here: those fields ([`Local`], [`Local::write`]) and the selection ([`Fields::select`]). The SEAL's own state
 //! is the caller's: the local SEAL's sim is not held whole on the LAN records yet, so `tests/local.rs` feeds it from
 //! the instance's own `[sim]` lines for its player -- the encode path from SEAL state to the wire is what is computed.
-//! The other fields (the stats' shorts, the health bytes, the network life, the killer, the item, the unit, the team,
-//! the controller's word, the shots counter, the type, the name, the weapons) are not written here: their sources are
+//! (lane n20) The shots counter too (`m_220`, [`Local::fire`]). The other fields (the stats' shorts, the health bytes,
+//! the network life, the killer, the item, the unit, the team, the controller's word, the type, the name, the weapons)
+//! are not written here: their sources are
 //! the stats, the kit and the persona, none of which the `[sim]` lines carry.
 
 /// A SealState field's place in the object, its size and the schedule's change test (fts_net_seal.cpp:499-536).
@@ -27,7 +28,7 @@ pub struct Field {
 
 /// The fields [`Local::write`] computes: x, y, z, the heading, the three controls, the weapon state, the desired state
 /// and stance, the vertical aim.
-pub const COMPUTED: [Field; 11] = [
+pub const COMPUTED: [Field; 12] = [
     Field { id: 0, offset: 0x0, size: 4 },
     Field { id: 1, offset: 0x4, size: 4 },
     Field { id: 2, offset: 0x8, size: 4 },
@@ -39,6 +40,7 @@ pub const COMPUTED: [Field; 11] = [
     Field { id: 14, offset: 0x7f, size: 1 },
     Field { id: 15, offset: 0x80, size: 1 },
     Field { id: 31, offset: 0x7d, size: 1 },
+    Field { id: 32, offset: 0x8b, size: 1 },
 ];
 
 /// The local SEAL's state UpdateLocalSeal reads for [`COMPUTED`].
@@ -57,6 +59,8 @@ pub struct Local {
     /// m_228 (the aim's pitch a remote's update left; 0: none) and m_aim_goal.y
     pub m_228: f32,
     pub aim_goal_y: f32,
+    /// (lane n20) m_220 (`m_fire_count`): the local shots counted by `SaveFireMessage`, 0 at creation.
+    pub fire_count: u8,
 }
 
 /// `_saturate(&v, lo, hi)`.
@@ -89,6 +93,25 @@ impl Local {
         (10430.06f32 * d[0].atan2(d[2])) as i32 as i16
     }
 
+    /// (lane n20) `SaveFireMessage` (fts_remote.cpp, OVL1 0x2BBF10; the kit's fire path calls it for a local SEAL's
+    /// shot that is not `m_shot`, online): the counter steps and wraps past 200 to 0, and the shot's velocity y is kept
+    /// in `m_228` (`m_fire_y`) -- the vertical aim UpdateLocalSeal sends next, in place of the aim goal.
+    pub fn fire(&mut self, vel_y: Option<f32>) {
+        self.fire_count = self.fire_count.wrapping_add(1);
+        if self.fire_count > 200 {
+            self.fire_count = 0;
+        }
+        if let Some(y) = vel_y {
+            self.m_228 = y;
+        }
+    }
+
+    /// (lane n20) `ReCreate` (seal_create.cpp: placement new over the body at a round's start, major state 5) zeroes
+    /// the shots counter.
+    pub fn recreate(&mut self) {
+        self.fire_count = 0;
+    }
+
     /// UpdateLocalSeal's stores of the [`COMPUTED`] fields into the object `obj` (0x90 bytes); `m_228` is cleared after
     /// (the caller's: the next update reads the aim goal again).
     pub fn write(&self, obj: &mut [u8]) {
@@ -106,6 +129,7 @@ impl Local {
         obj[0x80] = self.desired_stance as u8;
         let v = if self.m_228 == 0.0 { self.aim_goal_y } else { self.m_228 };
         obj[0x7d] = to_s8(128.0 * v);
+        obj[0x8b] = self.fire_count;
     }
 }
 
