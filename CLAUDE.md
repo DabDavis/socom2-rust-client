@@ -282,6 +282,15 @@ that cannot fail will lie).
     before a round's end: the port's heap (0xdc), not compared.
   - (lane n9) `SuspendMenuInput` is the MENU's `m_900`: CGameMenu::Clear zeroes it, so a switch ends it (join_game's 60 s
     outlived its screen here and swallowed the ready press).
+  - (lane n10) **A networked PreOpen makes the custom types another way**: `theNetwork.m_bNetwork` takes
+    `CreateCustomCharTypes(rdr)` (OVL1 0x2AF8C0), not the vehicle rdr's -- each `UiVehicles` Name through
+    chartype.rdr's navyseals, terrorists, escortees groups (`RdrFetch_CharacterType`; chartype.rdr is in the MAP's
+    readerm.zar, not readerc.zar), the weapons NOT padded. mp51's vehicles.rdr names only `player`.
+  - (lane n10) The live harness steps the front end per frame and the virtual LAN per field: a frame's sends go out at
+    the field after its first (`frames[i-1].field + 1`), so receive the port's list for that field, run the frame, then
+    send. A frame inside DME's blocking connect spins many fields: exchange through its last datagram first (the
+    menus send nothing there). RT's reads are the socket's queue in arrival order (the record's `call
+    sceBInetRecvFrom` instants).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
