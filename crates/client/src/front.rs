@@ -265,6 +265,8 @@ impl Front {
                     ui::equip::UiValue::Str(s) => Some(s.clone()),
                     // (lane ai31) a list's Format (SPCareerStats): not written
                     ui::equip::UiValue::List(_) => None,
+                    // (lane n7) an rdr list (the MP lists): Format's items in place
+                    ui::equip::UiValue::Rdr(r) => ui::uivar::format(Some(r)),
                 };
             }
             let mut m = vars.borrow_mut();
