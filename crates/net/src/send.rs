@@ -348,7 +348,14 @@ pub struct Sender {
     /// (lane n11) The caller keeps this client's objects' bytes ([`Sender::set_object`]): their field updates are DME's
     /// pass over them (`func_0061A488`), the record's `field out` lines for them the comparison.
     pub own_fields: bool,
-    own_passed: bool,
+    /// (lane n14) RT's generator seeded as DME seeds it (`func_00616820`'s `setNewSeed`: `census::Census::dme_seed`
+    /// from the clock): this end's first key datagram is then MADE -- the end that connects draws its RC key
+    /// (`KM_CreateRandomRCKey`, 16 words), the session id, a word the datagram does not carry and the first
+    /// reliable sequence; the end that accepts draws that word, the sequence, then the key -- sealed under the
+    /// software key.
+    pub mt: Option<crate::mt::Mt>,
+    /// (lane n14) Our objects the update's field pass has run over (by index).
+    own_passed: Vec<u16>,
     own_made: Vec<(u16, u8, u8, Vec<u8>)>,
     own_want: Vec<(u16, u8, u8, Vec<u8>)>,
     /// (lane n11) What the records read in this update made, queued when the reads are done.
@@ -368,7 +375,7 @@ pub struct Wire {
 impl Sender {
     pub fn new(sw: KeyPair) -> Self {
         let rec = Session::new(sw.clone());
-        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_passed: false, own_made: Vec::new(), own_want: Vec::new() }
+        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None }
     }
 
     fn key(&self, peer: &str) -> Option<RcKey> {
@@ -476,7 +483,7 @@ impl Sender {
         }
         match e {
             Event::TimeNet { time, .. } => {
-                self.own_pass(*time);
+                self.own_pass(*time, u16::MAX);
                 self.own_check(e.field());
                 self.last_time = *time;
                 self.in_update = false;
@@ -493,7 +500,7 @@ impl Sender {
                 self.update_starts();
                 // (lane n11) an object of this client's whose bytes the caller keeps: the record's line is the
                 // comparison, the update DME's own pass over the caller's bytes
-                self.own_pass(next_time);
+                self.own_pass(next_time, *index);
                 if self.own_fields && self.client.as_ref().is_some_and(|c| c.objects.iter().any(|o| o.index == *index && !o.taken)) {
                     self.own_want.push((*index, *class, *n, pairs.clone()));
                     return;
@@ -806,6 +813,32 @@ impl Sender {
             }
             c.ring.retain(|q| !(q.shared & 0x80 != 0 && q.payload.len() == 64));
             c.ring.push(Queued { ty: d.flags & 0x7F, shared: d.shared, seq: d.seq, payload: k.to_vec(), sent: 1, last: l.bytes.clone(), taken: 1, closed: true, holes: Vec::new() });
+            // (lane n14) made from the generator: the connecting end's draws are key, id, a word, sequence; the
+            // accepting end's a word, sequence, key (its id the peer's)
+            let accepts = c.key_in;
+            let peer_id = c.id;
+            if let Some(mt) = self.mt.as_mut() {
+                let mut w = |n: usize| (0..n).map(|_| mt.draw()).collect::<Vec<u32>>();
+                let (key, id, seq) = if accepts {
+                    let pre = w(2);
+                    (w(16), peer_id, pre[1])
+                } else {
+                    let key = w(16);
+                    let rest = w(3);
+                    (key, rest[0], rest[2])
+                };
+                let payload: Vec<u8> = key.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let g = seal(&self.sw, None, 0x44, 0x80, &payload).map(|(f, b, t)| bytes(f, 0x80, id, seq, 64, &b, t)).unwrap_or_default();
+                self.last_gen = Some(g.clone());
+                if g == l.bytes {
+                    self.report.derived += 1;
+                    self.report.by_kind.get_mut(&kind).unwrap().1 += 1;
+                    *self.report.made.entry("key exchange (net::mt, the clock's seed)").or_default() += 1;
+                } else {
+                    self.report.divergences.push(format!("field {}: the key exchange from net::mt differs", l.field));
+                }
+                return;
+            }
             self.report.take("key exchange (RNG)");
             return;
         }
@@ -898,16 +931,19 @@ impl Sender {
 
     /// (lane n11) DME's field pass over this client's objects the caller keeps, once an update (`func_0061BA10`'s
     /// walk in index order, `func_0061A6D8` each), at `CurrentNetTime` `now`.
-    fn own_pass(&mut self, now: u32) {
-        if !self.own_fields || self.own_passed {
+    fn own_pass(&mut self, now: u32, below: u16) {
+        if !self.own_fields {
             return;
         }
         let Some(cl) = self.client.as_mut() else { return };
         if !cl.joined {
             return;
         }
-        self.own_passed = true;
-        let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken).map(|o| o.index).collect();
+        // (lane n14) DME's pass goes by object index (`func_0061A488`): our objects below an update the record drives
+        // (the host's game object, index 0) come before it, the rest after it -- the host's persona (1) after its
+        // game object's major-state update, as the record sends them
+        let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken && o.index < below && !self.own_passed.contains(&o.index)).map(|o| o.index).collect();
+        self.own_passed.extend(&idx);
         let mut recs = vec![];
         for i in idx {
             if let Some((class, n, pairs)) = cl.field_pass(i, now) {
@@ -930,7 +966,7 @@ impl Sender {
 
     /// (lane n11) The update's end: the field updates made against the record's lines for them.
     fn own_check(&mut self, field: u32) {
-        self.own_passed = false;
+        self.own_passed.clear();
         let (made, want) = (std::mem::take(&mut self.own_made), std::mem::take(&mut self.own_want));
         self.report.own_fields.0 += made.len();
         self.report.own_fields.1 += want.len();

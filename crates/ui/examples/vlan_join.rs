@@ -21,7 +21,10 @@
 //! (lane n12) `dme` makes them by default (lane n11's `dme-own`): each update's object pass runs after the frame that
 //! ran the update -- its callbacks' persona bytes in, the menus' after it -- and the blather's bytes are the front
 //! end's too (dlgNetLogin's PERSISTENT UIVARs).
-//! Usage: `vlan_join DIR RECORD [lobby|dme]` (DIR the port's PLAT_NET_LAN directory, instance 0 listening on DIR/lan.sock;
+//! (lane n14) `vlan_join DIR RECORD dme CENSUS`: RECORD a clock record (socom-port `PLAT_NET_CLOCK=2`) and CENSUS its
+//! census (lane n14's census.py): every `time net` the send side runs is `ui::netclock`'s over the front end's own
+//! frames, the record's only where an update's reads are not modelled (named), DME set the time, or past the front end.
+//! Usage: `vlan_join DIR RECORD [lobby|dme] [CENSUS]` (DIR the port's PLAT_NET_LAN directory, instance 0 listening on DIR/lan.sock;
 //! RECORD instance 1's run.log, PLAT_ZANIM_TRACE=4). Prints what the port sent as `[net] F in ...` lines on stdout,
 //! a summary on stderr.
 use std::collections::{BTreeMap, VecDeque};
@@ -118,9 +121,42 @@ struct Harness {
     /// (lane n12) The front end's last field: past it (the load, not Rust's yet) our objects' field updates are the
     /// record's `field out` lines again.
     own_until: u32,
+    /// (lane n14) DME's net time from the front end's own frames (`ui::netclock`; CENSUS given): each `time net` the
+    /// send side runs is the model's, the record's the comparison.
+    clock: Option<ui::netclock::Driver>,
+    visits: u64,
+    frame_field: u32,
+    /// `time net`s run: made, taken (some reads the record's), set by DME, past the front end (the record's); and
+    /// those differing from the record's.
+    times: [usize; 4],
+    times_differ: Vec<String>,
 }
 
 impl Harness {
+    /// (lane n14) An event with its net time the model's (CENSUS given), the record's past the model.
+    fn clocked(&mut self, e: &net::record::Event, t: Option<u32>) -> (net::record::Event, Option<u32>) {
+        let Some(d) = self.clock.as_mut() else { return (e.clone(), t) };
+        d.upto(e.field());
+        let m = d.time(e.field());
+        match e {
+            net::record::Event::TimeNet { field, time } => {
+                let i = match m.map(|x| x.1) {
+                    Some(ui::netclock::How::Made) => 0,
+                    Some(ui::netclock::How::Taken) => 1,
+                    Some(ui::netclock::How::DmeSet) => 2,
+                    None => 3,
+                };
+                self.times[i] += 1;
+                let mine = m.map_or(*time, |x| x.0);
+                if mine != *time && self.times_differ.len() < 8 {
+                    self.times_differ.push(format!("field {field}: made {mine}, the record's {time}"));
+                }
+                (net::record::Event::TimeNet { field: *field, time: mine }, t)
+            }
+            _ => (e.clone(), t.map(|x| m.map_or(x, |y| y.0))),
+        }
+    }
+
     fn recv_one(&mut self) {
         match self.peer.recv().expect("the port's list") {
             None => self.port_done = true,
@@ -154,8 +190,17 @@ impl Harness {
                 if l.events[l.at].0.field() > self.own_until {
                     l.sender.own_fields = false;
                 }
-                let (ev, t) = &l.events[l.at];
-                l.sender.event(ev, &mut l.outs, &mut l.ins, *t);
+                let (ev, t) = l.events[l.at].clone();
+                self.send = Some(l);
+                let (ev, t) = self.clocked(&ev, t);
+                l = self.send.take().unwrap();
+                // (lane n14) DME's seed from the clock, once the first update placed it: the key exchange's words
+                if l.sender.mt.is_none() {
+                    if let Some(seed) = self.clock.as_ref().and_then(|d| d.seed.as_ref()) {
+                        l.sender.mt = Some(net::mt::Mt::from_array(seed));
+                    }
+                }
+                l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
                 l.at += 1;
             }
             // the menus' calls after the update they followed
@@ -215,6 +260,14 @@ impl Harness {
 }
 
 impl ui::replay::Live for Harness {
+    fn reads(&mut self, i: usize, v: u64) {
+        let _ = i;
+        if let Some(d) = self.clock.as_mut() {
+            d.frame(self.frame_field, v - self.visits);
+        }
+        self.visits = v;
+    }
+
     fn before(&mut self, i: usize, frames: &[Frame]) -> Frame {
         let a = if i == 0 { frames[0].field.saturating_sub(2) } else { frames[i - 1].field };
         // through the field after the frame's start -- or, for a frame that spins fields inside one call (DME's
@@ -239,6 +292,7 @@ impl ui::replay::Live for Harness {
         let upto = last_read.map_or(a + 1, |x| x.max(a + 1));
         self.exchange_to(upto);
         let mut f = frames[i].clone();
+        self.frame_field = f.field;
         let mut reads = vec![];
         // the last frame's owed datagrams first (arrival order), then this frame's; those past `upto` owed on
         let mut lines: Vec<(Option<usize>, String)> = std::mem::take(&mut self.owed).into_iter().map(|l| (None, l)).collect();
@@ -384,9 +438,9 @@ fn main() {
     // (lane n11) the persona's field updates DME's pass over the Rust front end's bytes, not the record's `field out`
     // lines (which become the comparison); (lane n12) the default in `dme`, the harness's order inside an update
     // being the game's (the update's callbacks, then its object pass)
-    // (lane n13) not yet on the host: its persona's field update at 9576 comes one update early (with the game object's
-    // major-state update, where the record sends it at 9578) -- the record's `field out` lines drive it there
-    let own = dme && !host;
+    // (lane n13) not yet on the host: its persona's field update at 9576 came one update early. (lane n14) DME's pass
+    // goes by object index: the host's persona (1) after its game object's (0, the record's), not before
+    let own = dme;
     let frames = parse(&log);
     let (mut replayed, mut want): (BTreeMap<u32, Vec<Dgram>>, BTreeMap<u32, Vec<Dgram>>) = Default::default();
     for l in log.lines() {
@@ -466,6 +520,18 @@ fn main() {
         owed: vec![],
         menu: vec![],
         own_until: u32::MAX,
+        clock: a.get(4).map(|c| {
+            let mut d = ui::netclock::Driver::new(&log, &std::fs::read_to_string(c).expect("the census")).expect("a clock record (PLAT_NET_CLOCK=2)");
+            // the instance's platform seed word (z_ee_seed_word) and the RTC's time of day (lan_record.sh's
+            // PLAT_CLOCK 1068508800: midnight)
+            d.seed_word = 0x9E37_79B9u32.wrapping_mul(if host { 1 } else { 2 });
+            d.tod = (1_068_508_800u64 % 86_400) as u32;
+            d
+        }),
+        visits: 0,
+        frame_field: 0,
+        times: [0; 4],
+        times_differ: vec![],
     };
     let r = ui::replay::run_live(fe, &frames, "dlgIntroScreen.rdr", usize::MAX, false, key, Some(&mut h)).expect("the boot screen");
     eprintln!("vlan_join: the front end {} of {} frames held, refused {:?}", r.frames_same, r.frames, r.refused);
@@ -496,6 +562,16 @@ fn main() {
         );
         for d in l.sender.report.divergences.iter().take(3) {
             eprintln!("  send side DIVERGED: {d}");
+        }
+    }
+    if h.clock.is_some() {
+        let [m, t, d, r] = h.times;
+        eprintln!("vlan_join: time net from net::census: {m} made, {t} taken (reads the record's), {d} set by DME (the record's), {r} past the front end (the record's); {} differ from the record's", h.times_differ.len());
+        for x in &h.times_differ {
+            eprintln!("  time net differs: {x}");
+        }
+        if let Some(d) = &h.clock {
+            eprintln!("  taken updates by source: {:?}", d.why);
         }
     }
     for d in &h.diff_in {

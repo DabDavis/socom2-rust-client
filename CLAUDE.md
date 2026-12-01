@@ -321,6 +321,27 @@ that cannot fail will lie).
   - (lane n13) On the host the game object (index 0, ftsNetworkGameInit's) precedes the persona: CreateLocalPersona's
     objects are 1 and 2 (the persona's m_c 2), made at dlgGameLobby's entry and stamped with THAT update's net time,
     long before their first full update.
+  - (lane n14) **Every main-thread read between two tNows is a microsecond: count them all** (`net::census`,
+    `ui::netclock`). A lobby update and its frame are: the scheduler's two EE timer reads a task VISITED (removed tasks
+    too: `Zanim::sched_visits`), zVid_Swap's pair, NetUpdate's L1, the receive (a datagram read one metric update,
+    a voice datagram one RT read more and two of the voice library's), the per-update metric query (from the update
+    that first reads a datagram), tNow, L3, L4, NetGetTime's; the menus' unconnected sends one metric update each; the
+    metric re-starts (one read) at the first check more than 1000 ms of RT's time after its last start -- RT's own
+    arithmetic decides it. A single missed read moves every later tNow by 1 us (a ms boundary every few hundred
+    updates).
+  - (lane n14) **CGameMenu::Clear ends with `zUIScheduler.ClearFreeList(true)`**: the stopped scripts' flagged tasks
+    are erased there, never visited (`Zanim::drop_removed`). Behaviour was the same before, the clock was not: 3 and 4
+    extra visits at the switches.
+  - (lane n14) The census record's reads come by NET interval (between NetGetTime reads), the model's by tNow: an
+    update whose work after tNow is not 3 reads (rt_udp's flush in the object pass, a ping) moves its reads into the
+    next interval -- carry the record's `after` across a taken update, never assume 3.
+  - (lane n14) DME's seed is `func_00616820`'s `setNewSeed(tNow)` at the read after the boot's 61 s gap: `rt_time_start`
+    writes an RT_TIME over the `unsigned int` (the seed is the stamp's seconds), then the stamp, the "hh:mm:ss" string
+    off the msecs clock, `z_ee_seed_word` at word 10. The connecting end then draws its RC key (16), the session id, a
+    word not on the wire and the first reliable sequence; the accepting end that word, the sequence, then the key.
+    The RSA key pair's draws are NOT these: they are the boot's (field 5, `lintRandomize`'s fixed seed 0x2EB3AE77).
+  - (lane n14) DME's field pass goes by object INDEX: an own object below a record-driven one (the host's persona 1
+    after its game object 0) is passed after it, not at the update's first `field out` (n13's 9576 "one update early").
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

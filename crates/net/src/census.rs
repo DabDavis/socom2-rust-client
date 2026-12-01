@@ -126,6 +126,8 @@ pub struct Census {
     /// Updates made from the model alone, and taken (their reads, some or all, the record's).
     pub made: usize,
     pub taken_updates: usize,
+    /// The last update was made from the model alone.
+    pub last_made: bool,
 }
 
 /// RT's `rt_time_elapsed_msecs` between two stamps.
@@ -140,7 +142,7 @@ impl Census {
     pub fn new(first: i64, base: i64) -> Self {
         let mut rt = Rt::new(cop0_count(first));
         rt.set_base(cop0_count(base));
-        Census { ns: base, rt, metric_start: None, metric_on: false, voice: 0, conn: 0, after: 3, taken: BTreeMap::new(), made: 0, taken_updates: 0 }
+        Census { ns: base, rt, metric_start: None, metric_on: false, voice: 0, conn: 0, after: 3, last_made: false, taken: BTreeMap::new(), made: 0, taken_updates: 0 }
     }
 
     /// A main-thread read of a timer (no RT stamp).
@@ -158,6 +160,32 @@ impl Census {
     pub fn rt_read_at(&mut self, ns: i64) -> (u32, u32) {
         self.ns = ns;
         self.rt.update(cop0_count(ns))
+    }
+
+    /// (lane n14) DME's seed (`func_00616820` at NetInitialize, the read after the boot's gap at `gap_ns`):
+    /// `rt_time_start` there (its RT_TIME written over the `unsigned int` tNow: the seed is the stamp's seconds), then
+    /// `setNewSeed_platform`'s array -- the stamp at its next read, the time string ("hh:mm:ss": the RTC's time of
+    /// day `tod` seconds at RT's first string, the msecs clock's difference since, read next; the first string's
+    /// msecs taken as 0, its read at RT's start), the EE timers' counts (0 on the port), the platform's word
+    /// (`z_ee_seed_word`), the rest 0 (the port's).
+    pub fn dme_seed(&mut self, gap_ns: i64, tod: u32, word: u32) -> Vec<u32> {
+        let (secs, _) = self.rt_read_at(gap_ns);
+        let stamp = self.rt_read();
+        let now = self.rt_read();
+        let msecs = self.rt.local_of(now).unwrap_or(0);
+        let t = tod + msecs / 1000;
+        let s = format!("{:02}:{:02}:{:02}", (t / 3600) % 24, (t / 60) % 60, t % 60);
+        let mut b = [0u8; 12];
+        b[..8].copy_from_slice(s.as_bytes());
+        let mut a = vec![0u32; 64];
+        a[0] = secs;
+        a[1] = stamp.0;
+        a[2] = stamp.1;
+        for (i, w) in b.chunks(4).enumerate() {
+            a[3 + i] = u32::from_le_bytes(w.try_into().unwrap());
+        }
+        a[10] = word;
+        a
     }
 
     /// `rt_comm_metric_update`: its elapsed read, and the start's read when more than 1000 ms have passed.
@@ -208,6 +236,7 @@ impl Census {
         let step = self.tnow();
         self.after = 3;
         self.made += 1;
+        self.last_made = true;
         step
     }
 
@@ -234,6 +263,7 @@ impl Census {
             *self.taken.entry((*k).to_string()).or_default() += *n as u64;
         }
         self.taken_updates += 1;
+        self.last_made = false;
         // the model stands at NetGetTime's read, `after` past the last tNow
         self.ns += vsyncs as i64 * FIELD_NS + spins as i64 * SPIN_NS + (reads - 1 - self.after as i64) * READ_NS;
         let step = self.tnow();
@@ -250,6 +280,7 @@ impl Census {
     pub fn first(&mut self, tnow_ns: i64) -> Step {
         *self.taken.entry("boot".into()).or_default() += 1;
         self.taken_updates += 1;
+        self.last_made = false;
         self.ns = tnow_ns - READ_NS;
         self.tnow()
     }
