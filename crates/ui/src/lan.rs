@@ -45,6 +45,45 @@ pub struct Lan {
     pub skb: Option<(Vec<u8>, Vec<u8>)>,
     /// The keyboard's outcomes the caller gave for this frame ([`SkbEvent`]).
     pub skb_events: Vec<SkbEvent>,
+    /// `data_00414EB8`: InitNetwork's machine (CSMInitNetwork) running.
+    pub init_network: bool,
+    /// Its state Finish (the link came up): done at the next call.
+    pub init_finish: bool,
+    /// What the network answers this frame ([`NetAnswer`]): the caller's.
+    pub answers: Vec<NetAnswer>,
+    /// The LAN lobby's room (`data_0044FE10.m_room` set by Connect).
+    pub lobby: bool,
+    /// The room's games (`data_0044FFC0`: what cbLANGameInfo keeps of each LanGameInfo heard), each
+    /// with its `m_unchecked`.
+    pub games: Vec<(net_game::RoomGame, bool)>,
+    /// What the front end handed the network, in order ([`LanSend`]): the caller's to send.
+    pub sent: Vec<LanSend>,
+}
+
+/// (lane n7) What the LAN front end hands the network.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LanSend {
+    /// RefreshGameList's `func_00621EF8(cbLANInfoRequest)`: DME's LAN refresh (`func_00616DA0`), the
+    /// broadcast asking every host for its game.
+    Refresh,
+}
+
+/// The room's game as the menus read it (zNetMediusRoom.cpp's RoomGame: the info heard).
+pub mod net_game {
+    #[derive(Clone, Debug, PartialEq, Default)]
+    pub struct RoomGame {
+        pub name: Vec<u8>,
+    }
+}
+
+/// (lane n7) An answer of the network side the front end's commands wait on, the caller's for the
+/// frame (a live client: its network's state; the replay: the record's). Each is consumed by the
+/// command it answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetAnswer {
+    /// CSMInitNetwork::WaitForNetwork's `func_0030BF20()`: the interface up (the IOP's ezNetCtl
+    /// state reaching 3 -- the port's stand-in timing, eznetctl's status polls).
+    LinkUp(bool),
 }
 
 /// (lane n7) What the software keyboard (`zui/zui_skb*.cpp`) hands the menu. Its keys, cursor, scaling
@@ -99,6 +138,11 @@ fn truth(v: &UiValue) -> bool {
 }
 
 impl crate::fe::Scene {
+    /// `CZLANLobby::IsActive`: the ComeFromLan valve on.
+    pub(crate) fn lan_active(&self, z: &Zanim) -> bool {
+        z.valve_by_name(b"ComeFromLan").is_some_and(|v| z.valves[v].value != 0)
+    }
+
     /// The LAN path's UI commands (`v` the verb upper-cased, `arg` ArgName, `t` ArgText): `None` for a
     /// verb this module does not model.
     pub(crate) fn lan_command(&mut self, z: &mut Zanim, v: &[u8], arg: Option<&[u8]>, t: &[u8]) -> Option<bool> {
@@ -186,6 +230,71 @@ impl crate::fe::Scene {
                 self.lan.skb = Some((var, edit));
                 let x = z.valve_create(b"skb_done", 1);
                 z.set_valve(x, 0);
+                true
+            }
+            b"INITNETWORK" => {
+                if !self.lan.init_network {
+                    // new CSMInitNetwork(valve); Start: zNetInit, then WaitForNetwork's entry (zNetLoadIRX:
+                    // the port's modules load)
+                    z.valve_create(name, 2);
+                    self.lan.init_network = true;
+                    false
+                } else if self.lan.init_finish {
+                    // the machine finished last tick (CSimpleStateMachine::Finish): IsDone, deleted
+                    self.lan.init_network = false;
+                    self.lan.init_finish = false;
+                    true
+                } else {
+                    let up = match self.lan.answers.iter().position(|a| matches!(a, NetAnswer::LinkUp(_))) {
+                        Some(i) => matches!(self.lan.answers.remove(i), NetAnswer::LinkUp(true)),
+                        None => {
+                            z.refused.get_or_insert("InitNetwork: the link's state (no answer given)".into());
+                            return Some(false);
+                        }
+                    };
+                    if up {
+                        // the valve 1, the state Finish: done at the next call
+                        let x = z.valve_create(name, 2);
+                        z.set_valve(x, 1);
+                        self.lan.init_finish = true;
+                    }
+                    false
+                }
+            }
+            b"DMEINIT" => {
+                // theLobby.DMEInit (the RSA pair: the network's), zNetInitialize succeeding: the valve 1
+                let x = z.valve_create(name, 2);
+                z.set_valve(x, 1);
+                true
+            }
+            b"LOBBYCONNECT" if self.lan_active(z) => {
+                // PLAYERNAMEVAR (session) set from LANPLAYERNAMEVAR (persistent); CZLANLobby::Connect:
+                // CreateUIResources, the game info's callback, the room
+                let i = self.uivars.add_ci(b"LANPLAYERNAMEVAR", None, crate::equip::UIVL_PERSISTENT);
+                let v = self.uivars.vars[i].1.clone();
+                let j = self.uivars.add_ci(b"PLAYERNAMEVAR", None, UIVAR_SESSION);
+                self.uivars.vars[j].1 = v;
+                for n in [&b"GAMELISTVAR"[..], b"ROOMLISTVAR", b"ROOMPLAYERLISTVAR"] {
+                    self.uivars.add_ci(n, None, UIVL_TEMPORARY);
+                }
+                self.uivars.add_ci(b"MEDIUS_CHAT_RECV_VAR", Some(UiValue::Rdr(array(vec![]))), UIVL_TEMPORARY);
+                self.uivars.set_str_ci(b"MEDIUS_MOTD", b"", UIVL_TEMPORARY);
+                self.uivars.set_str_ci(b"MEDIUS_CLAN_MESSAGES", b"", UIVL_TEMPORARY);
+                for n in [&b"INVITED_PLAYERS"[..], b"CLAN_ROSTER", b"MY_CLAN_INVITES", b"LADDER_LEADERS", b"LADDER_RANKING", b"CLAN_LADDER_LEADERS", b"CLAN_LADDER_RANKING"] {
+                    self.uivars.add_ci(n, None, UIVL_TEMPORARY);
+                }
+                self.lan.lobby = true;
+                true
+            }
+            b"REFRESHGAMELIST" if self.lan_active(z) => {
+                // CZLANLobby::RefreshGameList: the empty and unchecked games dropped, the list shown,
+                // every game marked unchecked, the LAN asked
+                if !self.lan.games.is_empty() {
+                    z.refused.get_or_insert("RefreshGameList over a room with games (RoomGame not modelled)".into());
+                    return Some(true);
+                }
+                self.set_list(z, b"GAMELISTVAR", array(vec![]), UIVL_TEMPORARY);
+                self.lan.sent.push(LanSend::Refresh);
                 true
             }
             b"PASSWORDSECURITY" => {

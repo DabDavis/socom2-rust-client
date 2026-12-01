@@ -92,6 +92,7 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
         if let Some((var, edit)) = fe.s.lan.skb.clone() {
             fe.s.lan.skb_events = skb_events(f, &var, &edit);
         }
+        fe.s.lan.answers = net_answers(f, frames.get(i + 1));
         if modelled(i) {
             fe.dynamic_lod(frames[i - 1].proc_time.unwrap());
         }
@@ -318,6 +319,27 @@ fn skb_events(f: &Frame, var: &[u8], edit: &[u8]) -> Vec<crate::lan::SkbEvent> {
     }
     if f.valves.iter().any(|(n, v)| n == "skb_done" && *v == 1) {
         out.push(crate::lan::SkbEvent::Done);
+    }
+    out
+}
+
+/// (lane n7) The network's answers a recorded frame shows: InitNetwork's link (its UI line's
+/// done/waiting past the call that starts the machine).
+fn net_answers(f: &Frame, next: Option<&Frame>) -> Vec<crate::lan::NetAnswer> {
+    let calls = |f: &Frame, v: &str| -> Vec<bool> {
+        f.ui.iter()
+            .filter_map(|l| {
+                let (_, r) = l.split_once(" UI ")?;
+                r.starts_with(v).then(|| r.ends_with("-> done"))
+            })
+            .collect()
+    };
+    let mut out = vec![];
+    // the link seen up at the call before the one that answers done (the machine's Finish)
+    let init = calls(f, "InitNetwork(");
+    let up_next = next.is_some_and(|n| calls(n, "InitNetwork(").first() == Some(&true));
+    for (k, _) in init.iter().enumerate() {
+        out.push(crate::lan::NetAnswer::LinkUp(up_next && k + 1 == init.len()));
     }
     out
 }

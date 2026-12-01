@@ -1524,6 +1524,10 @@ pub mod record {
         /// `[fe] D database UiCharSet` and the `[fe] L` lines after it: the load's game state
         /// (CLoadState::Init), as text.
         pub load: Vec<String>,
+        /// (lane n7) The `[zanim] ANIM UI Verb(arg) -> done|waiting` lines (the network's answers
+        /// the replay takes), and the `[net]` lines.
+        pub ui: Vec<String>,
+        pub net: Vec<String>,
     }
 
     /// C's `%a` of a double.
@@ -1600,6 +1604,12 @@ pub mod record {
                 }
             } else if let Some(r) = l.strip_prefix("[fe] U ") {
                 cur.uivars.push(r.to_string());
+            } else if let Some(r) = l.strip_prefix("[zanim] ") {
+                if r.contains(" UI ") {
+                    cur.ui.push(r.to_string());
+                }
+            } else if let Some(r) = l.strip_prefix("[net] ") {
+                cur.net.push(r.to_string());
             } else if l.starts_with("[fe] D ") || l.starts_with("[fe] L ") {
                 cur.load.push(l[5..].to_string());
             } else if let Some(r) = l.strip_prefix("[ui] screen ") {
