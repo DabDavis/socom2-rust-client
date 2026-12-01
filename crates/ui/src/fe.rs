@@ -1014,6 +1014,16 @@ impl Frontend {
         if let Some(o) = &self.outcome {
             return o.clone();
         }
+        // (lane n8) the network's update before the menus: its net time
+        for a in std::mem::take(&mut self.s.lan.answers) {
+            match a {
+                crate::lan::NetAnswer::Time(t) => self.s.lan.net_time = t,
+                crate::lan::NetAnswer::GameInfo(i) => self.s.lan_game_info(&mut self.z, &i),
+                crate::lan::NetAnswer::GameSignal(p) => self.s.lan_game_signal(&mut self.z, &p),
+                crate::lan::NetAnswer::InfoRequest(a, b) => self.s.lan_info_request(&self.z, (a, b)),
+                a => self.s.lan.answers.push(a),
+            }
+        }
         self.tick_menu(dt, pad);
         self.render();
         self.frame += 1;

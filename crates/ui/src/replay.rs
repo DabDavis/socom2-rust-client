@@ -95,7 +95,7 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
         if let Some((var, edit)) = fe.s.lan.skb.clone() {
             fe.s.lan.skb_events = skb_events(f, &var, &edit);
         }
-        fe.s.lan.answers = net_answers(f, frames.get(i + 1));
+        fe.s.lan.answers = net_answers(&frames[..=i], frames.get(i + 1));
         if modelled(i) {
             fe.dynamic_lod(frames[i - 1].proc_time.unwrap());
         }
@@ -330,7 +330,8 @@ fn skb_events(f: &Frame, var: &[u8], edit: &[u8]) -> Vec<crate::lan::SkbEvent> {
 
 /// (lane n7) The network's answers a recorded frame shows: InitNetwork's link (its UI line's
 /// done/waiting past the call that starts the machine).
-fn net_answers(f: &Frame, next: Option<&Frame>) -> Vec<crate::lan::NetAnswer> {
+fn net_answers(upto: &[Frame], next: Option<&Frame>) -> Vec<crate::lan::NetAnswer> {
+    let f = upto.last().unwrap();
     let calls = |f: &Frame, v: &str| -> Vec<bool> {
         f.ui.iter()
             .filter_map(|l| {
@@ -340,6 +341,68 @@ fn net_answers(f: &Frame, next: Option<&Frame>) -> Vec<crate::lan::NetAnswer> {
             .collect()
     };
     let mut out = vec![];
+    // (lane n8) the frame's net time: the DME update's last NetGetTime ([net] F time net T -> r)
+    if let Some(t) = f.net.iter().rev().find_map(|l| l.split(" time net ").nth(1)?.split(' ').next()?.parse::<i32>().ok()) {
+        out.push(crate::lan::NetAnswer::Time(t));
+    }
+    // (lane n8) a host's game info heard: RT reads it (`call sceBInetRecvFrom(..) -> 414`) -- the
+    // datagram the k-th such read takes is the k-th 414-byte one in (unconnected, never sealed)
+    let reads = |fr: &[Frame]| fr.iter().flat_map(|f| &f.net).filter(|l| l.contains("call sceBInetRecvFrom") && l.contains("-> 414 ")).count();
+    let (before, now) = (reads(&upto[..upto.len() - 1]), reads(std::slice::from_ref(f)));
+    let ins: Vec<&String> = upto.iter().flat_map(|f| &f.net).filter(|l| {
+        let w: Vec<&str> = l.split(' ').collect();
+        w.len() == 5 && w[1] == "in" && w[3] == "414"
+    }).collect();
+    for l in ins.iter().skip(before).take(now) {
+        let w: Vec<&str> = l.split(' ').collect();
+        {
+            let b: Vec<u8> = (0..w[4].len() / 2).filter_map(|k| u8::from_str_radix(&w[4][2 * k..2 * k + 2], 16).ok()).collect();
+            let mut s = net::rt::Session::new(net::crypt::KeyPair { modulus: [0; 64], private: [0; 64] });
+            if let Ok(d) = s.decode(w[2].split('>').next().unwrap_or(""), &b)
+                && let net::rt::Body::Dme(recs) = d.body
+            {
+                for r in recs {
+                    if let net::dme::Record::App(net::app::Msg::LanGameInfo(i)) = r {
+                        out.push(crate::lan::NetAnswer::GameInfo(i));
+                    }
+                }
+            }
+        }
+    }
+    // (lane n8) a console's info request, answered in the same network update as the host's game info
+    // goes out: the frame's 414-byte datagram out names the request it answers (the last 22-byte
+    // LanInfoRequest in before it)
+    if f.net.iter().any(|l| l.split(' ').nth(1) == Some("out") && l.split(' ').nth(3) == Some("414")) {
+        let req = upto.iter().flat_map(|f| &f.net).filter_map(|l| {
+            let w: Vec<&str> = l.split(' ').collect();
+            (w.len() == 5 && w[1] == "in" && w[3] == "22" && w[4].get(24..28) == Some("021a")).then(|| w[4].to_string())
+        }).last();
+        if let Some(h) = req {
+            let b: Vec<u8> = (0..h.len() / 2).filter_map(|k| u8::from_str_radix(&h[2 * k..2 * k + 2], 16).ok()).collect();
+            out.push(crate::lan::NetAnswer::InfoRequest(i32::from_le_bytes(b[14..18].try_into().unwrap()), i32::from_le_bytes(b[18..22].try_into().unwrap())));
+        }
+    }
+    // (lane n8) the master's Game Signal at its handler ([net] F msg in Game Signal .. HEX: the packet as
+    // the handler reads it -- the database, the argument, the signal, the side, the slot, the flag)
+    for l in f.net.iter().filter(|l| l.contains(" msg in Game Signal ")) {
+        let hex = l.rsplit(' ').next().unwrap_or("");
+        let b: Vec<u8> = (0..hex.len() / 2).filter_map(|k| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).ok()).collect();
+        if b.len() >= 16 {
+            let mut m_0 = [0u8; 5];
+            m_0.copy_from_slice(&b[..5]);
+            out.push(crate::lan::NetAnswer::GameSignal(net::app::GameSignal {
+                m_0,
+                pad5: net::wire::Pad([0; 3]),
+                m_8: i32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                m_c: b[12],
+                m_d: b[13],
+                m_e: b[14],
+                m_f: b[15],
+                m_10: b.get(16).copied().unwrap_or(0),
+                pad11: net::wire::Pad([0; 3]),
+            }));
+        }
+    }
     // the link seen up at the call before the one that answers done (the machine's Finish)
     let init = calls(f, "InitNetwork(");
     let up_next = next.is_some_and(|n| calls(n, "InitNetwork(").first() == Some(&true));

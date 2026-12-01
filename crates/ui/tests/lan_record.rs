@@ -15,8 +15,11 @@ use std::collections::BTreeMap;
 use ui::fe::Frontend;
 use ui::fe::record::{Frame, parse};
 
-/// (instance, frames held from boot, the command it stops at)
-const HOLD: [(usize, usize, &str); 2] = [(0, 2044, "SetMission"), (1, 3278, "")];
+/// (instance, frames held from boot, the command it stops at). (lane n8) The host through dlgCreateGame
+/// into dlgGameLobby, up to the joiner's join (player_join_count: DME's zRemoteClientJoinsCallback); the
+/// joiner through the game list, JoinMPGame, ConnectToGameServer and the Game Signal, up to the session's
+/// game object (its valves: RemoteGameUpdateCallback).
+const HOLD: [(usize, usize, &str); 2] = [(0, 3897, ""), (1, 3836, "")];
 
 fn rec_dir() -> String {
     std::env::var("SOCOM_LAN_REC").unwrap_or_else(|_| format!("{}/.cache/socom-n7/quiet", std::env::var("HOME").unwrap_or_default()))
@@ -67,6 +70,20 @@ fn lan_front_end_and_lobby_datagrams() {
         // the refreshes: as many as the port's within the frames held, each broadcast equal
         let last = fr[r.frames_same.min(fr.len() - 1)].field;
         let port_calls = fr.iter().filter(|f| f.field < last).flat_map(|f| &f.net).filter(|l| l.contains("LAN refresh")).count();
+        // (lane n8) the host's game info, made from Rust's own front end (CreateGame's info, the valves,
+        // the mission sequence, the net game's state at the request), each equal to the record's bytes
+        let sends: Vec<_> = datagrams(fr).into_iter().filter(|d| d.1 == "out" && d.3.len() == 414 && d.0 < last).collect();
+        let infos: Vec<_> = r.sent.iter().filter_map(|(_, s)| if let ui::lan::LanSend::GameInfo(g) = s { Some(g.clone()) } else { None }).collect();
+        assert_eq!(infos.len(), sends.len(), "instance {i}: the game infos sent");
+        for (g, d) in infos.into_iter().zip(&sends) {
+            let mut mine = net::lobby::game_info(*g).unwrap();
+            // m_name's bytes past its NUL: the UI variables' string pool (CopyField's 64), carried
+            let at = 14 + 0x4c;
+            let nul = d.3[at..at + 64].iter().position(|&c| c == 0).unwrap_or(64);
+            mine[at + nul..at + 64].copy_from_slice(&d.3[at + nul..at + 64]);
+            assert_eq!(mine, d.3, "instance {i}: Rust's game info at field {}", d.0);
+        }
+        println!("instance {i}: {} game infos from Rust's own state", sends.len());
         let mine = r.sent.iter().filter(|(_, s)| *s == ui::lan::LanSend::Refresh).count();
         println!("instance {i}: refreshes here {mine}, port {port_calls}");
         assert_eq!(mine, port_calls);

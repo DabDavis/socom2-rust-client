@@ -56,6 +56,9 @@ pub struct Lan {
     /// The room's games (`data_0044FFC0`: what cbLANGameInfo keeps of each LanGameInfo heard), each
     /// with its `m_unchecked`.
     pub games: Vec<(net_game::RoomGame, bool)>,
+    /// (lane n8) RefreshGameList's filters (`data_0044F528`..`50`: type, players, speed, password,
+    /// friendly fire, lock).
+    pub filters: [i32; 6],
     /// What the front end handed the network, in order ([`LanSend`]): the caller's to send.
     pub sent: Vec<LanSend>,
     /// (lane n8) `data_00441650`: CMission::Init's missionlist.rdr.
@@ -73,6 +76,11 @@ pub struct Lan {
     pub personas: Personas,
     /// (lane n8) `theNetwork.m_bNetwork` (InitNetwork's zNetInit).
     pub network: bool,
+    /// (lane n8) `data_0044FE10.m_info`: the room game JoinMPGame joined.
+    pub joined_game: Option<net_game::RoomGame>,
+    /// (lane n8) `theNetwork.m_net_time` (`zNetGetTime`): the frame's DME update's NetGetTime, the
+    /// caller's ([`NetAnswer::Time`]).
+    pub net_time: i32,
 }
 
 /// (lane n8) What `CZLANLobby::CreateGame` keeps of the menus in `m_info` (GetGameInfo brings the
@@ -106,6 +114,10 @@ pub struct NetGame {
     pub a8: bool,
     /// `m_chartype`: ChangeCharacterType's custom type (its number, from 1).
     pub chartype: i32,
+    /// `m_c8`: AdvanceMPMission's end of the lobby's wait (net time, ms).
+    pub c8: i32,
+    /// `m_launch_time` (net time, ms).
+    pub launch_time: i32,
 }
 
 /// `TEAM_SEALS`, `TEAM_TERRORISTS` (fts_net_persona.cpp), the spectators' bit.
@@ -151,6 +163,12 @@ pub enum LanSend {
     /// (lane n8) UIJoinGameServer's `DMEJoinGameServer` (zNetJoin), then ftsNetworkGameInit: the
     /// game's object (the session master's) and the persona's made.
     Join,
+    /// (lane n8) UIConnectToGameServer's `func_002B85C0`: zNetConnect to the game's server (the
+    /// connection info JoinMPGame set: the host's address and port).
+    Connect,
+    /// (lane n8) `func_0030CB20`'s answer: `CZLANLobby::GetGameInfo` over the hosted game, the request's
+    /// two words.
+    GameInfo(Box<net::app::LanGameInfo>),
     /// (lane n8) `CZGameState::UpdateLocalGame`: the session master's game object written again (the
     /// database, the clock, the flags, the mission sequence).
     LocalGame,
@@ -158,9 +176,52 @@ pub enum LanSend {
 
 /// The room's game as the menus read it (zNetMediusRoom.cpp's RoomGame: the info heard).
 pub mod net_game {
+    /// (lane n8) `RoomGame` (zonline.h): the info heard (`m_info`) and what `UpdateInfo` reads out of its
+    /// rules (`func_002F7D90`, the 'D' version's bytes as they are).
     #[derive(Clone, Debug, PartialEq, Default)]
     pub struct RoomGame {
+        /// `m_info.m_name` (the info's 64 bytes at 0x4c, to the NUL).
         pub name: Vec<u8>,
+        /// `m_info.m_players`, `m_maxPlayers`.
+        pub players: i32,
+        pub max_players: i32,
+        /// `m_info`'s words at 0x28-0x44 (the mission, the type `m_30`, `m_38`, `m_3c`, the flags, the lock).
+        pub m_28: [i32; 8],
+        /// The rules (`m_19a`..: version, rounds, time, `m_spectators`, `m_maxSpectators`, the equipment
+        /// limit, the sort, `m_types`, the mission sequence).
+        pub rules: Vec<u8>,
+    }
+
+    impl RoomGame {
+        pub fn from_info(i: &net::app::LanGameInfo) -> RoomGame {
+            let d = &i.desc.0;
+            let mut g = RoomGame {
+                name: d[..d.iter().position(|&c| c == 0).unwrap_or(d.len())].to_vec(),
+                players: i.m_20 as i32,
+                max_players: i.m_24 as i32,
+                m_28: i.m_28,
+                rules: i.text.0[..40].to_vec(),
+            };
+            // UpdateInfo: no mission, the sequence's first
+            if g.m_28[0] == 0 {
+                g.m_28[0] = g.rules[8] as i32;
+            }
+            g
+        }
+        pub fn spectators(&self) -> i32 {
+            self.rules[3] as i32
+        }
+        pub fn max_spectators(&self) -> i32 {
+            self.rules[4] as i32
+        }
+        /// `AllowsType(type)`: `m_types`' bit, or any when it names none.
+        pub fn allows_type(&self, t: u32) -> bool {
+            self.rules[7] == 0 || self.rules[7] & (1 << (t - 1)) != 0
+        }
+        /// `GetMissionSequence()`.
+        pub fn missions(&self) -> &[u8] {
+            &self.rules[8..40]
+        }
     }
 }
 
@@ -174,6 +235,15 @@ pub enum NetAnswer {
     LinkUp(bool),
     /// (lane n8) DMEJoinGameServer's zNetJoin: whether this console came out the session master.
     Joined { master: bool },
+    /// (lane n8) The frame's net time (DME's NetGetTime in the network's update, before the menus).
+    Time(i32),
+    /// (lane n8) A host's game info heard (`cbLANGameInfo`, DME's handler of app message 27).
+    GameInfo(Box<net::app::LanGameInfo>),
+    /// (lane n8) The session master's Game Signal handed to `GameSignalPacketHandler`.
+    GameSignal(net::app::GameSignal),
+    /// (lane n8) A console's info request (`cbLANInfoRequest`: the asker's address word, the value):
+    /// the host answers with its game's info ([`LanSend::GameInfo`]).
+    InfoRequest(i32, i32),
 }
 
 /// (lane n7) What the software keyboard (`zui/zui_skb*.cpp`) hands the menu. Its keys, cursor, scaling
@@ -380,11 +450,13 @@ impl crate::fe::Scene {
             b"REFRESHGAMELIST" if self.lan_active(z) => {
                 // CZLANLobby::RefreshGameList: the empty and unchecked games dropped, the list shown,
                 // every game marked unchecked, the LAN asked
-                if !self.lan.games.is_empty() {
-                    z.refused.get_or_insert("RefreshGameList over a room with games (RoomGame not modelled)".into());
-                    return Some(true);
+                self.lan.games.retain(|g| g.0.players != 0);
+                self.lan.games.retain(|g| !g.1);
+                self.update_game_list(z);
+                for g in &mut self.lan.games {
+                    g.1 = true;
                 }
-                self.set_list(z, b"GAMELISTVAR", array(vec![]), UIVL_TEMPORARY);
+                self.lan.filters = [0, 0, 65000, 2, 2, 2];
                 self.lan.sent.push(LanSend::Refresh);
                 true
             }
@@ -409,6 +481,42 @@ impl crate::fe::Scene {
                     self.lan.sent.push(LanSend::LocalGame);
                 }
                 self.update_local_persona(z);
+                true
+            }
+            b"CHECKFORCEDLAUNCH" => {
+                if self.lan.net_game.late_joiner {
+                    return Some(true);
+                }
+                // the voice: nobody talking (not modelled: a receiving voice names its talker)
+                self.uivars.set_str_ci(b"PLAYERTACOVAR", b" ", UIVAR_SESSION);
+                let secs = |left: i32| if left > 0 { (0.001f32 * left as f32) as u32 as i32 } else { 0 };
+                let v = z.valve_create(b"mp_45_sec_clock", 1);
+                z.set_valve(v, secs(self.lan.net_game.c8.wrapping_sub(self.lan.net_time)));
+                if self.lan.net_game.ten_second_launch {
+                    let left = self.lan.net_game.launch_time.wrapping_sub(self.lan.net_time);
+                    let v = z.valve_create(b"mp_x_sec_clock", 1);
+                    z.set_valve(v, secs(left));
+                    if self.lan.session_master && left <= 0 {
+                        self.update_local_persona(z);
+                    }
+                }
+                true
+            }
+            b"GETGAMEINFO" => {
+                if t.eq_ignore_ascii_case(b"CurrentGame") {
+                    z.refused.get_or_insert("GetGameInfo(CurrentGame)".into());
+                } else {
+                    self.room_game_info(z, t);
+                }
+                true
+            }
+            b"GAMEHASPASSWORD" if self.lan_active(z) => self.lan.games.iter().any(|g| g.0.name == t && g.0.m_28[6] & 1 != 0),
+            b"JOINMPGAME" if self.lan_active(z) => self.lan_join_game(z, t),
+            b"CONNECTTOGAMESERVER" => {
+                self.net_game_initialize(z);
+                // func_002B85C0: no session master yet, zNetConnect (the network's: no failure modelled)
+                self.lan.session_master = false;
+                self.lan.sent.push(LanSend::Connect);
                 true
             }
             b"ISSWITCHTEAMSOK" => true, // no clan game: GetClanTeamSide 0
@@ -447,6 +555,9 @@ impl crate::fe::Scene {
                 if !self.lan.network {
                     return Some(true);
                 }
+                let over = z.valve_create(b"mp_game_over", 1);
+                let wait = if z.valves[over].value != 0 { 45000 } else { 30000 };
+                self.lan.net_game.c8 = wait + self.lan.net_time;
                 if self.lan.session_master {
                     let Some((seq, idx)) = self.lan.mission_seq.as_mut() else {
                         z.refused.get_or_insert("AdvanceMPMission with no mission sequence".into());
@@ -530,23 +641,20 @@ impl crate::fe::Scene {
                     if !self.lan.joined {
                         // DMEJoinGameServer: zNetJoin, the session master decided -- the hosting
                         // console's DME world makes it the master (the joiner's: the network's)
+                        // the session master: the DME world's (the hosting console's) own client
                         let master = match self.lan.answers.iter().position(|a| matches!(a, NetAnswer::Joined { .. })) {
                             Some(k) => match self.lan.answers.remove(k) {
                                 NetAnswer::Joined { master } => master,
                                 _ => unreachable!(),
                             },
-                            None if self.lan.host.is_some() => true,
-                            None => {
-                                z.refused.get_or_insert("JoinGameServer: the session master (no answer given)".into());
-                                return Some(false);
-                            }
+                            None => self.lan.host.is_some(),
                         };
                         self.lan.joined = true;
                         self.lan.session_master = master;
                         self.lan.sent.push(LanSend::Join);
                     }
-                    if !self.lan.session_master {
-                        z.refused.get_or_insert("JoinGameServer on a joiner (data_00441470)".into());
+                    if !self.lan.session_master && self.lan.personas.team == 0 {
+                        // no team yet: the master's Game Signal gives it
                         return Some(false);
                     }
                     self.network_game_init(z);
@@ -750,6 +858,231 @@ impl crate::fe::Scene {
     }
 }
 
+impl crate::fe::Scene {
+    /// (lane n8) `cbLANInfoRequest` on the hosting console: `CZLANLobby::GetGameInfo` (the players, the
+    /// mission, the lock and the rules brought up to date over what CreateGame kept) sent back.
+    pub(crate) fn lan_info_request(&mut self, z: &Zanim, request: (i32, i32)) {
+        let Some(h) = self.lan.host.clone() else { return };
+        let valve = |n: &[u8]| z.valve_by_name(n).map(|i| z.valves[i].value as i32);
+        let var = |n: &[u8]| self.uivars.string(n).map(<[u8]>::to_vec);
+        let x = InfoIn {
+            players: self.lan.personas.list.len().max(1) as u16,
+            major_state: self.lan.net_game.major_state,
+            side: self.lan.personas.sides[2] as u8,
+            missions: self.lan.mission_seq.map(|m| m.0).unwrap_or([0; 32]),
+            request,
+        };
+        let db = self.mission.clone().unwrap_or_default();
+        let mut info = game_info(&valve, &var, &db, &x);
+        // what CreateGame kept: the name, the most players, the password flags, the type
+        let mut desc = [0u8; 64];
+        for (d, s) in desc.iter_mut().zip(h.name.iter().take(63)) {
+            *d = *s;
+        }
+        info.desc = net::wire::Str(desc);
+        info.m_24 = (h.max_players & 0xFFFF) as i16;
+        info.m_28[6] = h.flags;
+        info.m_28[2] = h.game_type;
+        self.lan.sent.push(LanSend::GameInfo(Box::new(info)));
+    }
+
+    /// (lane n8) `CZLANLobby::JoinGame(name)`: refused without every mission of its sequence; the menus'
+    /// valves from its rules, the connection info its address (the network's), its info ours, the
+    /// passwords it does not ask for emptied, its mission sequence ours and the database its current
+    /// mission's; GAMENAMEVAR the name.
+    fn lan_join_game(&mut self, z: &mut Zanim, name: &[u8]) -> bool {
+        let Some((g, _)) = self.lan.games.iter().find(|g| g.0.name == name).cloned() else { return true };
+        let seq: Vec<u8> = g.missions().iter().take_while(|&&m| m != 0).copied().collect();
+        if !seq.iter().all(|&m| self.lan.missions.0.iter().any(|x| x.1 == m as i32 && x.3)) {
+            return false;
+        }
+        for (n, v) in [
+            (&b"MaxPlayersValve"[..], g.max_players),
+            (b"MaxSpectatorsValve", g.max_spectators()),
+            (b"mp_friendly_fire", g.m_28[2] & 1),
+            (b"mp_allow_respawn", (g.m_28[2] >> 1) & 1),
+            (b"EQlimit", g.rules[5] as i32),
+            (b"mp_max_rounds", g.rules[1] as i32),
+            (b"mp_max_round_time", g.rules[2] as i32),
+        ] {
+            let x = z.valve_create(n, 1);
+            z.set_valve(x, v);
+        }
+        // JoinAsSpectator: the lobby's flag (not set on this path)
+        if g.m_28[6] & 1 == 0 {
+            self.uivars.set_str_ci(b"PlayerGamePassword", b"", UIVL_PERMANENT);
+        }
+        if g.m_28[6] & 4 == 0 {
+            self.uivars.set_str_ci(b"SpectatorGamePassword", b"", UIVL_PERMANENT);
+        }
+        let mut s32 = [0u8; 32];
+        s32.copy_from_slice(g.missions());
+        let idx = (0..31).find(|&k| s32[k + 1] == 0).unwrap_or(0) as u8;
+        self.lan.mission_seq = Some((s32, idx));
+        if s32[idx as usize] == 0 {
+            return false;
+        }
+        // SetDatabase("mpN"): the database's name (no PreOpen)
+        self.mission = Some(format!("mp{}", s32[idx as usize]).into_bytes());
+        self.uivars.set_str_ci(b"GAMENAMEVAR", name, UIVL_TEMPORARY);
+        self.lan.joined_game = Some(g);
+        true
+    }
+
+    /// (lane n8) `GameSignalPacketHandler` for a signal in the menus (a 0 or 1): not a late joiner, the
+    /// database, the side's team and the slot, mp_join_game 10.
+    pub(crate) fn lan_game_signal(&mut self, z: &mut Zanim, p: &net::app::GameSignal) {
+        if p.m_d == 4 || p.m_c > 1 {
+            z.refused.get_or_insert(format!("a Game Signal {} side {} (late join, ejection)", p.m_c, p.m_d));
+            return;
+        }
+        self.lan.net_game.late_joiner = false;
+        let lj = z.valve_create(b"late_joiner", 1);
+        z.set_valve(lj, 0);
+        let db: Vec<u8> = p.m_0.iter().take_while(|&&c| c != 0).copied().collect();
+        self.mission = Some(db);
+        if p.m_f != 0 {
+            z.refused.get_or_insert("a Game Signal with the sides swapped (func_002C0040)".into());
+        }
+        match p.m_d {
+            1 => self.set_team(z, TEAM_TERRORISTS),
+            2 => self.set_team(z, TEAM_SEALS),
+            3 => self.set_team(z, TEAM_SPECTATORS),
+            _ => {}
+        }
+        self.lan.personas.slot = p.m_e;
+        let j = z.valve_create(b"mp_join_game", 1);
+        z.set_valve(j, 10);
+    }
+
+    /// (lane n8) `CZOnlineLobby::GetGameInfo(name)` on the LAN room: GAME_INFO_DETAILS (the mission's
+    /// name, its type or MEDLEY, the rounds, the time, friendly fire, respawns, the equipment limit, a
+    /// line each) and MISSION_AVAILABLE when we have every mission of its sequence.
+    fn room_game_info(&mut self, z: &mut Zanim, name: &[u8]) {
+        self.uivars.set_str_ci(b"GAME_INFO_DETAILS", b"", UIVL_TEMPORARY);
+        let avail = z.valve_create(b"MISSION_AVAILABLE", 2);
+        if !self.lan.lobby {
+            return;
+        }
+        let Some((g, _)) = self.lan.games.iter().find(|g| g.0.name == name).cloned() else { return };
+        let ms = &self.lan.missions;
+        let seq: Vec<u8> = g.missions().iter().take_while(|&&m| m != 0).copied().collect();
+        let has = seq.iter().all(|&m| ms.0.iter().any(|x| x.1 == m as i32 && x.3));
+        let mut out: Vec<Vec<u8>> = vec![];
+        if has {
+            z.set_valve(avail, 1);
+            out.push(ms.name(g.m_28[0], true).to_vec());
+            out.push(b"\n".to_vec());
+            let ty = ms.multi_value(*seq.first().unwrap_or(&0) as i32);
+            let medley = seq.iter().skip(1).any(|&m| ms.multi_value(m as i32) != ty);
+            out.push(if medley {
+                b"MEDLEY".to_vec()
+            } else {
+                match ms.multi_value(g.m_28[0]) {
+                    2 => b"DEMOLITION".to_vec(),
+                    4 => b"EXTRACTION".to_vec(),
+                    5 => b"SUPPRESSION".to_vec(),
+                    1 => b"BREACH".to_vec(),
+                    3 => b"ESCORT".to_vec(),
+                    _ => b"UNKNOWN".to_vec(),
+                }
+            });
+            out.push(b"\n".to_vec());
+            out.push(b"ROUND COUNT:".to_vec());
+            out.push(g.rules[1].to_string().into_bytes());
+            out.push(b"\n".to_vec());
+            out.push(b"ROUND TIME:".to_vec());
+            out.push(g.rules[2].to_string().into_bytes());
+            out.push(b"\n".to_vec());
+            if g.m_28[2] & 1 != 0 {
+                out.push(b"FRIENDLY FIRE".to_vec());
+                out.push(b"\n".to_vec());
+            }
+            if g.m_28[2] & 2 != 0 {
+                out.push(b"RESPAWN".to_vec());
+                out.push(b"\n".to_vec());
+            }
+            if g.rules[5] != 0 {
+                match g.rules[5] {
+                    1 => out.push(b"PISTOLS ONLY".to_vec()),
+                    2 => out.push(b"SHOTGUNS ONLY".to_vec()),
+                    3 => out.push(b"SNIPERS ONLY".to_vec()),
+                    _ => {}
+                }
+                out.push(b"\n".to_vec());
+            }
+            let r = z.valve_create(b"game_info_rank_restrictions", 2);
+            z.set_valve(r, g.rules[7] as i32);
+        } else {
+            z.set_valve(avail, 0);
+            out.push(b"UNAVAILABLE".to_vec());
+        }
+        self.set_list(z, b"GAME_INFO_DETAILS", array(out.iter().map(|x| string(x)).collect()), UIVL_TEMPORARY);
+    }
+
+    /// (lane n8) `cbLANGameInfo`: the game heard into the room (found by name, else added), checked,
+    /// its info taken; the list shown again.
+    pub(crate) fn lan_game_info(&mut self, z: &mut Zanim, info: &net::app::LanGameInfo) {
+        if !self.lan.lobby {
+            return;
+        }
+        let g = net_game::RoomGame::from_info(info);
+        match self.lan.games.iter_mut().find(|x| x.0.name == g.name) {
+            Some(x) => *x = (g, false),
+            None => self.lan.games.push((g, false)),
+        }
+        self.update_game_list(z);
+    }
+
+    /// (lane n8) `UpdateGameListDisplay`: the room's games that pass the filters, a row each -- the
+    /// name, players, the most, spectators, the most, the speed, open, `m_3c`, the types allowed.
+    fn update_game_list(&mut self, z: &mut Zanim) {
+        if self.lan.games.len() > 1 {
+            z.refused.get_or_insert("SortGames over two games (GameLess)".into());
+        }
+        let f = self.lan.filters;
+        let mut rows = vec![];
+        for (g, _) in &self.lan.games {
+            let (flags, ty, speed, m_3c, lock) = (g.m_28[6], g.m_28[2], g.m_28[4], g.m_28[5], g.m_28[7]);
+            // GamePassesFilters
+            if f[0] != 0 {
+                z.refused.get_or_insert("the game list's type filter".into());
+            }
+            let pass = (flags == -1 || f[3] == 2 || !(flags & 1 != 0 && f[3] == 0 || flags & 1 == 0 && f[3] == 1))
+                && g.players >= f[1]
+                && speed <= f[2]
+                && (f[4] == 2 || (f[4] == 1) == (ty & 1 != 0))
+                && (f[5] == 2 || !(f[5] == 0 && lock != 3 || lock == 3));
+            if flags == -1 || !pass {
+                continue;
+            }
+            let mut spec = g.spectators().min(g.players);
+            let max = (g.max_players - g.max_spectators()).min(16);
+            let players = (g.players - spec).min(max);
+            spec = spec.min(g.max_spectators());
+            let mut row = vec![string(&g.name), int(players), int(max), int(spec), int(g.max_spectators())];
+            row.push(int(if g.players == 0 {
+                0
+            } else if speed < 300 {
+                1
+            } else if speed < 600 {
+                2
+            } else {
+                3
+            }));
+            row.push(int(if flags & 1 != 0 { 0 } else { 1 }));
+            row.push(int(if m_3c != 0 { 0 } else { 1 }));
+            for t in 1..=4 {
+                if g.allows_type(t) {
+                    row.push(int(t as i32));
+                }
+            }
+            rows.push(array(row));
+        }
+        self.set_list(z, b"GAMELISTVAR", array(rows), UIVL_TEMPORARY);
+    }
+}
+
 /// A check box's ONCHECK (`m_action0`) or ONUNCHECK (`m_action1`): its ANIMATION and ARGUMENT.
 fn check_action(m: &crate::menu::Menu, o: usize, tag: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let raw = m.objs[o].obj.as_ref()?.raw.as_ref()?;
@@ -840,9 +1173,30 @@ impl crate::fe::Scene {
     /// `*Add(name, 0, longevity)` set to an rdr (`Set(&rdr)`), its watchers told.
     pub(crate) fn set_list(&mut self, z: &mut Zanim, name: &[u8], v: Value, longevity: u8) {
         let i = self.uivars.add_ci(name, None, longevity);
+        // (lane n8) CUIVariable::Set: an equal value (zrdr_equal) changes nothing, no watcher told
+        if let UiValue::Rdr(old) = &self.uivars.vars[i].1
+            && zrdr_equal(old, &v)
+        {
+            return;
+        }
         self.uivars.vars[i].1 = UiValue::Rdr(v);
         let n = self.uivars.vars[i].0.clone();
         self.var_changed(z, &n);
+    }
+}
+
+/// (lane n8) `zrdr_equal`: the same type and value -- an array equal only when it has items, as many,
+/// each equal (two empty arrays are not).
+pub fn zrdr_equal(a: &Value, b: &Value) -> bool {
+    if a.ty != b.ty {
+        return false;
+    }
+    match (&a.data, &b.data) {
+        (Data::Word(x), Data::Word(y)) if a.ty == rdr::REAL => f32::from_bits(*x) == f32::from_bits(*y),
+        (Data::Word(x), Data::Word(y)) => x == y,
+        (Data::Str(x), Data::Str(y)) => x == y,
+        (Data::Array(x), Data::Array(y)) => !x.is_empty() && x.len() == y.len() && x.iter().zip(y).all(|(p, q)| zrdr_equal(p, q)),
+        _ => false,
     }
 }
 
