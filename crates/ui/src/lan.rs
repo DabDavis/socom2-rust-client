@@ -559,3 +559,194 @@ impl UiVars {
         self.vars[i].1 = UiValue::Str(s.to_vec());
     }
 }
+
+/// (lane n7) `CMultiMissionList` as `Read` leaves it from missionlist.rdr's first item: each mission's
+/// NAME, NUMBER, VERSION and MULTIPLAYER, in order.
+#[derive(Clone, Debug, Default)]
+pub struct MissionList(pub Vec<(Vec<u8>, i32, i32, bool)>);
+
+impl MissionList {
+    pub fn read(rdr: Option<&Value>) -> MissionList {
+        let Some(list) = rdr.and_then(|r| r.item(0)) else { return MissionList::default() };
+        MissionList(
+            list.items()
+                .iter()
+                .map(|m| {
+                    let name = rdr::find_string(m, b"NAME").flatten().unwrap_or(b"").to_vec();
+                    let (mut id, mut v) = ([0i32], [0i32]);
+                    rdr::find_int(m, b"NUMBER", &mut id);
+                    rdr::find_int(m, b"VERSION", &mut v);
+                    (name, id[0], v[0], rdr::findtag(m, b"MULTIPLAYER").is_some())
+                })
+                .collect(),
+        )
+    }
+
+    /// `IsNewestVersion`: `Find(name)` -- the first of the highest VERSION -- answers it.
+    fn newest(&self, i: usize) -> bool {
+        let name = &self.0[i].0;
+        let mut best: Option<usize> = None;
+        for (k, m) in self.0.iter().enumerate() {
+            if &m.0 == name && best.is_none_or(|b| m.2 > self.0[b].2) {
+                best = Some(k);
+            }
+        }
+        best == Some(i)
+    }
+
+    /// `GetNext(id, multi)`: the next newest mission of the kind after the one of that id, round from
+    /// the end; the first such when none has the id. Its NUMBER.
+    pub fn get_next(&self, id: i32, multi: bool) -> Option<i32> {
+        let ok = |i: usize| self.0[i].3 == multi && self.newest(i);
+        let n = self.0.len();
+        match self.0.iter().position(|m| m.1 == id && m.3 == multi) {
+            Some(at) => {
+                let from = if at + 1 == n { 0 } else { at + 1 };
+                (from..n).chain(0..at).find(|&i| ok(i)).map(|i| self.0[i].1)
+            }
+            None => (0..n).find(|&i| ok(i)).map(|i| self.0[i].1),
+        }
+    }
+
+    /// `UISetMPMissionSeq` over a playlist's ids (the rows' first items): 254 the medley (29 of
+    /// GetNext's in turn, from 254), 255 a random one (refused: GetRandom's draw), else the id; `twice`
+    /// (CreateClanAffiliation 4) each one twice. `None` where the game's walk is refused.
+    pub fn sequence(&self, playlist: &[i32], twice: bool) -> Option<[u8; 32]> {
+        let mut seq = [0u8; 32];
+        let mut n = 0;
+        for &id in playlist {
+            if n >= 29 {
+                break;
+            }
+            match id {
+                254 => {
+                    let mut x = id;
+                    n = 0;
+                    while n < 29 {
+                        x = self.get_next(x, true)?;
+                        seq[n] = x as u8;
+                        n += 1;
+                        if twice {
+                            seq[n] = x as u8;
+                            n += 1;
+                        }
+                    }
+                    seq[n] = 0;
+                    break;
+                }
+                255 => return None,
+                _ => {
+                    seq[n] = id as u8;
+                    n += 1;
+                    if twice {
+                        seq[n] = id as u8;
+                        n += 1;
+                    }
+                    seq[n] = 0;
+                }
+            }
+        }
+        Some(seq)
+    }
+}
+
+/// (lane n7) What `CZLANLobby::GetGameInfo` reads that the menus do not hold: the network's.
+#[derive(Clone, Debug, Default)]
+pub struct InfoIn {
+    /// `zNetGetValidGameClientCount()`.
+    pub players: u16,
+    /// The net game's `m_mp_major_game_state` (`data_00437CE8->m_113`): 1 (the menus) gives lock 1.
+    pub major_state: u8,
+    /// `data_00441458` (the rules' side byte).
+    pub side: u8,
+    /// `theLobby.m_MissionSequence` (SetMPMissionSeq's).
+    pub missions: [u8; 32],
+    /// The request's two words (`func_0030CA80`: `m_1c`, `m_28[3]`).
+    pub request: (i32, i32),
+}
+
+/// `CZLANLobby::CreateGame` then `GetGameInfo` then `func_0030CA80`'s two words: the info a host
+/// answers with, from the menus' valves (`valve(name)`: `None` none such), its UI variables
+/// (`var(name)`: a string's text) and the mission's database (`mpNN`). `m_name`'s 64 bytes are
+/// CopyField's -- the bytes past the name's NUL are the UI variables' string pool (CSTable's
+/// neighbours), not modelled: zero here.
+pub fn game_info(valve: &dyn Fn(&[u8]) -> Option<i32>, var: &dyn Fn(&[u8]) -> Option<Vec<u8>>, database: &[u8], x: &InfoIn) -> net::app::LanGameInfo {
+    let v = |n: &[u8]| valve(n).unwrap_or(0);
+    let name = var(b"GAMENAMEVAR").unwrap_or(b"testgame".to_vec());
+    let password = if v(b"PasswordValve") != 0 { var(b"PlayerGamePassword").unwrap_or_default() } else { vec![] };
+    let mut max = valve(b"MaxPlayersValve").unwrap_or(8);
+    let spec = v(b"MaxSpectatorsValve");
+    let spec_password = if spec != 0 {
+        max += spec;
+        var(b"SpectatorGamePassword").unwrap_or_default()
+    } else {
+        vec![]
+    };
+    // func_002EF9F0: respawns 2, friendly fire 1
+    let ty = (if v(b"mp_allow_respawn") != 0 { 2 } else { 0 }) | (if v(b"mp_friendly_fire") != 0 { 1 } else { 0 });
+    let flags = (if password.is_empty() { 0 } else { 1 }) | (if spec_password.is_empty() { 0 } else { 4 });
+    let mission = if database.len() > 2 { atoi(&database[2..]) } else { 0 };
+    let lock = if v(b"mp_locked_game") != 0 {
+        3
+    } else if x.major_state == 1 {
+        1
+    } else {
+        2
+    };
+    // func_002F7C40: the rules
+    let mut rules = [0u8; 256];
+    rules[0] = b'D';
+    rules[1] = v(b"mp_max_rounds") as u8;
+    rules[2] = ((v(b"mp_max_round_time") as u32 & 0xFFFF) / 60) as u8;
+    rules[3] = x.side;
+    rules[4] = spec as u8;
+    rules[5] = v(b"EQlimit") as u8;
+    rules[6] = v(b"mp_game_sort_order") as u8;
+    rules[7] = v(b"mp_rank_restrictions") as u8;
+    rules[8..40].copy_from_slice(&x.missions);
+    let mut desc = [0u8; 64];
+    for (d, s) in desc.iter_mut().zip(name.iter().take(63)) {
+        *d = *s;
+    }
+    let mut m_28 = [0i32; 8];
+    m_28[0] = mission;
+    m_28[2] = ty;
+    m_28[3] = x.request.1;
+    m_28[6] = flags;
+    m_28[7] = lock;
+    net::app::LanGameInfo {
+        name: net::wire::Str([0; 21]),
+        pad15: net::wire::Pad([0; 3]),
+        m_18: 0,
+        m_1c: x.request.0,
+        m_20: x.players as i16,
+        m_22: 2,
+        m_24: (max & 0xFFFF) as i16,
+        pad26: net::wire::Pad([0; 2]),
+        m_28,
+        m_48: 2,
+        desc: net::wire::Str(desc),
+        text: net::wire::Str(rules),
+        m_18c: 0,
+        pad18d: net::wire::Pad([0; 3]),
+    }
+}
+
+fn atoi(s: &[u8]) -> i32 {
+    let mut n = 0i32;
+    for &c in s.iter().take_while(|c| c.is_ascii_digit()) {
+        n = n * 10 + (c - b'0') as i32;
+    }
+    n
+}
+
+/// (lane n7) `SendGameSignalMessage(to, a, b, c, arg)`'s packet (fts_remote.cpp:2089; the session
+/// master's): the signal, the side, the reason, the argument, `data_004412D8`, the net game's `m_111`,
+/// and the database (`GetDatabase()`, strcpy'd into its 5 bytes -- "mpNN" and the NUL).
+pub fn game_signal(database: &[u8], a: u8, b: u8, c: u8, arg: i32, flag: u8, game_type: u8) -> net::app::GameSignal {
+    let mut m_0 = [0u8; 5];
+    for (d, s) in m_0.iter_mut().zip(database.iter().take(4)) {
+        *d = *s;
+    }
+    net::app::GameSignal { m_0, pad5: net::wire::Pad([0; 3]), m_8: arg, m_c: a, m_d: b, m_e: c, m_f: flag, m_10: game_type, pad11: net::wire::Pad([0; 3]) }
+}

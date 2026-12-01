@@ -27,6 +27,8 @@ pub struct Report {
     pub deploy: Option<bool>,
     pub refused: Option<String>,
     pub text: String,
+    /// (lane n7) What the front end handed the network, by frame.
+    pub sent: Vec<(usize, crate::lan::LanSend)>,
 }
 
 /// The replay: `fe` fresh (`Frontend::from_disc`), `frames` the record, `screen` the screen its
@@ -77,6 +79,7 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
     let mut slots: BTreeMap<String, String> = BTreeMap::new();
     let (mut var_frames, mut var_same, mut var_diff) = (0, 0, None);
     let mut deploy = None;
+    let mut sent = vec![];
     for f in &frames[..k] {
         take_vars(&f.uivars, &mut slots, &mut port_vars);
     }
@@ -129,6 +132,7 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
                 var_diff = Some((i, bad));
             }
         }
+        sent.extend(std::mem::take(&mut fe.s.lan.sent).into_iter().map(|x| (i, x)));
         let mine = std::mem::take(fe.z.trace.as_mut().unwrap());
         let port: &[String] = if i == k { &f.cmds[f.after_screen..] } else { &f.cmds };
         let after = snap(&fe);
@@ -253,6 +257,7 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
         deploy: deploy_ok,
         refused: fe.z.refused.clone(),
         text: out,
+        sent,
     })
 }
 

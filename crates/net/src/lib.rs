@@ -18,6 +18,7 @@
 pub mod app;
 pub mod crypt;
 pub mod dme;
+pub mod lobby;
 pub mod p2p;
 pub mod record;
 pub mod recv;
