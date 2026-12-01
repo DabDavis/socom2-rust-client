@@ -373,6 +373,19 @@ that cannot fail will lie).
     The joiner's 7803 sends the ClientUpdate+persona and the blather's second full update as TWO datagrams though
     they would fit one: the model (lengths 0) joins them -- why they are apart is not settled (the census hides a
     queue's gate read in `rt_time_elapsed_msecs`; no queue site shows at 7801 or 7803).
+  - (lane n18) **RT's `nMaxPacket` is 512, not 1438**: DME's `func_00616C98` opens rt_p2p with `field_08 = 512`, which
+    becomes rt_udp's `nMaxPacket` (rt_udp.c:373's 1438 is only the default for 0) -- that settles 7803 (144 + 498). No
+    datagram of the records is longer than 525 bytes. With 1438 the Sender's object pass joined the calls' datagram and
+    hid that it was queued BEHIND the update's acks (the host's 7800): a join can mask an ordering bug.
+  - (lane n18) **The census's tNow is NetUpdate's second local read -- unless DME reads the clock between L1 and tNow**:
+    the master's NewClient (`func_0061FE18`) sends three pings at rt_p2p's poll, each `NetSendMessage` then `nSent`'s
+    local read (the host's 7795: n 7, the census 15 us early). `ui::netclock::record_tnow` skips them.
+  - (lane n18) **`zNetSendApplicationMessage(.., now=false)` only queues** (CZNetwork's `m_message_list`): `zNetUpdate`
+    hands the list to DME at its START, before NetUpdate's L1 -- the host's 7505 sends before L1.
+  - (lane n18) **DME's 3 s round timer (`data_00651184`) moves at every round while the world is joined, pings or not**,
+    and JoinAccept's reset leaves it in the old clock. The host's starts inside NetHostPeerToPeer's own DME updates
+    (no `time net` line: field 5728's two `[clock] update`s): from the next timed update it is one round late. A
+    request's own time field is the round's time (a blocking wait's updates print no `time net`).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
