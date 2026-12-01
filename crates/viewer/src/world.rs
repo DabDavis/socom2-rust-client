@@ -300,10 +300,12 @@ impl Scene {
                 let me = &mut *self;
                 let mut pre_ai = |i: Option<usize>, f: &mut client::mzfree::Free, maps: Option<&sim::aimap::AiMaps>, r: &mut client::particles::Rand| {
                     let (_, d0) = *s0.get_or_insert((r.state, r.draws));
-                    if let Some((p, _)) = cur.take()
-                        && let Some(e) = ends.get_mut(p)
-                    {
-                        *e = r.draws - d0;
+                    if let Some((p, _)) = cur.take() {
+                        // (lane ai5) AI p's body's PreTick half, its picks before the next AI's sensing
+                        me.body_turn(p, f, r);
+                        if let Some(e) = ends.get_mut(p) {
+                            *e = r.draws - d0;
+                        }
                     }
                     let Some(i) = i else { return };
                     me.sense_pass(crate::follow::SensePart::Ai(i), f, maps, r, clock0);

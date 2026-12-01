@@ -455,6 +455,14 @@ impl Play {
         }
     }
 
+    /// (lane ai5) The walk stopped this body's controller after its PreTick took the throttles (`Scene::walk_stopped`):
+    /// the parked tick's footfalls go without them (`Input::ai_stopped`).
+    pub fn stop_parked(&mut self) {
+        if let Some(p) = self.parked_pre.as_mut() {
+            p.0.ai_stopped = true;
+        }
+    }
+
     /// (lane pplayer18) A tick parked after the player's PreTick ([`Play::split_pre`]) finished, once the passes before
     /// entity_tick ran (the walk): the Tick on the controllers' switch as the walk left it (`ctrl_switch`: a film's
     /// SetEnabled), `collide` at CollidePlayers, the tick's end. Whether a tick was parked.

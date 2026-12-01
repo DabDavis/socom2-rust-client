@@ -155,6 +155,10 @@ struct Scene {
     /// (lane loop2) CCoreState::Tick's `hide`: the camera's entity (the player) taken out of RenderWorld while the
     /// camera is in first person (`m_camera_mode == 3`) -- the world child to hide, set by each play frame.
     hide_child: Option<usize>,
+    /// (lane ai5) the AI SEALs' world children whose nodes their controllers hold off (`Ctl::node_active`: the suspended
+    /// state's Tick, CAiSSuspended flag 1 -- a film's SetAiEnabled(false) -- and `Ctl::entity_on`: SetSleeping), set by
+    /// each play frame and taken out of RenderWorld
+    hide_off: Vec<usize>,
     /// Lane pworld5: the `--mission` AI SEALs' bodies computed with no record (`aibody.rs`).
     ai_bodies: Option<aibody::Bodies>,
     /// Lane combat: `--play`'s shots at the mission's SEALs (`combat.rs`).
@@ -296,6 +300,7 @@ impl Scene {
             mz: None,
             replay: None,
             hide_child: None,
+            hide_off: vec![],
             ai_bodies: None,
             combat: None,
             followers: Vec::new(),
@@ -713,6 +718,26 @@ impl Scene {
             Some(a) => n.set_flags(if a { f | gamez::node::F_ACTIVE } else { f }),
         }
         Some(was)
+    }
+
+    /// (lane ai5) The AI SEALs' nodes their controllers hold off (`hide_off`) out of RenderWorld (`back` None: off,
+    /// giving each one's old flag; Some: put back).
+    fn hide_ai_nodes(&mut self, back: Option<Vec<bool>>) -> Vec<bool> {
+        let Some(w) = self.world.as_mut() else { return vec![] };
+        let mut was = vec![];
+        for (k, &i) in self.hide_off.iter().enumerate() {
+            let Some(n) = w.tree.children.get_mut(i) else {
+                was.push(false);
+                continue;
+            };
+            was.push(n.flags() & gamez::node::F_ACTIVE != 0);
+            let f = n.flags() & !gamez::node::F_ACTIVE;
+            match &back {
+                None => n.set_flags(f),
+                Some(b) => n.set_flags(if b.get(k).copied().unwrap_or(false) { f | gamez::node::F_ACTIVE } else { f }),
+            }
+        }
+        was
     }
 
     /// (lane pplayer13) `Combat::land` and its effects (moved from before the AI's frame: an AI victim reacted in the
@@ -1493,6 +1518,22 @@ impl Scene {
             m.ps.rand.state = client::tick::lcg_jump(m.ps.rand.state, n);
             m.ps.rand.draws += n;
         }
+        // (lane ai5) the player's menu state as RenderWorld reads it -- CHUD::Tick (below: CleanupCamera's menu state back)
+        // comes after RenderWorld in CCoreState::Tick
+        let menu_at_render = p.player.gate.menustate;
+        // (lane ai5) CAiSSuspended::Tick's node->SetActive(false) (flag 1, a film's SetAiEnabled(false)) and SetSleeping's:
+        // those SEALs out of RenderWorld until their controllers put the node back (OnSignal(1) at CleanupCamera: CHUD::Tick, after RenderWorld, so taken here before it) --
+        // corpseC's nearest teammate not drawn before frame 34's render (the record's `[sn] D`), its blink clock held
+        let hide_off = match self.mz.as_ref().and_then(|m| m.free.as_ref()) {
+            Some(f) => f
+                .ctls
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.as_ref().is_some_and(|c| !(c.node_active && c.entity_on)))
+                .filter_map(|(j, _)| f.seals.get(j).and_then(|s| s.child).or_else(|| self.followers.iter().find(|x| x.idx == j).map(|x| x.play.child)))
+                .collect(),
+            None => vec![],
+        };
         // (lane pplayer18) CHUD::Tick after the frame's scheduler: the film's HudTick (CZHudMissionCams: the cross's skip,
         // CleanupCamera) on this frame's cross, so the next frame's PreTick reads what it left (`Mission::film_hud_tick`;
         // before lane pplayer18 it ran inside the next walk)
@@ -1569,8 +1610,11 @@ impl Scene {
             return client::camera::Fly::looking(eye, [c[0], c[1] + 10.0, c[2]]).matrix();
         }
         // (lane loop2) CCoreState::Tick's `hide = appCamera->m_camera_mode == 3`: the followed entity (the player's
-        // body) out of this frame's RenderWorld; the control's `[0x221] == 5` arm not read (said)
-        self.hide_child = p.cam.as_ref().filter(|c| c.0.mode == 3).map(|_| p.child);
+        // body) out of this frame's RenderWorld; (lane ai5) or the player's controller's m_menustate (0x221) 5, a film's
+        // (stateFullScreenMapAnim: PlayCamera to CleanupCamera, the HUD's tick after the render) -- corpseC's player not
+        // drawn to frame 33's render with the tether camera already up at 31 (the record's `[sn] D` rend 1 from 35)
+        self.hide_child = (p.cam.as_ref().is_some_and(|c| c.0.mode == 3) || menu_at_render == 5).then_some(p.child);
+        self.hide_off = hide_off;
         // (lane aibody3) AB_CAM=NAME: a camera on the census SEAL of that name (its driven body's place), from the
         // player's side -- AB_CAM_UP above the player, looking at the SEAL's chest
         if let Ok(name) = std::env::var("AB_CAM") {
@@ -1805,8 +1849,10 @@ impl Scene {
         // (lane hud) `--play`'s computed HUD: RenderWorld, the HUD, the swap (on this thread)
         if let Some(leaves) = self.hud_leaves.take() {
             let was = self.hide_camera_entity(None);
+            let off = self.hide_ai_nodes(None);
             let t0 = std::time::Instant::now();
             let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions);
+            self.hide_ai_nodes(Some(off));
             client::pipeline::ptimes::add_named("render_world (+wait_gs)", t0);
             if was.is_some() {
                 self.hide_camera_entity(was);

@@ -4,6 +4,22 @@
 
 use crate::Scene;
 
+/// (lane ai5) The parts of the scene a body's frame set-up writes ([`BodyCx`]), borrowed field by field: the world, the
+/// mission and the followers stay free to borrow beside it.
+macro_rules! body_cx {
+    ($s:expr) => {
+        BodyCx {
+            ab: &mut $s.ab,
+            tlive: $s.tlive.as_mut(),
+            enemy_drive: &mut $s.enemy_drive,
+            blink_made: &$s.blink_made,
+            combat: $s.combat.as_ref(),
+            tick_dt: $s.replay_dt.then_some($s.sn4_dt),
+            asleep_dt: if $s.replay_dt { $s.sn4_dt } else { 1.0 / 60.0 },
+        }
+    };
+}
+
 pub(crate) struct Follower {
     /// its place in the walk's census (`Free::seals`)
     pub idx: usize,
@@ -17,6 +33,8 @@ pub(crate) struct Follower {
     pub enemy: bool,
     /// (lane aibody6) its anim sets shared with its controller's func_0057D710 plan (`sim::aitask::TakePlan`)
     pub take_sets: Option<std::sync::Arc<gamez::animset::AnimSets>>,
+    /// (lane ai5) its PreTick half ran this frame at its AI's turn (`Scene::body_turn`)
+    pub pre_turn: bool,
 }
 
 /// (lane aibody) What an enemy's controller hands its body for a frame (CSealCtrlAi::Tick's output, lane ai15's):
@@ -825,7 +843,7 @@ impl Scene {
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }
-                    self.followers.push(Follower { idx, name: nm, play, refused: None, script_m78: None, enemy, take_sets: None });
+                    self.followers.push(Follower { idx, name: nm, play, refused: None, script_m78: None, enemy, take_sets: None, pre_turn: false });
                 }
                 Err(e) => eprintln!("[ai9] {nm}: its follower body refused: {e}"),
             }
@@ -1071,106 +1089,24 @@ impl Scene {
         let scan_sleep = sleep.clone();
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let steps: std::collections::HashMap<usize, Option<bool>> = self.followers.iter().map(|x| (x.idx, self.lod_steps(x.idx))).collect();
-        let mut drive = std::mem::take(&mut self.enemy_drive);
         // (lane aiframe1) the outs this frame's walk dropped after the controllers' PreTick (`Scene::walk_stopped`)
         let stopped = std::mem::take(&mut self.walk_stopped);
-        // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
-        // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
-        let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
+        // (lane ai5) the effects each controller left for its body (`drain_fx`): its StateTick's were taken at its AI's turn
+        // (`Scene::body_turn`, before its body's PreTick half); what is left here is the walk's (after every PreTick)
+        let mut fxs: std::collections::HashMap<usize, BodyFx> = Default::default();
         // (lane ai4) the takes CSealCtrlAi::Tick's band asked: drawn and taken in the body's Tick, after its ScanTick
         let mut tick_takes: std::collections::HashMap<usize, Vec<i32>> = Default::default();
-        let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, Option<i32>)>> = Default::default();
-        let mut sprays: std::collections::HashMap<usize, f32> = Default::default();
-        let mut teleports: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
-        let mut reload_fx: std::collections::HashMap<usize, Vec<Option<u32>>> = Default::default();
-        let mut orders: std::collections::HashMap<usize, Vec<(Option<i32>, u8, u32, i32, i32)>> = Default::default();
-        // (lane aibody19) ai::ANIMATE's pushes and top reads the walk made this frame, for each body's frame after its PreTick
-        // (lane aibody20) and ai::SETANIMSET's named binds (func_0058C4B0: the set found on the body's own sets), in order
-        let mut walk_anims: std::collections::HashMap<usize, Vec<Result<(i32, u8), (Vec<u8>, bool)>>> = Default::default();
         let mut top_reads = self.mz.as_mut().and_then(|m| m.free.as_mut()).map(|f| std::mem::take(&mut f.follow.top_reads)).unwrap_or_default();
         // (lane aibody15) the AI anim word's constants (data_0064FE50, the bands) and the game clock (theMission's m_timer)
         let hk = sim::hold::Consts::new(&self.ovl.zsealetc);
         let clock = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0.0, |f| f.follow.clock);
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
-            for (j, c) in f.ctls.iter_mut().enumerate() {
-                let Some(c) = c.as_mut() else { continue };
-                c.effects.retain(|e| match e {
-                    sim::aitask::Effect::TakeWeapon(w, d) => {
-                        takes.entry(j).or_default().push((*w, d.clone()));
-                        false
+            for j in 0..f.ctls.len() {
+                if let Some((bf, tt)) = drain_fx(f, j, false) {
+                    if !tt.is_empty() {
+                        tick_takes.insert(j, tt);
                     }
-                    sim::aitask::Effect::TickTake(w) => {
-                        tick_takes.entry(j).or_default().push(*w);
-                        false
-                    }
-                    // (lane aibody6) ai::STANCE's Begin: DoSetStance's m_desiredState and SetDesiredStance's m_desiredStance
-                    // (forced, the timer infinite); its End: SetDesiredStance(2, 0, true) -- the peek none
-                    sim::aitask::Effect::BodyStance { state, peek } => {
-                        stances.entry(j).or_default().push((*state, Some(*peek)));
-                        false
-                    }
-                    // (lane ai24) the pursuit's SetStance: the state alone
-                    sim::aitask::Effect::BodyState(st) => {
-                        stances.entry(j).or_default().push((Some(*st), None));
-                        false
-                    }
-                    sim::aitask::Effect::Spray(t) => {
-                        sprays.insert(j, *t);
-                        false
-                    }
-                    sim::aitask::Effect::StanceEnd => {
-                        stances.entry(j).or_default().push((None, Some(2)));
-                        false
-                    }
-                    // (lane aibody9) CAiSSuspended::OnSignal(1)'s TeleportTo(&m_matrix) on the body
-                    sim::aitask::Effect::Teleport(m) => {
-                        teleports.insert(j, *m);
-                        false
-                    }
-                    // (lane aibody12) CAiSReload's SetWeaponState(2) and CZKit::Reload on the body
-                    sim::aitask::Effect::WeaponState(ws) => {
-                        reload_fx.entry(j).or_default().push(Some(*ws));
-                        false
-                    }
-                    sim::aitask::Effect::KitReload => {
-                        reload_fx.entry(j).or_default().push(None);
-                        false
-                    }
-                    // (lane aibody15) func_00571010 past its band test: func_00571150 on the body
-                    sim::aitask::Effect::OrderAnim { draw, kind, pri, band, state } => {
-                        orders.entry(j).or_default().push((*draw, *kind, *pri, *band, *state));
-                        false
-                    }
-                    // (a CQB anim or one of unknown kind refused its controller in the walk)
-                    sim::aitask::Effect::PlayAnim { anim, cqb, stance } => {
-                        if *cqb == Some(false) && f.follow.walk_ok.contains(&j) {
-                            walk_anims.entry(j).or_default().push(Ok((*anim, *stance)));
-                        }
-                        false
-                    }
-                    // (lane aibody20) CTSetAnimSet::Tick's func_0058C4B0 on the body, in the walk's slot
-                    sim::aitask::Effect::AnimSet { set: Some(n), keep } => {
-                        walk_anims.entry(j).or_default().push(Err((n.clone(), *keep)));
-                        false
-                    }
-                    // (lane aibody25) CAiSScript::OnSignal(2)/(3)'s own binds (m_530 with the set kept aside; m_78 back):
-                    // an empty name in the walk's slot, `keep` true for the aside
-                    sim::aitask::Effect::ScriptSetAside => {
-                        walk_anims.entry(j).or_default().push(Err((vec![], true)));
-                        false
-                    }
-                    sim::aitask::Effect::ScriptSetBack => {
-                        walk_anims.entry(j).or_default().push(Err((vec![], false)));
-                        false
-                    }
-                    _ => true,
-                });
-            }
-            // (lane aibody10) CZSealBody::TeleportTo's func_00525200: the body's snake path's points cleared (an AI
-            // master's m_snakePath; m_snake_path, its switch, kept)
-            for j in teleports.keys() {
-                if let Some(mf) = f.follow.ai_masters.get_mut(j) {
-                    mf.snake.clear();
+                    fxs.insert(j, bf);
                 }
             }
         }
@@ -1184,369 +1120,60 @@ impl Scene {
         // finished (resume): every SEAL's entity_tick before any entity_preposttick
         let mut parked = vec![];
         // (lane ai2) entity_pre_tick (1.0) runs every SEAL's CZSealBody::PreTick -- its controller's PreTick, then the
-        // body's stance and pushes (PickVariant's draws) -- before any entity_tick (4.6): each follower's PreTick half
-        // here, its picks drawn where the walk's ai_tick seated its controller's PreTick (`Mission::ai_slots`: past its
-        // sensing share and state draws, after the earlier followers' picks); then every Tick half in turn (the scan at
-        // its head), the stream past the AIs' and the bodies' PreTicks. No slots (no AI tick this frame): as before.
+        // body's stance and pushes (PickVariant's draws) -- before any entity_tick (4.6). (lane ai5) Each body's PreTick
+        // half runs at its AI's turn in the walk's ai_tick (`Scene::body_turn`), its picks on the stream there; then
+        // every Tick half in turn (the scan at its head). No slots (no AI tick this frame): as before.
         let slots = self.mz.as_mut().and_then(|m| m.ai_slots.take());
-        let mut picks_acc = 0u64;
         let mut pre_parked: Vec<usize> = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
-            // (lane aibody12) the reload's body side, in the order the state asked it
-            for fx in reload_fx.remove(&x.idx).unwrap_or_default() {
-                let cx = x.play.setup.ctx();
-                let r = match fx {
-                    Some(ws) => x.play.player.ai_set_weapon_state(ws).map(|_| ()),
-                    None => x.play.player.ai_reload(&cx).map(|b| {
-                        if b {
-                            self.ab.reloads += 1;
-                        } else {
-                            self.ab.reloads_not += 1;
-                        }
-                    }),
-                };
-                if let Err(e) = r {
-                    x.refused.get_or_insert(format!("CAiSReload's body side: {e}"));
-                }
-            }
-            // (lane aibody15) func_0056C550's hold (PreTick's end, before this frame's Tick asked anything): func_005712F0(ai,
-            // m_sound) -- the word's anim on top of the body's blends, not past its time (nor, priority bit 8, the band
-            // past its level): all four throttles 0, the ramp not run (the controller's ramp words zeroed too); not held,
-            // the word forgotten
-            let mut thr_held = false;
-            if let (Some(hk), Some(f)) = (hk.as_ref(), self.mz.as_mut().and_then(|m| m.free.as_mut()))
-                && let Some(Some(c)) = f.ctls.get_mut(x.idx)
-                && c.sound.anim != -1
-            {
-                let top = x.play.player.body.stack.top().map_or(-1, |b| b.anim_type as i32);
-                let (anim, aware) = (c.sound.anim, c.aware.decay.value);
-                if sim::hold::holds(hk, &mut c.sound, anim, top, clock, aware, false) {
-                    thr_held = true;
-                    self.ab.order_held += 1;
-                    if let Some(fo) = f.follow.followers.get_mut(&x.idx) {
-                        fo.thr = [0.0; 4];
-                    }
-                } else {
-                    c.sound.anim = -1;
-                }
-            }
-            // (lane aibody15) the order anims this frame's Tick asked (CAiSShotAt::OnSignal(0)'s func_00571010(ai,
-            // func_00609530(0), 2, 11)): func_00609530's pick (its draw the controller's, in place), then func_00571150 --
-            // the word forgotten, `Body::ai_anim` (ClearToBase and the push; its pops' weighted picks drawn here, at the
-            // body's turn, as the flinch's), made: the word set (data_0064FE50 past the clock, the band in the priority)
-            for (draw, kind, pri, band, state) in orders.remove(&x.idx).unwrap_or_default() {
-                let r = (|| -> Result<bool, String> {
-                    let hk = hk.as_ref().ok_or("data_0064FE50 / the alert bands (OVL2) not read")?;
-                    let mut d = draw;
-                    let anim = sim::hold::pick_order(&x.play.setup.types, kind as usize, &mut || d.take().unwrap_or(0))?;
-                    let mz = self.mz.as_mut().ok_or("no mission")?;
-                    let mut word = mz.free.as_ref().and_then(|f| f.ctls.get(x.idx)?.as_ref()).map(|c| c.sound).ok_or("the controller")?;
-                    let b = &mut x.play.player.body;
-                    let cx = x.play.setup.ctx();
-                    let made = sim::hold::order(hk, &mut word, anim, pri, band, clock, || {
-                        *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
-                        let dry = b.clone().ai_anim(&cx, anim, state);
-                        let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
-                        let r = dry.and_then(|_| {
-                            let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
-                            *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
-                            b.ai_anim(&cx, anim, state)
-                        });
-                        *cx.draws.borrow_mut() = None;
-                        r.map_err(|e| e.to_string())
-                    })?;
-                    if let Some(Some(c)) = mz.free.as_mut().map(|f| f.ctls.get_mut(x.idx).map(|c| c.as_mut())).flatten() {
-                        c.sound = word;
-                    }
-                    eprintln!("[ab] {}: the order anim {anim} (band {band}): made {made:?}", x.name);
-                    Ok(made == Some(true))
-                })();
-                match r {
-                    Ok(true) => self.ab.orders_made += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        let e = format!("func_00571150 (the order anim): {e}");
-                        eprintln!("[ab] {}: its body refused: {e}", x.name);
-                        x.refused = Some(e);
-                    }
-                }
-            }
+            // (lane ai5) a body whose PreTick half ran at its AI's turn in the walk's ai_tick (`Scene::body_turn`): only
+            // the walk's effects here (after its PreTick: the game's order), then its Tick half below
+            let turn = std::mem::take(&mut x.pre_turn);
+            let mut bf = fxs.remove(&x.idx).unwrap_or_default();
+            bf.top = top_reads.remove(&x.idx);
+            let (held_now, sleep_now) = (held.get(x.idx).copied().unwrap_or(false), sleep.get(x.idx).copied().flatten());
+            let mut mz = self.mz.take();
+            let thr_held = match mz.as_mut().and_then(|m| m.free.as_mut().map(|f| (f, &mut m.ps.rand))) {
+                Some((f, r)) => Self::body_fx(&mut body_cx!(self), x, bf, !turn, hk.as_ref(), clock, held_now, sleep_now, f, &mut || r.next()),
+                None => false,
+            };
+            self.mz = mz;
             if x.refused.is_some() {
                 continue;
             }
-            if let Some(m) = teleports.remove(&x.idx) {
-                // (lane aibody10) CZSealBody::TeleportTo(const CMatrix *) (seal.cpp 0x546CF0) on the body's words, held
-                // to the records' pops (suspend_record: 160/160 next S lines)
-                x.play.player.teleport_to(&m);
-                self.ab.teleports += 1;
-                eprintln!("[ab10] {}: woken (the suspended state's pop): TeleportTo {:?}", x.name, &m[12..15]);
-            }
-            if let Some(ws) = takes.remove(&x.idx) {
-                // (lane aibody6) a weighted GetScript's PickVariant rand()s were drawn from the game's stream at the call
-                // (the controller's `draw_takes`, its plan this body's lookups): the picks made here from those draws, every
-                // one taken; a take not drawn (no plan) refuses a weighted pick
-                let cx = x.play.setup.ctx();
-                let r = ws.iter().try_for_each(|(w, d)| {
-                    *cx.draws.borrow_mut() = d.as_ref().map(|v| sim::machine::Draws::any(v));
-                    sim::aipose::take_weapon_kind(&mut x.play.player.body, &cx, *w)?;
-                    match cx.draws.borrow().as_ref() {
-                        Some(d) if !d.queue.is_empty() => Err("a GetScript draw the plan took that the body's lookups did not"),
-                        _ => Ok(()),
+            if turn {
+                if x.play.parked_pre.is_some() {
+                    // (lane aiframe1) the walk stopped its controller after its PreTick took the throttles
+                    if !outs.contains_key(&x.idx) && stopped.contains_key(&x.idx) {
+                        x.play.stop_parked();
                     }
-                });
-                let nd: usize = ws.iter().map(|w| w.1.as_ref().map_or(0, |v| v.len())).sum();
-                let ws: Vec<i32> = ws.iter().map(|w| w.0).collect();
-                if r.is_ok() {
-                    self.ab.weapon_draws += nd;
+                    pre_parked.push(n);
                 }
-                match r {
-                    Ok(()) => self.ab.weapon_taken += ws.len(),
-                    Err(e) => {
-                        let e = format!("func_0057D710 (ai::SETANIMSET's weapon kind {ws:?}): {e}");
-                        eprintln!("[ab] {}: its body refused: {e}", x.name);
-                        x.refused = Some(e);
-                        continue;
-                    }
-                }
-            }
-            // (lane ai24) the pursuit's SetSprayTimer on this body and its attack words
-            if let Some(t) = sprays.remove(&x.idx) {
-                let r = match self.tlive.as_mut() {
-                    Some(l) => crate::tlist::spray_timer(l, x.idx, &mut x.play, t),
-                    None => Err("SetSprayTimer: the target lists not live".into()),
-                };
-                if let Err(e) = r {
-                    eprintln!("[ab] {}: its body refused: {e}", x.name);
-                    x.refused = Some(e);
-                    continue;
-                }
-            }
-            for (st, peek) in stances.remove(&x.idx).unwrap_or_default() {
-                let b = &mut x.play.player.body;
-                if let Some(st) = st {
-                    b.desired_state = st;
-                }
-                if let Some(peek) = peek {
-                    b.desired_stance = peek;
-                }
-                self.ab.stances += 1;
-            }
-            // (lane aibody19) the walk's ANIMATE on this body: pushed in its frame after PreTick (`walk_anims_run`)
-            let mut wa = walk_anims.remove(&x.idx).unwrap_or_default();
-            let wt = top_reads.remove(&x.idx);
-            // (lane aibody25) the script's own binds on a held body (the film's SetAiEnabled pushes and pops the suspended
-            // state while PreTick returns early): BindAnimSet of the set already bound does nothing (bind_anim_set's first
-            // test) -- taken here; another set on a held body is refused below as before
-            if sleep.get(x.idx).copied().flatten() == Some(true) {
-                let cur = x.play.setup.set;
-                let set530 = x.play.player.body.set_530;
-                wa.retain(|w| match w {
-                    Err((n, aside)) if n.is_empty() => {
-                        let to = if *aside {
-                            x.script_m78 = Some(cur);
-                            set530
-                        } else {
-                            x.script_m78.take()
-                        };
-                        to != Some(cur) && to.is_some() || (*aside && to.is_none())
-                    }
-                    _ => true,
-                });
-            }
-            if !wa.is_empty() || wt.is_some() {
-                // (lane aibody25) a body held by the suspended state's PreTick arm (the film's freeze): func_00571150 pushes
-                // at the walk's call, not in the body's Tick (which returns at m_doPostTick) -- pushed now, not ticked
-                let held_now = held.get(x.idx).copied().unwrap_or(false);
-                if sleep.get(x.idx).copied().flatten() == Some(true) && !held_now {
-                    let e = "ai::ANIMATE on a sleeping body (its frame keeps dT only: the push not run)".to_string();
-                    eprintln!("[ab] {}: its body refused: {e}", x.name);
-                    x.refused = Some(e);
-                    continue;
-                }
-                let mut ops = Vec::with_capacity(wa.len());
-                for w in &wa {
-                    match w {
-                        Ok((a, st)) => {
-                            eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
-                            ops.push(sim::machine::WalkOp::Anim(*a, *st));
-                        }
-                        // (lane aibody25) the script's own binds: m_78 = m_animset, BindAnimSet(m_530); later BindAnimSet(m_78)
-                        Err((n, aside)) if n.is_empty() => {
-                            let b = &x.play.player.body;
-                            let to = if *aside {
-                                x.script_m78 = Some(x.play.setup.set);
-                                b.set_530
-                            } else if b.alive {
-                                x.script_m78.take()
-                            } else {
-                                x.script_m78 = None;
-                                None
-                            };
-                            match to {
-                                Some(set) => {
-                                    eprintln!("[ab25] {} frame {}: CAiSScript::OnSignal({}) binds set {set}", x.name, x.play.player.frames, if *aside { 2 } else { 3 });
-                                    ops.push(sim::machine::WalkOp::Bind(set, false));
-                                }
-                                None if *aside => {
-                                    x.refused.get_or_insert("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- the body's m_530 not known".into());
-                                }
-                                None => {}
-                            }
-                        }
-                        Err((n, keep)) => match x.play.setup.sets.find(n) {
-                            Some(set) => {
-                                eprintln!("[ab20] {} frame {}: ai::SETANIMSET binds {:?} (set {set}, from {}; top {:?})", x.name, x.play.player.frames, String::from_utf8_lossy(n), x.play.setup.set, x.play.player.body.stack.top().map(|t| t.anim_type));
-                                self.ab.binds += 1;
-                                ops.push(sim::machine::WalkOp::Bind(set, *keep));
-                            }
-                            // AnimSet::Find's null: func_0058C4B0 answers 0 and binds nothing
-                            None => eprintln!("[ab20] {}: ai::SETANIMSET's set {:?} not found (nothing bound)", x.name, String::from_utf8_lossy(n)),
-                        },
-                    }
-                }
-                x.play.player.body.walk_anims = ops;
-                x.play.player.body.walk_top = wt;
-                if held_now && sleep.get(x.idx).copied().flatten() == Some(true) {
-                    let cx = x.play.setup.ctx();
-                    if let Err(e) = sim::play::Player::walk_anims_run(&mut x.play.player.body, &cx) {
-                        let e = format!("ai::ANIMATE on a held body: {e}");
-                        eprintln!("[ab] {}: its body refused: {e}", x.name);
-                        x.refused = Some(e);
-                        continue;
-                    }
-                    eprintln!("[ab25] {} frame {}: the walk's ops pushed on a held body", x.name, x.play.player.frames);
-                }
-            }
-            // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
-            if sleep.get(x.idx).copied().flatten() == Some(true) {
-                x.play.player.asleep_tick(if self.replay_dt { self.sn4_dt } else { 1.0 / 60.0 });
-                self.ab.asleep += 1;
                 continue;
             }
-            // (lane aibody) UpdateLODFlags' flags on this SEAL (the player's PreTick, this frame)
-            match lod.get(&x.idx) {
-                Some(Ok(l)) => {
-                    x.play.ai_lod = Some((l.interpolate, l.lean, l.recoil));
-                    // (lane ai4) m_blink_eyes and CBlink (its first wait the making's)
-                    if x.play.player.blink.is_none()
-                        && let Some(&t) = self.blink_made.get(&x.name)
-                    {
-                        x.play.player.blink = Some(sim::pose::Blink::new(t));
-                    }
-                    if let Some(b) = x.play.player.blink.as_mut() {
-                        b.eyes = l.blink;
-                    }
-                    x.play.player.ai_steps = steps.get(&x.idx).copied().flatten();
-                }
-                Some(Err(e)) => {
-                    eprintln!("[ab] {}: its body refused: {e}", x.name);
-                    x.refused = Some(e.clone());
-                    continue;
-                }
-                None => {}
+            let pi = PreIn {
+                sleep: sleep_now,
+                lod: lod.get(&x.idx).cloned(),
+                steps: steps.get(&x.idx).copied().flatten(),
+                out: outs.get(&x.idx),
+                stopped: stopped.get(&x.idx),
+                dozing: suspended.get(x.idx).copied().unwrap_or(false),
+                fol: fol.get(&x.idx).map(|s| s.as_str()),
+                refused: refused.get(x.idx).and_then(|e| e.as_ref()),
+            };
+            if !Self::body_pre_in(&mut body_cx!(self), x, thr_held, pi) {
+                continue;
             }
-            if x.enemy {
-                // lane aigoto: an enemy ai::GOTO moved -- its controller's mode-3 (or mode-1) frame's throttles and stance
-                // (lane aiframe1) or the out the walk's StopThrottles dropped: the body's PreTick took its throttles first
-                let goto = outs.get(&x.idx).map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w)).or_else(|| stopped.get(&x.idx).map(|o| (o.thr, None, o.fudge_m, o.fudge_w)));
-                x.play.ai_stopped = !outs.contains_key(&x.idx) && stopped.contains_key(&x.idx);
-                // (lane aibody9) a dozing SEAL under the suspended state: no Tick (PreTick's early return), so its
-                // throttles stay where CAiSSuspended::OnSignal(0)'s StopThrottles(false) left them -- zero -- its stance
-                // unasked and its fudge velocities the last Tick's
-                let dozing = suspended.get(x.idx).copied().unwrap_or(false);
-                let held = x.play.ai_drive.map_or(([0.0; 3], [0.0; 3]), |d| (d.2, d.3));
-                let goto = if dozing { Some(([0.0; 4], None, held.0, held.1)) } else { goto };
-                let d = match drive.remove(&x.idx).or(goto) {
-                    Some(d) => {
-                        self.ab.driven += 1;
-                        if goto.is_some() && x.play.player.frames % 100 == 0 {
-                            eprintln!(
-                                "[ag] {} frame {}: pos {:?} thr {:?} stance {:?}{}",
-                                x.name,
-                                x.play.player.frames,
-                                x.play.player.pos,
-                                d.0,
-                                d.1,
-                                fol.get(&x.idx).map_or("", |s| s.as_str())
-                            );
-                        }
-                        // (lane aibody23) AB_TRACE=NAME[:FROM-TO]: a named body's every frame (the place, the velocity, the
-                        // ground, the throttles) -- a harness trace
-                        if let Ok(t) = std::env::var("AB_TRACE") {
-                            let mut it = t.splitn(2, ':');
-                            let nm = it.next().unwrap_or("");
-                            let (lo, hi) = it.next().and_then(|r| r.split_once('-')).map_or((0, usize::MAX), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(usize::MAX)));
-                            let fr = x.play.player.frames;
-                            if x.name == nm && fr >= lo && fr <= hi {
-                                let p = &x.play.player;
-                                eprintln!("[abt] {} {}: pos {:?} vel {:?} alt {:?} n {:?} fl {:x} thr {:?} st {:?}", x.name, fr, p.pos, p.vel_w, p.alt.pos, p.alt.norm, p.alt.flags, d.0, d.1);
-                            }
-                        }
-                        d
-                    }
-                    None => {
-                        // STAND-IN, said: CSealCtrlAi::Tick's throttles not given (lane ai15's) -- zero, an idle enemy
-                        self.ab.idle += 1;
-                        let e = self.ab.idle_by.entry(x.name.clone()).or_default();
-                        e.0 += 1;
-                        e.1 = x.play.player.frames;
-                        if let Some(Some(e)) = refused.get(x.idx) {
-                            self.ab.ctl_refused += 1;
-                            if self.ab.said.insert(x.idx) {
-                                eprintln!("[ab] {}: its controller refused ({e}): its body on zero throttles (STAND-IN)", x.name);
-                            }
-                        } else if self.ab.said.insert(x.idx) {
-                            eprintln!("[ab] {}: awake, its controller's throttles not given (CSealCtrlAi::Tick, lane ai15): zero (an idle enemy)", x.name);
-                        }
-                        ([0.0; 4], None, [0.0; 3], [0.0; 3])
-                    }
-                };
-                // (lane aibody15) the hold: the throttles 0 (the stance asked and the fudges are PostTick's and Tick's)
-                let d = if thr_held { ([0.0; 4], d.1, d.2, d.3) } else { d };
-                x.play.ai_drive = Some(d);
-                self.ab.ticked += 1;
-            } else {
-                // (lane aiframe1) a follower its walk stopped this frame (the film's SetAiEnabled(false) after PreTick said
-                // tick): the body's Tick runs on the throttles its PreTick took (cb-shoot-3: the teammates' idle advanced at
-                // frame 1, their down probe asked)
-                let (o, was_stopped) = match (outs.get(&x.idx), stopped.get(&x.idx)) {
-                    (Some(o), _) => (o, false),
-                    (None, Some(o)) => (o, true),
-                    (None, None) => {
-                        if let Some(Some(e)) = refused.get(x.idx) {
-                            eprintln!("[ai9] {}: its controller refused: {e} (the body held)", x.name);
-                            x.refused = Some(e.clone());
-                        }
-                        continue;
-                    }
-                };
-                x.play.ai_drive = Some((if thr_held { [0.0; 4] } else { o.thr }, if was_stopped { None } else { o.stance }, o.fudge_m, o.fudge_w));
-                x.play.ai_stopped = was_stopped;
-                if x.play.player.frames % 60 == 0 {
-                    eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
-                }
-            }
-            // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
-            x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
-            x.play.tick_dt = self.replay_dt.then_some(self.sn4_dt);
             // (lane ai2) CZSealBody::Tick's ctrl->Tick (CSealCtrlAi::Tick's ScanTick) at the tick's head, before the move:
             // the body's quaternion and node as the last frame left them (the record's `sc` q is the last frame's S
             // quat; run after every body's tick, SEALs 7/9/23's scans saw the turn a frame early: their draws at 38, 41, ..)
-            if let Some((s0, ends)) = slots.as_ref() {
-                // the PreTick half: its picks at its slot's end
-                let at = ends.get(x.idx).copied().unwrap_or_else(|| ends.last().copied().unwrap_or(0)) + picks_acc;
-                let p0 = client::tick::lcg_jump(*s0, at);
-                x.play.player.rand = sim::ai::Lcg(p0);
+            if slots.is_some() {
+                // (lane ai5) a body not met at an AI's turn: its PreTick half on the stream as the walk left it
+                shared_rand_in(&self.mz, &mut x.play);
                 x.play.split_pre = true;
                 x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
                 x.play.split_pre = false;
-                let mut g = sim::ai::Lcg(p0);
-                let mut k = 0u64;
-                while g.0 != x.play.player.rand.0 && k < 4096 {
-                    g.rand();
-                    k += 1;
-                }
-                picks_acc += k;
+                shared_rand_out(&mut self.mz, &x.play);
                 pre_parked.push(n);
                 continue;
             }
@@ -1563,11 +1190,7 @@ impl Scene {
             Self::after_step(&mut self.ab, x, &mut parked, n);
         }
         if slots.is_some() {
-            // the stream past every body's PreTick picks, then each Tick half in the followers' order
-            if let Some(m) = self.mz.as_mut() {
-                m.ps.rand.state = client::tick::lcg_jump(m.ps.rand.state, picks_acc);
-                m.ps.rand.draws += picks_acc;
-            }
+            // (lane ai5) every PreTick half run (at its AI's turn or above): each Tick half in the followers' order
             for &n in &pre_parked {
                 let x = &mut fl[n];
                 Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
@@ -1816,6 +1439,418 @@ impl Scene {
 
     /// The follower's frame after its tick's step (whole, or its Tick half): what it refused, the AB20 trace, a walk's
     /// bound set, a push the frame did not reach, the tick parked at CollidePlayers.
+    /// (lane ai5) Body `j`'s PreTick half at its AI's turn in the walk's ai_tick: entity_pre_tick runs each SEAL's
+    /// CZSealBody::PreTick whole -- its controller's PreTick (the sensing and StateTick just run), then the body's stance
+    /// and pushes (PickVariant's draws) -- before the next AI's. The effects its StateTick left (`drain_fx`; the band's
+    /// takes kept for its Tick), its PreTick's inputs, then the half, its picks on the stream `r` here. Its Tick half
+    /// waits for `followers_tick` (after the walk, whose effects apply between the two).
+    pub(crate) fn body_turn(&mut self, j: usize, f: &mut client::mzfree::Free, r: &mut client::particles::Rand) {
+        let Some(n) = self.followers.iter().position(|x| x.idx == j && x.refused.is_none()) else { return };
+        let Some((held, sleep, suspended)) = self.pre_sleep.clone() else { return };
+        let hk = sim::hold::Consts::new(&self.ovl.zsealetc);
+        let mut fl = std::mem::take(&mut self.followers);
+        let x = &mut fl[n];
+        x.pre_turn = true;
+        let bf = drain_fx(f, j, true).map(|(bf, _)| bf).unwrap_or_default();
+        let clock = f.follow.clock;
+        let (held_now, sleep_now) = (held.get(j).copied().unwrap_or(false), sleep.get(j).copied().flatten());
+        let thr_held = Self::body_fx(&mut body_cx!(self), x, bf, true, hk.as_ref(), clock, held_now, sleep_now, f, &mut || r.next());
+        if x.refused.is_none() {
+            let ctl_refused = f.ctls.get(j).and_then(|c| c.as_ref()).and_then(|c| c.refused.clone());
+            let pi = PreIn {
+                sleep: sleep_now,
+                lod: Some(self.lod_of(j)),
+                steps: self.lod_steps(j),
+                out: f.follow.outs.get(&j),
+                stopped: None,
+                dozing: suspended.get(j).copied().unwrap_or(false),
+                fol: None,
+                refused: ctl_refused.as_ref(),
+            };
+            if Self::body_pre_in(&mut body_cx!(self), x, thr_held, pi)
+                && let Some(w) = self.world.as_ref()
+            {
+                let pad = crate::play::Pad { down: [false; 16], raw: [0x80; 4], pressure: 0.0 };
+                x.play.player.rand = sim::ai::Lcg(r.state);
+                x.play.split_pre = true;
+                x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+                x.play.split_pre = false;
+                // the stream past its picks
+                let mut g = sim::ai::Lcg(r.state);
+                let mut k = 0u64;
+                while g.0 != x.play.player.rand.0 && k < 4096 {
+                    g.rand();
+                    k += 1;
+                }
+                r.state = x.play.player.rand.0;
+                r.draws += k;
+            }
+        }
+        self.followers = fl;
+    }
+
+    /// (lane ai5) The effects a controller left for body `x` (`bf`) applied on it, in the order they were (lanes aibody6
+    /// .. aibody25): the reloads, the hold (`hold`: func_0056C550 at its PreTick's end, once a frame), the order anims
+    /// (their draws `rnd`), a teleport, the weapon takes, the spray, the stances, the walk's anims. Whether the hold
+    /// zeroed its throttles; `x.refused` set where the body refuses.
+    #[allow(clippy::too_many_arguments)]
+    fn body_fx(
+        bc: &mut BodyCx,
+        x: &mut Follower,
+        mut bf: BodyFx,
+        hold: bool,
+        hk: Option<&sim::hold::Consts>,
+        clock: f32,
+        held_now: bool,
+        sleep_now: Option<bool>,
+        f: &mut client::mzfree::Free,
+        rnd: &mut dyn FnMut() -> i32,
+    ) -> bool {
+        // (lane aibody12) the reload's body side, in the order the state asked it
+        for fx in std::mem::take(&mut bf.reload) {
+            let cx = x.play.setup.ctx();
+            let r = match fx {
+                Some(ws) => x.play.player.ai_set_weapon_state(ws).map(|_| ()),
+                None => x.play.player.ai_reload(&cx).map(|b| {
+                    if b {
+                        bc.ab.reloads += 1;
+                    } else {
+                        bc.ab.reloads_not += 1;
+                    }
+                }),
+            };
+            if let Err(e) = r {
+                x.refused.get_or_insert(format!("CAiSReload's body side: {e}"));
+            }
+        }
+        // (lane aibody15) func_0056C550's hold (PreTick's end, before this frame's Tick asked anything): func_005712F0(ai,
+        // m_sound) -- the word's anim on top of the body's blends, not past its time (nor, priority bit 8, the band
+        // past its level): all four throttles 0, the ramp not run (the controller's ramp words zeroed too); not held,
+        // the word forgotten
+        let mut thr_held = false;
+        if let (true, Some(hk)) = (hold, hk)
+            && let Some(Some(c)) = f.ctls.get_mut(x.idx)
+            && c.sound.anim != -1
+        {
+            let top = x.play.player.body.stack.top().map_or(-1, |b| b.anim_type as i32);
+            let (anim, aware) = (c.sound.anim, c.aware.decay.value);
+            if sim::hold::holds(hk, &mut c.sound, anim, top, clock, aware, false) {
+                thr_held = true;
+                bc.ab.order_held += 1;
+                if let Some(fo) = f.follow.followers.get_mut(&x.idx) {
+                    fo.thr = [0.0; 4];
+                }
+            } else {
+                c.sound.anim = -1;
+            }
+        }
+        // (lane aibody15) the order anims this frame's Tick asked (CAiSShotAt::OnSignal(0)'s func_00571010(ai,
+        // func_00609530(0), 2, 11)): func_00609530's pick (its draw the controller's, in place), then func_00571150 --
+        // the word forgotten, `Body::ai_anim` (ClearToBase and the push; its pops' weighted picks drawn here, at the
+        // body's turn, as the flinch's), made: the word set (data_0064FE50 past the clock, the band in the priority)
+        for (draw, kind, pri, band, state) in std::mem::take(&mut bf.orders) {
+            let r = (|| -> Result<bool, String> {
+                let hk = hk.ok_or("data_0064FE50 / the alert bands (OVL2) not read")?;
+                let mut d = draw;
+                let anim = sim::hold::pick_order(&x.play.setup.types, kind as usize, &mut || d.take().unwrap_or(0))?;
+                let mut word = f.ctls.get(x.idx).and_then(|c| c.as_ref()).map(|c| c.sound).ok_or("the controller")?;
+                let b = &mut x.play.player.body;
+                let cx = x.play.setup.ctx();
+                let made = sim::hold::order(hk, &mut word, anim, pri, band, clock, || {
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    let dry = b.clone().ai_anim(&cx, anim, state);
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let r = dry.and_then(|_| {
+                        let v: Vec<i32> = (0..n).map(|_| rnd()).collect();
+                        *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                        b.ai_anim(&cx, anim, state)
+                    });
+                    *cx.draws.borrow_mut() = None;
+                    r.map_err(|e| e.to_string())
+                })?;
+                if let Some(Some(c)) = f.ctls.get_mut(x.idx).map(|c| c.as_mut()) {
+                    c.sound = word;
+                }
+                eprintln!("[ab] {}: the order anim {anim} (band {band}): made {made:?}", x.name);
+                Ok(made == Some(true))
+            })();
+            match r {
+                Ok(true) => bc.ab.orders_made += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    let e = format!("func_00571150 (the order anim): {e}");
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e);
+                }
+            }
+        }
+        if x.refused.is_some() {
+            return thr_held;
+        }
+        if let Some(m) = bf.teleport.take() {
+            // (lane aibody10) CZSealBody::TeleportTo(const CMatrix *) (seal.cpp 0x546CF0) on the body's words, held
+            // to the records' pops (suspend_record: 160/160 next S lines)
+            x.play.player.teleport_to(&m);
+            bc.ab.teleports += 1;
+            eprintln!("[ab10] {}: woken (the suspended state's pop): TeleportTo {:?}", x.name, &m[12..15]);
+        }
+        if let Some(ws) = Some(std::mem::take(&mut bf.takes)).filter(|w| !w.is_empty()) {
+            // (lane aibody6) a weighted GetScript's PickVariant rand()s were drawn from the game's stream at the call
+            // (the controller's `draw_takes`, its plan this body's lookups): the picks made here from those draws, every
+            // one taken; a take not drawn (no plan) refuses a weighted pick
+            let cx = x.play.setup.ctx();
+            let r = ws.iter().try_for_each(|(w, d)| {
+                *cx.draws.borrow_mut() = d.as_ref().map(|v| sim::machine::Draws::any(v));
+                sim::aipose::take_weapon_kind(&mut x.play.player.body, &cx, *w)?;
+                match cx.draws.borrow().as_ref() {
+                    Some(d) if !d.queue.is_empty() => Err("a GetScript draw the plan took that the body's lookups did not"),
+                    _ => Ok(()),
+                }
+            });
+            let nd: usize = ws.iter().map(|w| w.1.as_ref().map_or(0, |v| v.len())).sum();
+            let ws: Vec<i32> = ws.iter().map(|w| w.0).collect();
+            if r.is_ok() {
+                bc.ab.weapon_draws += nd;
+            }
+            match r {
+                Ok(()) => bc.ab.weapon_taken += ws.len(),
+                Err(e) => {
+                    let e = format!("func_0057D710 (ai::SETANIMSET's weapon kind {ws:?}): {e}");
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e);
+                    return thr_held;
+                }
+            }
+        }
+        // (lane ai24) the pursuit's SetSprayTimer on this body and its attack words
+        if let Some(t) = bf.spray.take() {
+            let r = match bc.tlive.as_deref_mut() {
+                Some(l) => crate::tlist::spray_timer(l, x.idx, &mut x.play, t),
+                None => Err("SetSprayTimer: the target lists not live".into()),
+            };
+            if let Err(e) = r {
+                eprintln!("[ab] {}: its body refused: {e}", x.name);
+                x.refused = Some(e);
+                return thr_held;
+            }
+        }
+        for (st, peek) in std::mem::take(&mut bf.stances) {
+            let b = &mut x.play.player.body;
+            if let Some(st) = st {
+                b.desired_state = st;
+            }
+            if let Some(peek) = peek {
+                b.desired_stance = peek;
+            }
+            bc.ab.stances += 1;
+        }
+        // (lane aibody19) the walk's ANIMATE on this body: pushed in its frame after PreTick (`walk_anims_run`)
+        let mut wa = std::mem::take(&mut bf.walk_anims);
+        let wt = bf.top;
+        // (lane aibody25) the script's own binds on a held body (the film's SetAiEnabled pushes and pops the suspended
+        // state while PreTick returns early): BindAnimSet of the set already bound does nothing (bind_anim_set's first
+        // test) -- taken here; another set on a held body is refused below as before
+        if sleep_now == Some(true) {
+            let cur = x.play.setup.set;
+            let set530 = x.play.player.body.set_530;
+            wa.retain(|w| match w {
+                Err((n, aside)) if n.is_empty() => {
+                    let to = if *aside {
+                        x.script_m78 = Some(cur);
+                        set530
+                    } else {
+                        x.script_m78.take()
+                    };
+                    to != Some(cur) && to.is_some() || (*aside && to.is_none())
+                }
+                _ => true,
+            });
+        }
+        if !wa.is_empty() || wt.is_some() {
+            // (lane aibody25) a body held by the suspended state's PreTick arm (the film's freeze): func_00571150 pushes
+            // at the walk's call, not in the body's Tick (which returns at m_doPostTick) -- pushed now, not ticked
+            
+            if sleep_now == Some(true) && !held_now {
+                let e = "ai::ANIMATE on a sleeping body (its frame keeps dT only: the push not run)".to_string();
+                eprintln!("[ab] {}: its body refused: {e}", x.name);
+                x.refused = Some(e);
+                return thr_held;
+            }
+            let mut ops = Vec::with_capacity(wa.len());
+            for w in &wa {
+                match w {
+                    Ok((a, st)) => {
+                        eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
+                        ops.push(sim::machine::WalkOp::Anim(*a, *st));
+                    }
+                    // (lane aibody25) the script's own binds: m_78 = m_animset, BindAnimSet(m_530); later BindAnimSet(m_78)
+                    Err((n, aside)) if n.is_empty() => {
+                        let b = &x.play.player.body;
+                        let to = if *aside {
+                            x.script_m78 = Some(x.play.setup.set);
+                            b.set_530
+                        } else if b.alive {
+                            x.script_m78.take()
+                        } else {
+                            x.script_m78 = None;
+                            None
+                        };
+                        match to {
+                            Some(set) => {
+                                eprintln!("[ab25] {} frame {}: CAiSScript::OnSignal({}) binds set {set}", x.name, x.play.player.frames, if *aside { 2 } else { 3 });
+                                ops.push(sim::machine::WalkOp::Bind(set, false));
+                            }
+                            None if *aside => {
+                                x.refused.get_or_insert("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- the body's m_530 not known".into());
+                            }
+                            None => {}
+                        }
+                    }
+                    Err((n, keep)) => match x.play.setup.sets.find(n) {
+                        Some(set) => {
+                            eprintln!("[ab20] {} frame {}: ai::SETANIMSET binds {:?} (set {set}, from {}; top {:?})", x.name, x.play.player.frames, String::from_utf8_lossy(n), x.play.setup.set, x.play.player.body.stack.top().map(|t| t.anim_type));
+                            bc.ab.binds += 1;
+                            ops.push(sim::machine::WalkOp::Bind(set, *keep));
+                        }
+                        // AnimSet::Find's null: func_0058C4B0 answers 0 and binds nothing
+                        None => eprintln!("[ab20] {}: ai::SETANIMSET's set {:?} not found (nothing bound)", x.name, String::from_utf8_lossy(n)),
+                    },
+                }
+            }
+            x.play.player.body.walk_anims = ops;
+            x.play.player.body.walk_top = wt;
+            if held_now && sleep_now == Some(true) {
+                let cx = x.play.setup.ctx();
+                if let Err(e) = sim::play::Player::walk_anims_run(&mut x.play.player.body, &cx) {
+                    let e = format!("ai::ANIMATE on a held body: {e}");
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e);
+                    return thr_held;
+                }
+                eprintln!("[ab25] {} frame {}: the walk's ops pushed on a held body", x.name, x.play.player.frames);
+            }
+        }
+        thr_held
+    }
+
+    /// (lane ai5) Body `x`'s PreTick inputs (`pi`): asleep (dT only: false), its LOD flags and blink, its controller's
+    /// throttles and stance. Whether its PreTick runs.
+    fn body_pre_in(bc: &mut BodyCx, x: &mut Follower, thr_held: bool, pi: PreIn) -> bool {
+        // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
+        if pi.sleep == Some(true) {
+            x.play.player.asleep_tick(bc.asleep_dt);
+            bc.ab.asleep += 1;
+            return false;
+        }
+        // (lane aibody) UpdateLODFlags' flags on this SEAL (the player's PreTick, this frame)
+        match pi.lod {
+            Some(Ok(l)) => {
+                x.play.ai_lod = Some((l.interpolate, l.lean, l.recoil));
+                // (lane ai4) m_blink_eyes and CBlink (its first wait the making's)
+                if x.play.player.blink.is_none()
+                    && let Some(&t) = bc.blink_made.get(&x.name)
+                {
+                    x.play.player.blink = Some(sim::pose::Blink::new(t));
+                }
+                if let Some(b) = x.play.player.blink.as_mut() {
+                    b.eyes = l.blink;
+                }
+                x.play.player.ai_steps = pi.steps;
+            }
+            Some(Err(e)) => {
+                eprintln!("[ab] {}: its body refused: {e}", x.name);
+                x.refused = Some(e.clone());
+                return false;
+            }
+            None => {}
+        }
+        if x.enemy {
+            // lane aigoto: an enemy ai::GOTO moved -- its controller's mode-3 (or mode-1) frame's throttles and stance
+            // (lane aiframe1) or the out the walk's StopThrottles dropped: the body's PreTick took its throttles first
+            let goto = pi.out.map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w)).or_else(|| pi.stopped.map(|o| (o.thr, None, o.fudge_m, o.fudge_w)));
+            x.play.ai_stopped = pi.out.is_none() && pi.stopped.is_some();
+            // (lane aibody9) a dozing SEAL under the suspended state: no Tick (PreTick's early return), so its
+            // throttles stay where CAiSSuspended::OnSignal(0)'s StopThrottles(false) left them -- zero -- its stance
+            // unasked and its fudge velocities the last Tick's
+            let dozing = pi.dozing;
+            let held = x.play.ai_drive.map_or(([0.0; 3], [0.0; 3]), |d| (d.2, d.3));
+            let goto = if dozing { Some(([0.0; 4], None, held.0, held.1)) } else { goto };
+            let d = match bc.enemy_drive.remove(&x.idx).or(goto) {
+                Some(d) => {
+                    bc.ab.driven += 1;
+                    if goto.is_some() && x.play.player.frames % 100 == 0 {
+                        eprintln!(
+                            "[ag] {} frame {}: pos {:?} thr {:?} stance {:?}{}",
+                            x.name,
+                            x.play.player.frames,
+                            x.play.player.pos,
+                            d.0,
+                            d.1,
+                            pi.fol.unwrap_or("")
+                        );
+                    }
+                    // (lane aibody23) AB_TRACE=NAME[:FROM-TO]: a named body's every frame (the place, the velocity, the
+                    // ground, the throttles) -- a harness trace
+                    if let Ok(t) = std::env::var("AB_TRACE") {
+                        let mut it = t.splitn(2, ':');
+                        let nm = it.next().unwrap_or("");
+                        let (lo, hi) = it.next().and_then(|r| r.split_once('-')).map_or((0, usize::MAX), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(usize::MAX)));
+                        let fr = x.play.player.frames;
+                        if x.name == nm && fr >= lo && fr <= hi {
+                            let p = &x.play.player;
+                            eprintln!("[abt] {} {}: pos {:?} vel {:?} alt {:?} n {:?} fl {:x} thr {:?} st {:?}", x.name, fr, p.pos, p.vel_w, p.alt.pos, p.alt.norm, p.alt.flags, d.0, d.1);
+                        }
+                    }
+                    d
+                }
+                None => {
+                    // STAND-IN, said: CSealCtrlAi::Tick's throttles not given (lane ai15's) -- zero, an idle enemy
+                    bc.ab.idle += 1;
+                    let e = bc.ab.idle_by.entry(x.name.clone()).or_default();
+                    e.0 += 1;
+                    e.1 = x.play.player.frames;
+                    if let Some(e) = pi.refused {
+                        bc.ab.ctl_refused += 1;
+                        if bc.ab.said.insert(x.idx) {
+                            eprintln!("[ab] {}: its controller refused ({e}): its body on zero throttles (STAND-IN)", x.name);
+                        }
+                    } else if bc.ab.said.insert(x.idx) {
+                        eprintln!("[ab] {}: awake, its controller's throttles not given (CSealCtrlAi::Tick, lane ai15): zero (an idle enemy)", x.name);
+                    }
+                    ([0.0; 4], None, [0.0; 3], [0.0; 3])
+                }
+            };
+            // (lane aibody15) the hold: the throttles 0 (the stance asked and the fudges are PostTick's and Tick's)
+            let d = if thr_held { ([0.0; 4], d.1, d.2, d.3) } else { d };
+            x.play.ai_drive = Some(d);
+            bc.ab.ticked += 1;
+        } else {
+            // (lane aiframe1) a follower its walk stopped this frame (the film's SetAiEnabled(false) after PreTick said
+            // tick): the body's Tick runs on the throttles its PreTick took (cb-shoot-3: the teammates' idle advanced at
+            // frame 1, their down probe asked)
+            let (o, was_stopped) = match (pi.out, pi.stopped) {
+                (Some(o), _) => (o, false),
+                (None, Some(o)) => (o, true),
+                (None, None) => {
+                    if let Some(e) = pi.refused {
+                        eprintln!("[ai9] {}: its controller refused: {e} (the body held)", x.name);
+                        x.refused = Some(e.clone());
+                    }
+                    return false;
+                }
+            };
+            x.play.ai_drive = Some((if thr_held { [0.0; 4] } else { o.thr }, if was_stopped { None } else { o.stance }, o.fudge_m, o.fudge_w));
+            x.play.ai_stopped = was_stopped;
+            if x.play.player.frames % 60 == 0 {
+                eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
+            }
+        }
+        // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
+        x.play.player.body.fall_health = bc.combat.and_then(|c| c.victim_health(x.idx));
+        x.play.tick_dt = bc.tick_dt;
+        true
+    }
+
     fn after_step(ab: &mut AbCounts, x: &mut Follower, parked: &mut Vec<usize>, n: usize) {
         if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
             && ab.frame_said.insert(x.idx)
@@ -2114,4 +2149,142 @@ pub(crate) fn shared_rand_out(mz: &mut Option<client::mzanim::Mission>, p: &crat
         m.ps.rand.state = p.player.rand.0;
         m.ps.rand.draws += n;
     }
+}
+
+/// (lane ai5) What a controller left for its body this frame, by kind (`drain_fx`; lanes aistate3 .. aibody25).
+#[derive(Default)]
+pub(crate) struct BodyFx {
+    /// CAiSReload's SetWeaponState(2) (Some) and CZKit::Reload (None), in order
+    pub reload: Vec<Option<u32>>,
+    /// func_00571010's order anims: (the pick's draw, kind, priority, band, state)
+    pub orders: Vec<(Option<i32>, u8, u32, i32, i32)>,
+    pub teleport: Option<[f32; 16]>,
+    /// ai::SETANIMSET's weapon takes and their draws
+    pub takes: Vec<(i32, Option<Vec<i32>>)>,
+    pub spray: Option<f32>,
+    /// (m_desiredState, m_desiredStance)
+    pub stances: Vec<(Option<i32>, Option<i32>)>,
+    /// ai::ANIMATE's pushes and ai::SETANIMSET's binds
+    pub walk_anims: Vec<Result<(i32, u8), (Vec<u8>, bool)>>,
+    /// the walk's read of the top blend
+    pub top: Option<i32>,
+}
+
+/// (lane ai5) The scene's parts a body's set-up writes (`body_cx!`).
+pub(crate) struct BodyCx<'a> {
+    pub ab: &'a mut AbCounts,
+    pub tlive: Option<&'a mut crate::tlist::Live>,
+    pub enemy_drive: &'a mut std::collections::HashMap<usize, Drive>,
+    pub blink_made: &'a std::collections::HashMap<String, f32>,
+    pub combat: Option<&'a crate::combat::Combat>,
+    /// the tick's dT (a replay's), and an asleep body's
+    pub tick_dt: Option<f32>,
+    pub asleep_dt: f32,
+}
+
+/// (lane ai5) What a body's PreTick reads of its controller's frame (`Scene::body_pre_in`).
+pub(crate) struct PreIn<'a> {
+    /// the controller's PreTick answer: asleep, dozing or held
+    pub sleep: Option<bool>,
+    pub lod: Option<Result<sim::aipose::Lod, String>>,
+    pub steps: Option<bool>,
+    /// its out, or the out the walk dropped after its PreTick
+    pub out: Option<&'a sim::followai::Out>,
+    pub stopped: Option<&'a sim::followai::Out>,
+    /// dozing under the suspended state
+    pub dozing: bool,
+    /// a follower behind an AI master (the trace's words)
+    pub fol: Option<&'a str>,
+    pub refused: Option<&'a String>,
+}
+
+/// (lane ai5) Controller `j`'s effects for its body taken off it (the rest kept); `keep_tick`: CSealCtrlAi::Tick's band
+/// takes (`TickTake`) left on it for the body's Tick, else handed back as the second.
+pub(crate) fn drain_fx(f: &mut client::mzfree::Free, j: usize, keep_tick: bool) -> Option<(BodyFx, Vec<i32>)> {
+    let walk_ok = f.follow.walk_ok.contains(&j);
+    let c = f.ctls.get_mut(j)?.as_mut()?;
+    let mut bf = BodyFx::default();
+    let mut tt = vec![];
+    c.effects.retain(|e| match e {
+        sim::aitask::Effect::TakeWeapon(w, d) => {
+            bf.takes.push((*w, d.clone()));
+            false
+        }
+        sim::aitask::Effect::TickTake(w) => {
+            if keep_tick {
+                return true;
+            }
+            tt.push(*w);
+            false
+        }
+        // (lane aibody6) ai::STANCE's Begin: DoSetStance's m_desiredState and SetDesiredStance's m_desiredStance
+        // (forced, the timer infinite); its End: SetDesiredStance(2, 0, true) -- the peek none
+        sim::aitask::Effect::BodyStance { state, peek } => {
+            bf.stances.push((*state, Some(*peek)));
+            false
+        }
+        // (lane ai24) the pursuit's SetStance: the state alone
+        sim::aitask::Effect::BodyState(st) => {
+            bf.stances.push((Some(*st), None));
+            false
+        }
+        sim::aitask::Effect::Spray(t) => {
+            bf.spray = Some(*t);
+            false
+        }
+        sim::aitask::Effect::StanceEnd => {
+            bf.stances.push((None, Some(2)));
+            false
+        }
+        // (lane aibody9) CAiSSuspended::OnSignal(1)'s TeleportTo(&m_matrix) on the body
+        sim::aitask::Effect::Teleport(m) => {
+            bf.teleport = Some(*m);
+            false
+        }
+        // (lane aibody12) CAiSReload's SetWeaponState(2) and CZKit::Reload on the body
+        sim::aitask::Effect::WeaponState(ws) => {
+            bf.reload.push(Some(*ws));
+            false
+        }
+        sim::aitask::Effect::KitReload => {
+            bf.reload.push(None);
+            false
+        }
+        // (lane aibody15) func_00571010 past its band test: func_00571150 on the body
+        sim::aitask::Effect::OrderAnim { draw, kind, pri, band, state } => {
+            bf.orders.push((*draw, *kind, *pri, *band, *state));
+            false
+        }
+        // (a CQB anim or one of unknown kind refused its controller in the walk)
+        sim::aitask::Effect::PlayAnim { anim, cqb, stance } => {
+            if *cqb == Some(false) && walk_ok {
+                bf.walk_anims.push(Ok((*anim, *stance)));
+            }
+            false
+        }
+        // (lane aibody20) CTSetAnimSet::Tick's func_0058C4B0 on the body, in the walk's slot
+        sim::aitask::Effect::AnimSet { set: Some(n), keep } => {
+            bf.walk_anims.push(Err((n.clone(), *keep)));
+            false
+        }
+        // (lane aibody25) CAiSScript::OnSignal(2)/(3)'s own binds (m_530 with the set kept aside; m_78 back):
+        // an empty name in the walk's slot, `keep` true for the aside
+        sim::aitask::Effect::ScriptSetAside => {
+            bf.walk_anims.push(Err((vec![], true)));
+            false
+        }
+        sim::aitask::Effect::ScriptSetBack => {
+            bf.walk_anims.push(Err((vec![], false)));
+            false
+        }
+        _ => true,
+    });
+    // (lane aibody10) CZSealBody::TeleportTo's func_00525200: the body's snake path's points cleared (an AI master's
+    // m_snakePath; m_snake_path, its switch, kept)
+    if bf.teleport.is_some()
+        && let Some(mf) = f.follow.ai_masters.get_mut(&j)
+    {
+        mf.snake.clear();
+    }
+    Some((bf, tt))
 }
