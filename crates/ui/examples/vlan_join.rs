@@ -14,7 +14,11 @@
 //! the seal, acks, pings, the object updates and application messages generated; what `net::send` takes (the key
 //! exchange's RNG words, DME's and rt_p2p's own records, retransmissions) the record's bytes, counted by kind. Past
 //! the front end's record (dlgLoad) the peer goes on.
-//! Usage: `vlan_join DIR RECORD [lobby|dme]` (DIR the port's PLAT_NET_LAN directory, instance 0 listening on DIR/lan.sock;
+//! (lane n11) In `dme` the joiner's DME and rt_p2p records are made by `net::client` (the tags, the ready, the
+//! connect's, the join's, the ClientStates and ClientUpdates, the full updates -- the persona's bytes the Rust front
+//! end's, `LanSend::Objects`); `dme-own` also makes the persona's field updates from the front end's bytes
+//! (`LanSend::Persona`, `Sender::own_fields`), the record's `field out` lines for it the comparison.
+//! Usage: `vlan_join DIR RECORD [lobby|dme|dme-own]` (DIR the port's PLAT_NET_LAN directory, instance 0 listening on DIR/lan.sock;
 //! RECORD instance 1's run.log, PLAT_ZANIM_TRACE=4). Prints what the port sent as `[net] F in ...` lines on stdout,
 //! a summary on stderr.
 use std::collections::{BTreeMap, VecDeque};
@@ -81,6 +85,8 @@ struct Harness {
     diff_in: Vec<String>,
     sent: usize,
     late: Vec<String>,
+    /// (lane n11) Objects the front end made and handed the send side.
+    objects: usize,
 }
 
 impl Harness {
@@ -94,39 +100,47 @@ impl Harness {
                 self.got += ds.len();
                 self.next = field + 1;
                 self.held = Some(field);
-                if let Some(mut l) = self.send.take() {
-                    // the send side's events through this field, the live datagrams its input
+                if let Some(l) = self.send.as_mut() {
+                    // the live datagrams, the send side's input (its events run when this field's answer goes out:
+                    // `run_sender`, after the frame that took them in -- the game's calls of that frame first)
                     for d in &ds {
                         let e = |a: [u8; 4], p: u16| format!("{}:{p}", ip(a));
                         l.ins.push_back(net::record::Line { field, dir: net::record::Dir::In, src: e(d.src, d.sport), dst: e(d.dst, d.dport), bytes: d.data.clone() });
                     }
-                    while l.at < l.events.len() && l.events[l.at].0.field() <= field {
-                        let (ev, t) = &l.events[l.at];
-                        l.sender.event(ev, &mut l.outs, &mut l.ins, *t);
-                        l.at += 1;
-                    }
-                    for w in std::mem::take(l.sender.wire.as_mut().unwrap()) {
-                        let mut g = Dgram::from_line(&w.line).expect("an address");
-                        g.data = w.bytes;
-                        if generated_kind(&g).is_some() {
-                            continue; // the lobby's: the front end's (below)
-                        }
-                        *l.how.entry(w.how).or_default() += 1;
-                        let f = w.line.field;
-                        if f < field {
-                            self.late.push(format!("{} datagram for field {f} made at {field}", w.how));
-                        }
-                        self.made.entry(f.max(field)).or_default().push(g);
-                    }
-                    self.send = Some(l);
                 }
                 self.live.entry(field).or_default().extend(ds);
             }
         }
     }
 
+    /// (MODE dme) The send side's events through `field`, its datagrams for that field made.
+    fn run_sender(&mut self, field: u32) {
+        if let Some(mut l) = self.send.take() {
+            while l.at < l.events.len() && l.events[l.at].0.field() <= field {
+                let (ev, t) = &l.events[l.at];
+                l.sender.event(ev, &mut l.outs, &mut l.ins, *t);
+                l.at += 1;
+            }
+            for w in std::mem::take(l.sender.wire.as_mut().unwrap()) {
+                let mut g = Dgram::from_line(&w.line).expect("an address");
+                g.data = w.bytes;
+                if generated_kind(&g).is_some() {
+                    continue; // the lobby's: the front end's (below)
+                }
+                *l.how.entry(w.how).or_default() += 1;
+                let f = w.line.field;
+                if f < field {
+                    self.late.push(format!("{} datagram for field {f} made at {field}", w.how));
+                }
+                self.made.entry(f.max(field)).or_default().push(g);
+            }
+            self.send = Some(l);
+        }
+    }
+
     fn send_held(&mut self) {
         let Some(field) = self.held.take() else { return };
+        self.run_sender(field);
         let mut mine = self.replayed.remove(&field).unwrap_or_default();
         mine.extend(self.made.remove(&field).unwrap_or_default());
         self.sent += mine.len();
@@ -217,6 +231,25 @@ impl ui::replay::Live for Harness {
             if *s == ui::lan::LanSend::Refresh {
                 self.make(a + 1, net::lobby::refresh().expect("the refresh"), [10, 0, 0, 255], "refresh");
             }
+            // (lane n11) CreateLocalPersona's objects from the Rust front end: DME sends them whole (the persona's
+            // m_c is the blather's index, DME's next free after the persona's)
+            // The blather is not handed in: its ten UI variables (MPLOCALSOP1-5, MPTAUNTMSG1-5) are a design's
+            // PERSISTENT UIVARs (RUN/UI/READERC.ZAR) the Rust front end has not loaded on this path -- its bytes stay
+            // the record's.
+            if let (ui::lan::LanSend::Objects { persona, .. }, Some(l)) = (s, self.send.as_mut()) {
+                let mut persona = persona.clone();
+                let next = l.sender.client.as_ref().map_or(0, |c| c.next_index());
+                persona[0xc..0xe].copy_from_slice(&(next + 1).to_le_bytes());
+                l.sender.objects.push((1, b"PersonaObject".to_vec(), persona, None));
+                self.objects += 1;
+            }
+            if let (ui::lan::LanSend::Persona(p), Some(l)) = (s, self.send.as_mut()) {
+                let mut p = p.clone();
+                let c = l.sender.client.as_ref();
+                let blather = c.and_then(|c| c.object(2, b"BlatherObject")).map_or(c.map_or(0, |c| c.next_index() + 1), |o| o.index);
+                p[0xc..0xe].copy_from_slice(&blather.to_le_bytes());
+                l.sender.set_object(1, b"PersonaObject", &p);
+            }
         }
     }
 }
@@ -224,7 +257,10 @@ impl ui::replay::Live for Harness {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (dir, rec) = (&a[1], &a[2]);
-    let dme = a.get(3).is_some_and(|m| m == "dme");
+    let dme = a.get(3).is_some_and(|m| m == "dme" || m == "dme-own");
+    // (lane n11) `dme-own`: the persona's field updates DME's pass over the Rust front end's bytes, not the record's
+    // `field out` lines (which become the comparison)
+    let own = a.get(3).is_some_and(|m| m == "dme-own");
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
     let frames = parse(&log);
     let (mut replayed, mut want): (BTreeMap<u32, Vec<Dgram>>, BTreeMap<u32, Vec<Dgram>>) = Default::default();
@@ -252,6 +288,7 @@ fn main() {
             .collect();
         let mut sender = net::send::Sender::new(key.clone().expect("the software key"));
         sender.wire = Some(vec![]);
+        sender.own_fields = own;
         Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new() }
     });
     let path = format!("{dir}/lan.sock");
@@ -282,6 +319,7 @@ fn main() {
         diff_in: vec![],
         sent: 0,
         late: vec![],
+        objects: 0,
     };
     let r = ui::replay::run_live(fe, &frames, "dlgIntroScreen.rdr", usize::MAX, false, key, Some(&mut h)).expect("the boot screen");
     eprintln!("vlan_join: the front end {} of {} frames held, refused {:?}", r.frames_same, r.frames, r.refused);
@@ -304,6 +342,11 @@ fn main() {
     );
     if let Some(l) = &h.send {
         eprintln!("vlan_join: the send side's datagrams by how they were come by: {:?}", l.how);
+        let r = &l.sender.report;
+        eprintln!(
+            "vlan_join: made by DME's/rt_p2p's state machines: {:?}; opaque bytes carried {}; the game's calls' instants {:?}; objects from the front end {} ({} not taken up); own objects' field updates made {}, the record's {}, equal {}",
+            r.made, r.opaque_carried, r.instants, h.objects, l.sender.objects.len(), r.own_fields.0, r.own_fields.1, r.own_fields.2
+        );
         for d in l.sender.report.divergences.iter().take(3) {
             eprintln!("  send side DIVERGED: {d}");
         }

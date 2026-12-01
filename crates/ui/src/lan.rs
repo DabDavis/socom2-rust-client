@@ -191,6 +191,8 @@ pub struct Personas {
     pub my_client: i32,
     /// (lane n9) `data_00441580`: each client's slot held ahead of its persona ([`session::pending_slot`]).
     pub pending: [u8; 24],
+    /// (lane n11) Our persona's byte 0x43 (`func_002C2D50`: UISetMenuState's -1, RemoteGameCreationCallback's).
+    pub m43: u8,
 }
 
 /// (lane n7) What the LAN front end hands the network.
@@ -217,6 +219,14 @@ pub enum LanSend {
     LocalGame(Box<session::GameObject>),
     /// (lane n9) `SendGameSignalMessage`: the session master's Game Signal to a client.
     GameSignal { to: u8, packet: net::app::GameSignal },
+    /// (lane n11) `CreateLocalPersona`'s two objects as the game has filled them when its call returns (DME sends
+    /// them whole at its next update): the persona (`PersonaData`'s 68 registered bytes, [`Scene::persona_object`])
+    /// and the blather (`func_002C2800`: MPLOCALSOP1-5 and MPTAUNTMSG1-5, 46 bytes each). The persona's `m_c` is the
+    /// blather's DME index (`func_002C2800`'s return: DME's next free index), left 0 here: the network's to fill.
+    Objects { persona: Vec<u8>, blather: Vec<u8> },
+    /// (lane n11) Our persona's bytes as `UpdateLocalPersona` leaves them ([`Scene::persona_object`], `m_c` 0): DME's
+    /// field pass reads them at its next update.
+    Persona(Vec<u8>),
 }
 
 /// The room's game as the menus read it (zNetMediusRoom.cpp's RoomGame: the info heard).
@@ -533,6 +543,8 @@ impl crate::fe::Scene {
             b"SETMENUSTATE" => {
                 // the voice chat's mode and channel (not modelled), our states MENUS and NOTREADY; the
                 // master's game in the menus, its object written (no slot held: no Game Signal)
+                // (lane n11) func_002C2D50(-1): the local persona's byte 0x43
+                self.lan.personas.m43 = 0xff;
                 self.my_major_state(z, 1);
                 self.my_minor_state(z, 1);
                 if self.lan.session_master {
@@ -860,6 +872,45 @@ impl crate::fe::Scene {
         }
         self.lan.net_game.persona_created = true;
         self.update_local_persona(z);
+        let (persona, blather) = (self.persona_object(), self.blather_object());
+        self.lan.sent.push(LanSend::Objects { persona, blather });
+    }
+
+    /// (lane n11) This client's `PersonaData` as CreateLocalPersona and UpdateLocalPersona leave it (fts_net_persona.cpp
+    /// :529-617): the team, `m_4` = `GetAccountID()` (`AccountInfo.AccountID`: the Medius login's, never made on a
+    /// LAN: 0), `m_8` = the career stats' word (`func_002F98F0`, `data_0066A750`: 0 here -- no stats are modelled), `m_c`
+    /// the blather's index (0: [`LanSend::Objects`]), the name (`sprintf "%s"`, byte 30 cleared), the clan
+    /// (`Clan_Description`, 16 bytes, byte 15 cleared), the slot, 0, the game's major and minor states, the rank
+    /// (`GetRankLevel(-1)`; 4 for the name "oop9"), 0.
+    pub fn persona_object(&self) -> Vec<u8> {
+        let p = &self.lan.personas;
+        let me = p.list.iter().find(|x| x.client == p.my_client).cloned().unwrap_or_default();
+        let mut d = vec![0u8; 0x44];
+        d[0..4].copy_from_slice(&p.team.to_le_bytes());
+        let n = me.name.len().min(30);
+        d[0xe..0xe + n].copy_from_slice(&me.name[..n]);
+        let clan = self.uivars.string(b"Clan_Description").unwrap_or(b"");
+        let c = clan.iter().position(|&b| b == 0).unwrap_or(clan.len()).min(15);
+        d[0x2e..0x2e + c].copy_from_slice(&clan[..c]);
+        d[0x3e] = p.slot;
+        d[0x40] = self.lan.net_game.my_major;
+        d[0x41] = self.lan.net_game.my_minor;
+        d[0x42] = if me.name == b"oop9" { 4 } else { me.rank };
+        d[0x43] = p.m43;
+        d
+    }
+
+    /// (lane n11) The blather object (`func_002C2800`): each of MPLOCALSOP1-5, then MPTAUNTMSG1-5 that is a string,
+    /// `strncpy`'d into 46 bytes.
+    pub fn blather_object(&self) -> Vec<u8> {
+        let mut d = vec![0u8; 460];
+        for (i, k) in ["MPLOCALSOP", "MPTAUNTMSG"].iter().flat_map(|k| (1..=5).map(move |n| format!("{k}{n}"))).enumerate() {
+            if let Some(v) = self.uivars.string(k.as_bytes()) {
+                let n = v.iter().position(|&b| b == 0).unwrap_or(v.len()).min(46);
+                d[i * 46..i * 46 + n].copy_from_slice(&v[..n]);
+            }
+        }
+        d
     }
 
     /// (lane n8) `func_002C3330(team)`: this client's team and the player_team valve.
@@ -888,6 +939,10 @@ impl crate::fe::Scene {
             x.slot = slot;
             // (lane n9) the lists rebuilt
             self.update_persona_lists(z);
+            if self.lan.net_game.persona_created {
+                let b = self.persona_object();
+                self.lan.sent.push(LanSend::Persona(b));
+            }
         }
     }
 

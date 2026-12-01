@@ -61,6 +61,9 @@ fn send_side_generated() {
             r.updates_unsent,
             r.divergences.len()
         );
+        if !r.made.is_empty() {
+            println!("  made by DME's/rt_p2p's state machines: {:?}; opaque bytes carried {}; the game's calls' instants {:?}", r.made, r.opaque_carried, r.instants);
+        }
         for d in r.divergences.iter().skip(1).take(std::env::var("NET_SHOW").ok().and_then(|s| s.parse().ok()).unwrap_or(0)) {
             println!("  NEXT {d}");
         }

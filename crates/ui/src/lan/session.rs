@@ -329,6 +329,10 @@ impl crate::fe::Scene {
                 if self.lan.net_game.cd {
                     z.refused.get_or_insert("RemoteGameCreationCallback with the game's 0xcd set".into());
                 }
+                // (lane n11) func_002C2D50(m_cd ? m_11c : -1) on our persona is NOT written here: on the quiet pair's
+                // joiner the game object comes after the persona is made, yet the persona's second full update
+                // (7804) still carries 0 at 0x43 -- the -1 first shows with UISetMenuState's (7957). Which of
+                // GetPersona(zNetGetMyGameClientIndex()), m_cd or m_11c answers that is open.
             }
             (4, Some(f)) => {
                 self.remote_game_update(z, data, f);

@@ -33,11 +33,19 @@
 //!   would give MT's state back -- the RSA key pairs draw an unknown number between them. So the key exchange's
 //!   datagrams (`func_00640940`/`func_00640B70`: which key is answered depends on the comparison of keys nobody
 //!   recorded the making of) are taken whole, and the first reliable sequence of a connection with them.
-//! - **DME's own records** (ClientState, ClientUpdate, FullUpdate, StreamAnnounce, ClientConnects, JoinAccept ...),
-//!   rt_p2p's (Info, Tag, Ready) and the unconnected datagrams (the voice library's on shared slot 1, the LAN
-//!   lobby's): made by DME's and the libraries' own state machines, whose inputs (client tables, the voice channel's
-//!   state, the lobby's game list) the record does not hold; where each goes in the ring (its sequence, what it joins)
-//!   is still the generator's.
+//! - **DME's own records on the HOST** (ClientState, ClientUpdate, FullUpdate, StreamAnnounce, ClientConnects,
+//!   JoinAccept ...), rt_p2p's Info, and the unconnected datagrams (the voice library's on shared slot 1, the LAN
+//!   lobby's): made by DME's and the libraries' own state machines, whose inputs the record does not hold; where each
+//!   goes in the ring (its sequence, what it joins) is still the generator's. (lane n11) On the JOINER (the end that
+//!   sends a connection's first key) DME's and rt_p2p's own records are MADE ([`crate::client`]): the tags, the
+//!   ready, the connect's StreamAnnounce+ClientConnects+ClientState, the join's announcement, the ClientStates and
+//!   ClientUpdates, the full updates of the objects it made. What stays the record's there: the bytes the sender
+//!   never writes (carried, [`Report::opaque_carried`]), the ClientConnects' RSA public key (the RNG's), the instants
+//!   of the game's calls (`zNetJoin`, `zNetCreateObject`, `NetSetMyClientObject`: [`Report::instants`]) and, unless
+//!   the caller hands them in ([`Sender::objects`], [`Sender::set_object`] with [`Sender::own_fields`]), the objects'
+//!   bytes. Where RT's flush cut what DME queued is the record's (`fit`: a datagram the record shows ending at one of
+//!   its records is cut there, one it shows longer takes the next queued) -- the 30 ms of RT's clock again. The
+//!   records' dispatch to DME comes after RT's reads and their acks' flush (`dispatch`).
 //! - **the object filter**: an update before the peer has had any object update is not sent to it (DME's per-object
 //!   filter, `func_0061A328`, the game's, decides; the record shows the first update the peer is sent).
 //!
@@ -52,7 +60,8 @@
 //! generated and compared.
 
 use crate::crypt::{self, KeyClass, KeyPair, RcKey};
-use crate::dme::{self, Dme, Record};
+use crate::dme::{self, Dme, FullUpdate, Record};
+use crate::p2p;
 use crate::record::{self, Dir, Event, Line};
 use crate::rt::{self, Body, Session};
 use crate::schema;
@@ -167,6 +176,9 @@ struct Queued {
     taken: usize,
     /// A flush has begun sending it: nothing more joins it.
     closed: bool,
+    /// (lane n11) Byte ranges of the payload not made here ([`crate::client::OPAQUE`]: never written by the sender;
+    /// else a part taken), filled from the record's datagram at the send.
+    holes: Vec<(std::ops::Range<usize>, &'static str)>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +198,8 @@ struct Conn {
     own: bool,
     /// The field of the last send on the connection (RT's `tLastSend`, by the field: see `enqueue`).
     last_send: Option<u32>,
+    /// (lane n11) A key datagram has come in on it (the end that sent the first key connects: the joiner).
+    key_in: bool,
 }
 
 /// What a run of one instance's record came to.
@@ -204,6 +218,15 @@ pub struct Report {
     pub updates_unsent: usize,
     /// The generated stream's departures from the record, in order (the first is the one that matters).
     pub divergences: Vec<String>,
+    /// (lane n11) Records DME's and rt_p2p's own state machines made ([`crate::client`]), by kind; bytes of them the
+    /// sender never writes, carried from the record; the game's calls whose instants the record gave (its sends: no
+    /// game-level line marks them), by call.
+    pub made: BTreeMap<&'static str, usize>,
+    pub opaque_carried: usize,
+    /// (lane n11) This client's own objects' field updates: made by DME's pass over the caller's bytes, the record's,
+    /// equal.
+    pub own_fields: (usize, usize, usize),
+    pub instants: BTreeMap<&'static str, usize>,
     /// The schedule check: fields sent, and those sent sooner than their rate allows (should be none); the least
     /// gap seen, in ms of net time, per rate.
     pub fields_sent: usize,
@@ -230,6 +253,23 @@ fn untraced(r: &Record) -> bool {
         Record::Dme(_) => true,
         Record::App(_) => false,
     }
+}
+
+/// (lane n11) What a read hands up to rt_p2p and DME (their dispatch: [`Sender::dispatch`]).
+enum Up {
+    KeyAcked,
+    P2p(p2p::Msg),
+    Dme(u8, Record),
+}
+
+/// (lane n11) The kinds a joiner's [`crate::client::Client`] makes.
+fn made_here(r: &Record) -> bool {
+    matches!(
+        r,
+        Record::Dme(
+            Dme::ClientState(_) | Dme::StateReply(_) | Dme::ClientUpdate(_) | Dme::ClientConnects(_) | Dme::StreamAnnounce(_) | Dme::FullUpdate(_)
+        )
+    )
 }
 
 /// The seal RT puts on a payload (`func_006400A8`): none on an empty one; the key exchange's under the title's
@@ -283,6 +323,25 @@ pub struct Sender {
     pub wire: Option<Vec<Wire>>,
     /// The bytes the last send generated (a divergence's own, for [`Wire`]).
     last_gen: Option<Vec<u8>>,
+    /// (lane n11) The joiner's DME client and rt_p2p table, made when this console connects (it sends a
+    /// connection's first key): its own records made rather than taken. `None` on the host (taken there).
+    pub client: Option<crate::client::Client>,
+    /// (lane n11) Objects the game made, handed in by the caller before their first send (class, name, bytes, the
+    /// net time of the call -- `None`: the last update's): the record's taken otherwise ([`crate::client::GAME_DATA`],
+    /// the call's net time the full update's).
+    pub objects: Vec<(u8, Vec<u8>, Vec<u8>, Option<i32>)>,
+    /// (lane n11) The peer's DME client index (its ClientConnects').
+    peer_client: u8,
+    /// (lane n11) The record's next sends (the game's objects made at one call, when they are the record's).
+    ahead: Vec<Line>,
+    /// (lane n11) The caller keeps this client's objects' bytes ([`Sender::set_object`]): their field updates are DME's
+    /// pass over them (`func_0061A488`), the record's `field out` lines for them the comparison.
+    pub own_fields: bool,
+    own_passed: bool,
+    own_made: Vec<(u16, u8, u8, Vec<u8>)>,
+    own_want: Vec<(u16, u8, u8, Vec<u8>)>,
+    /// (lane n11) What the records read in this update made, queued when the reads are done.
+    pending: Vec<(String, Vec<Up>)>,
 }
 
 /// (lane n10) One datagram this console sends, as the generator has it: the record's line (its field, addresses), the
@@ -298,7 +357,7 @@ pub struct Wire {
 impl Sender {
     pub fn new(sw: KeyPair) -> Self {
         let rec = Session::new(sw.clone());
-        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None }
+        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_passed: false, own_made: Vec::new(), own_want: Vec::new() }
     }
 
     fn key(&self, peer: &str) -> Option<RcKey> {
@@ -315,9 +374,21 @@ impl Sender {
 
     /// `func_0063E928`: a payload of type `ty` (DME's class turned RT's) to the connection's ring.
     fn enqueue(&mut self, peer: &str, ty: u8, payload: Vec<u8>, taken: usize) {
+        self.enqueue_holes(peer, ty, payload, taken, Vec::new());
+    }
+
+    /// (lane n11) The records DME's and rt_p2p's own state machines made ([`crate::client`]), queued in order.
+    fn enqueue_gen(&mut self, peer: &str, outs: Vec<crate::client::Out>) {
+        for o in outs {
+            *self.report.made.entry(o.what).or_default() += 1;
+            self.enqueue_holes(peer, o.ty, o.payload, 0, o.holes);
+        }
+    }
+
+    fn enqueue_holes(&mut self, peer: &str, ty: u8, payload: Vec<u8>, taken: usize, holes: Vec<(std::ops::Range<usize>, &'static str)>) {
         let field = self.field;
         let Some(c) = self.conns.get_mut(peer) else { return };
-        Self::place(c, ty, payload, taken);
+        Self::place(c, ty, payload, taken, holes);
         // func_0063E928 ends in the flush (func_006400A8), which sends at once when more than 30 ms of RT's clock
         // have passed since the connection's last send, or a bit-1 datagram waits: everything queued goes, and a
         // payload queued after it starts a datagram of its own. RT's clock is not recorded: 30 ms is read as two
@@ -331,7 +402,7 @@ impl Sender {
         }
     }
 
-    fn place(c: &mut Conn, ty: u8, payload: Vec<u8>, taken: usize) {
+    fn place(c: &mut Conn, ty: u8, payload: Vec<u8>, taken: usize, holes: Vec<(std::ops::Range<usize>, &'static str)>) {
         if ty & 1 == 0 {
             let mut found: Option<usize> = None;
             for (i, q) in c.ring.iter().enumerate() {
@@ -346,6 +417,8 @@ impl Sender {
                 }
             }
             if let Some(i) = found {
+                let at = c.ring[i].payload.len();
+                c.ring[i].holes.extend(holes.into_iter().map(|(r, w)| (r.start + at..r.end + at, w)));
                 c.ring[i].payload.extend_from_slice(&payload);
                 c.ring[i].taken += taken;
                 return;
@@ -363,7 +436,7 @@ impl Sender {
         } else {
             0
         };
-        c.ring.push(Queued { ty: ty | 0x40, shared: 0, seq, payload, sent: 0, last: Vec::new(), taken, closed: false });
+        c.ring.push(Queued { ty: ty | 0x40, shared: 0, seq, payload, sent: 0, last: Vec::new(), taken, closed: false, holes });
     }
 
     fn app_flush(&mut self) {
@@ -387,8 +460,13 @@ impl Sender {
     pub fn event(&mut self, e: &Event, outs: &mut VecDeque<Line>, ins: &mut VecDeque<Line>, next_time: Option<u32>) {
         let next_time = next_time.unwrap_or(self.last_time);
         self.field = e.field();
+        if matches!(e, Event::TimeNet { .. } | Event::FieldOut { .. } | Event::MsgOut { .. }) {
+            self.dispatch();
+        }
         match e {
             Event::TimeNet { time, .. } => {
+                self.own_pass(*time);
+                self.own_check(e.field());
                 self.last_time = *time;
                 self.in_update = false;
             }
@@ -402,6 +480,13 @@ impl Sender {
             }
             Event::FieldOut { index, class, n, pairs, .. } => {
                 self.update_starts();
+                // (lane n11) an object of this client's whose bytes the caller keeps: the record's line is the
+                // comparison, the update DME's own pass over the caller's bytes
+                self.own_pass(next_time);
+                if self.own_fields && self.client.as_ref().is_some_and(|c| c.objects.iter().any(|o| o.index == *index && !o.taken)) {
+                    self.own_want.push((*index, *class, *n, pairs.clone()));
+                    return;
+                }
                 self.report.updates += 1;
                 let mut rec = vec![0, 3, *class, *n];
                 rec.extend_from_slice(&index.to_le_bytes());
@@ -427,6 +512,7 @@ impl Sender {
                             last: Vec::new(),
                             taken: 0,
                             closed: false,
+                            holes: Vec::new(),
                         });
                         sent = true;
                     }
@@ -455,6 +541,7 @@ impl Sender {
                 if l.bytes.len() != *n || !l.dst.starts_with(dst.as_str()) {
                     self.report.divergences.push(format!("field {field}: the send ({dst}, {n}) is not the next out line"));
                 }
+                self.ahead = outs.iter().take(24).cloned().collect();
                 self.send(&l, next_time);
             }
             Event::Datagram(_) => {}
@@ -471,8 +558,10 @@ impl Sender {
         if c.id == 0 {
             c.id = d.id;
         }
+        let mut made = Vec::new();
         match &d.body {
             Body::Key(k) => {
+                c.key_in = true;
                 // func_00640940: the key compared with the one held (func_0062FDD8): equal, acknowledged; greater,
                 // taken, acknowledged and answered with it; smaller (or none held yet), answered with the one held.
                 // The answer rewrites the key datagram still in the ring (func_00640B70), else queues a new one.
@@ -485,7 +574,7 @@ impl Sender {
                 let ack = |c: &mut Conn| {
                     let mut a = vec![d.flags];
                     a.extend_from_slice(&d.seq.to_le_bytes());
-                    c.ring.push(Queued { ty: 0x20, shared: 0, seq: 0, payload: a, sent: 0, last: Vec::new(), taken: 0, closed: false });
+                    c.ring.push(Queued { ty: 0x20, shared: 0, seq: 0, payload: a, sent: 0, last: Vec::new(), taken: 0, closed: false, holes: Vec::new() });
                 };
                 match ord {
                     std::cmp::Ordering::Equal => ack(c),
@@ -503,17 +592,30 @@ impl Sender {
             }
             Body::Ack { flags, seq, .. } => {
                 if let Some(i) = c.ring.iter().position(|q| q.sent > 0 && (q.ty | 0x80) == *flags && q.seq == *seq) {
-                    c.ring.remove(i);
+                    let q = c.ring.remove(i);
+                    // (lane n11) the key acked: rt_p2p's connection up (func_00641308 -> state 11 -> 12, event 4)
+                    if q.shared & 0x80 != 0 && self.client.is_some() {
+                        made.push(Up::KeyAcked);
+                    }
                 }
             }
             _ => {
                 if d.flags & 0x40 != 0 && d.flags & 4 != 0 {
                     let mut ack = vec![d.flags];
                     ack.extend_from_slice(&d.seq.to_le_bytes());
-                    c.ring.push(Queued { ty: 0x20, shared: 0, seq: 0, payload: ack, sent: 0, last: Vec::new(), taken: 0, closed: false });
+                    c.ring.push(Queued { ty: 0x20, shared: 0, seq: 0, payload: ack, sent: 0, last: Vec::new(), taken: 0, closed: false, holes: Vec::new() });
+                }
+                if let (Body::P2p(m), true) = (&d.body, self.client.is_some()) {
+                    made.push(Up::P2p(m.clone()));
                 }
                 if let Body::Dme(recs) = &d.body {
                     for r in recs {
+                        if let Record::Dme(Dme::ClientConnects(cc)) = r {
+                            self.peer_client = cc.client;
+                        }
+                        if self.client.is_some() {
+                            made.push(Up::Dme(self.peer_client, r.clone()));
+                        }
                         if let Record::Dme(Dme::JoinAccept(j)) = r {
                             self.last_time = j.time as u32; // NetResetTime: the session's clock
                         }
@@ -527,6 +629,31 @@ impl Sender {
                     }
                 }
             }
+        }
+        // the records go up to DME (rt_p2p's poll, func_0063A5C0) after RT's reads and flush: what they make is
+        // queued after the reads' acks have gone (see `dispatch`)
+        if !made.is_empty() {
+            self.pending.push((peer, made));
+        }
+    }
+
+    /// (lane n11) What the records read made, queued: when RT's flush after the reads has sent everything queued
+    /// before them (a send finding the ring empty), or at the update's next step (its object updates, its end). The
+    /// record places DME's dispatch both ways -- inside zNetJoin's wait the JoinAccept's records go out in the same
+    /// burst as the read's ack, in a frame's update a ClientUpdate read waits for the next update's send -- and this
+    /// rule takes both.
+    fn dispatch(&mut self) {
+        for (peer, ups) in std::mem::take(&mut self.pending) {
+            let Some(cl) = self.client.as_mut() else { return };
+            let mut outs = Vec::new();
+            for u in ups {
+                outs.extend(match u {
+                    Up::KeyAcked => cl.key_acked(),
+                    Up::P2p(m) => cl.p2p(&m),
+                    Up::Dme(from, r) => cl.record(from, &r),
+                });
+            }
+            self.enqueue_gen(&peer, outs);
         }
     }
 
@@ -542,7 +669,7 @@ impl Sender {
         if let Some(n) = c.seq_rel.as_mut() {
             *n = n.wrapping_add(1);
         }
-        c.ring.push(Queued { ty: 0x44, shared: 0x80, seq, payload: k.to_vec(), sent: 0, last: Vec::new(), taken: 0, closed: false });
+        c.ring.push(Queued { ty: 0x44, shared: 0x80, seq, payload: k.to_vec(), sent: 0, last: Vec::new(), taken: 0, closed: false, holes: Vec::new() });
     }
 
     /// The first datagram of the ring not yet sent (the held updates aside).
@@ -639,8 +766,18 @@ impl Sender {
             if c.seq_rel.is_none() {
                 c.seq_rel = Some(d.seq.wrapping_add(1));
             }
+            // (lane n11) the end that sends a connection's first key connects: the joiner, whose DME and rt_p2p
+            // records are made here from now on
+            if !c.key_in && self.client.is_none() {
+                let (ip, port) = l.src.split_once(':').unwrap_or((&l.src, "0"));
+                let mut a = [0u8; 4];
+                for (x, p) in a.iter_mut().zip(ip.split('.')) {
+                    *x = p.parse().unwrap_or(0);
+                }
+                self.client = Some(crate::client::Client::new(a, port.parse().unwrap_or(0)));
+            }
             c.ring.retain(|q| !(q.shared & 0x80 != 0 && q.payload.len() == 64));
-            c.ring.push(Queued { ty: d.flags & 0x7F, shared: d.shared, seq: d.seq, payload: k.to_vec(), sent: 1, last: l.bytes.clone(), taken: 1, closed: true });
+            c.ring.push(Queued { ty: d.flags & 0x7F, shared: d.shared, seq: d.seq, payload: k.to_vec(), sent: 1, last: l.bytes.clone(), taken: 1, closed: true, holes: Vec::new() });
             self.report.take("key exchange (RNG)");
             return;
         }
@@ -653,16 +790,25 @@ impl Sender {
             self.report.take("retransmission (RT's timer)");
             return;
         }
+        // (lane n11) the game's calls the record's send shows (zNetJoin, zNetCreateObject, NetSetMyClientObject),
+        // and DME's object pass
+        if Self::next_unsent(&self.conns[&peer]).is_none() {
+            self.dispatch();
+        }
+        self.game_calls(&peer, &d, next_time);
+        let c = &self.conns[&peer];
         let mut cand = Self::next_unsent(c);
         // DME's own records (and rt_p2p's), pings: queued where the record shows them
         if let Some(fix) = self.untraced(&peer, &d, cand, next_time) {
             cand = Some(fix);
         }
-        let c = &self.conns[&peer];
         let Some(i) = cand else {
             self.report.divergences.push(format!("field {}: the record sends {kind}, the ring is empty", l.field));
             return;
         };
+        let rp = Session::payload(&d).unwrap_or_default();
+        let part = self.fit(&peer, i, &rp);
+        let c = &self.conns[&peer];
         let q = &c.ring[i];
         let g = self.emit(&peer, q).unwrap_or_default();
         self.last_gen = Some(g.clone());
@@ -686,11 +832,13 @@ impl Sender {
             q.payload = Session::payload(&d).unwrap_or_default();
             q.ty = d.flags & 0x7F;
             q.seq = d.seq;
-        } else if q.taken == 0 {
+        } else if q.taken != 0 {
+            self.report.take("DME's or rt_p2p's own records");
+        } else if let Some(why) = part {
+            self.report.take(why);
+        } else {
             self.report.derived += 1;
             self.report.by_kind.get_mut(&kind).unwrap().1 += 1;
-        } else {
-            self.report.take("DME's or rt_p2p's own records");
         }
         let c = self.conns.get_mut(&peer).unwrap();
         let q = &mut c.ring[i];
@@ -700,6 +848,221 @@ impl Sender {
         } else {
             c.ring.remove(i);
         }
+    }
+
+    /// (lane n11) The game's bytes of one of this client's objects now (by class and name: `PersonaObject` ...).
+    pub fn set_object(&mut self, class: u8, name: &[u8], data: &[u8]) {
+        for o in self.objects.iter_mut().filter(|o| o.0 == class && o.1 == name && o.2.len() == data.len()) {
+            o.2 = data.to_vec();
+        }
+        if let Some(cl) = self.client.as_mut()
+            && let Some(i) = cl.object(class, name).map(|o| o.index)
+        {
+            cl.set_data(i, data);
+        }
+    }
+
+    /// (lane n11) DME's field pass over this client's objects the caller keeps, once an update (`func_0061BA10`'s
+    /// walk in index order, `func_0061A6D8` each), at `CurrentNetTime` `now`.
+    fn own_pass(&mut self, now: u32) {
+        if !self.own_fields || self.own_passed {
+            return;
+        }
+        let Some(cl) = self.client.as_mut() else { return };
+        if !cl.joined {
+            return;
+        }
+        self.own_passed = true;
+        let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken).map(|o| o.index).collect();
+        let mut recs = vec![];
+        for i in idx {
+            if let Some((class, n, pairs)) = cl.field_pass(i, now) {
+                recs.push((i, class, n, pairs));
+            }
+        }
+        let peers: Vec<String> = self.conns.keys().cloned().collect();
+        for (index, class, n, pairs) in recs {
+            let mut rec = vec![0, 3, class, n];
+            rec.extend_from_slice(&index.to_le_bytes());
+            rec.extend_from_slice(&pairs);
+            let mc = update_class(class, &pairs).unwrap_or(0);
+            for p in &peers {
+                self.enqueue(p, rt_type(mc), rec.clone(), 0);
+            }
+            *self.report.made.entry("FieldUpdate (own object)").or_default() += 1;
+            self.own_made.push((index, class, n, pairs));
+        }
+    }
+
+    /// (lane n11) The update's end: the field updates made against the record's lines for them.
+    fn own_check(&mut self, field: u32) {
+        self.own_passed = false;
+        let (made, want) = (std::mem::take(&mut self.own_made), std::mem::take(&mut self.own_want));
+        self.report.own_fields.0 += made.len();
+        self.report.own_fields.1 += want.len();
+        if made == want {
+            self.report.own_fields.2 += made.len();
+        } else {
+            self.report.divergences.push(format!("field {field}: own objects' field updates made {made:02x?}, the record's {want:02x?}"));
+        }
+    }
+
+    /// (lane n11) The candidate against the record's payload `rp`: a datagram the record shows ending at one of its
+    /// records is cut there (RT's flush instant, the record's: the rest a datagram of its own, a reliable one taking
+    /// the next sequence), then its holes filled from the record's bytes. Answers the first part taken, if any.
+    fn fit(&mut self, peer: &str, i: usize, rp: &[u8]) -> Option<&'static str> {
+        let c = self.conns.get_mut(peer)?;
+        // a datagram the record shows longer: the flush did not run between (RT's clock, the record's) -- the next
+        // queued datagrams of its type join it, a reliable one giving its sequence back
+        while c.ring[i].payload.len() < rp.len() && c.ring[i].ty & 0x20 == 0 {
+            let Some(j) = (i + 1..c.ring.len()).find(|&j| c.ring[j].sent == 0 && c.ring[j].ty != 0xFF && c.ring[j].ty & 0x20 == 0) else { break };
+            let (a, b) = (&c.ring[i], &c.ring[j]);
+            if b.ty & 7 != a.ty & 7 || a.payload.len() + b.payload.len() > MAX_PACKET || b.taken != 0 {
+                break;
+            }
+            let b = c.ring.remove(j);
+            let at = c.ring[i].payload.len();
+            c.ring[i].holes.extend(b.holes.into_iter().map(|(r, w)| (r.start + at..r.end + at, w)));
+            c.ring[i].payload.extend_from_slice(&b.payload);
+            if b.ty & 4 != 0 {
+                for r in c.ring.iter_mut().filter(|r| r.sent == 0 && r.ty & 4 != 0 && r.ty != 0xFF && r.seq.wrapping_sub(b.seq) as i32 > 0) {
+                    r.seq = r.seq.wrapping_sub(1);
+                }
+                if let Some(s) = c.seq_rel.as_mut() {
+                    *s = s.wrapping_sub(1);
+                }
+            }
+        }
+        let q = &c.ring[i];
+        if q.holes.is_empty() && q.payload.len() <= rp.len() {
+            return None;
+        }
+        if q.payload.len() > rp.len() && q.ty & 0x20 == 0 {
+            // a DME payload cut at a record boundary
+            let n = dme::parse(rp).map(|r| r.len()).unwrap_or(0);
+            let mine = dme::parse(&q.payload).unwrap_or_default();
+            if n > 0 && n < mine.len() {
+                let mut head = Vec::new();
+                dme::write(&mine[..n], &mut head).ok()?;
+                if head.len() == rp.len() {
+                    let cut = head.len();
+                    let q = &mut c.ring[i];
+                    let rest = q.payload.split_off(cut);
+                    let (h0, h1): (Vec<_>, Vec<_>) = q.holes.drain(..).partition(|(r, _)| r.end <= cut);
+                    q.holes = h0;
+                    let h1 = h1.into_iter().map(|(r, w)| (r.start - cut..r.end - cut, w)).collect();
+                    let (ty, seq) = (q.ty, q.seq);
+                    let mut nseq = 0;
+                    if ty & 4 != 0 {
+                        nseq = seq.wrapping_add(1);
+                        for r in c.ring.iter_mut().filter(|r| r.sent == 0 && r.ty & 4 != 0 && r.ty != 0xFF && r.seq != seq) {
+                            r.seq = r.seq.wrapping_add(1);
+                        }
+                        if let Some(s) = c.seq_rel.as_mut() {
+                            *s = s.wrapping_add(1);
+                        }
+                    }
+                    c.ring.insert(i + 1, Queued { ty, shared: 0, seq: nseq, payload: rest, sent: 0, last: Vec::new(), taken: 0, closed: false, holes: h1 });
+                }
+            }
+        }
+        let q = &mut c.ring[i];
+        if q.payload.len() != rp.len() {
+            return None;
+        }
+        let mut part = None;
+        for (r, why) in &q.holes {
+            q.payload[r.clone()].copy_from_slice(&rp[r.clone()]);
+            if *why == crate::client::OPAQUE {
+                self.report.opaque_carried += r.len();
+            } else {
+                part.get_or_insert(*why);
+            }
+        }
+        part
+    }
+
+    /// (lane n11) What the record's send shows of the game's calls on a joiner -- no game-level line marks them, so
+    /// their instants are the record's: `zNetJoin` (its announcement, while this client is in state 2), an object
+    /// this client made (`zNetCreateObject`: its bytes the caller's [`Sender::objects`], else the record's),
+    /// `NetSetMyClientObject` (a ClientUpdate naming a made object); then DME's object pass (`func_0061BA10`) when the
+    /// datagram carries this client's full updates.
+    fn game_calls(&mut self, peer: &str, d: &rt::Datagram, now: u32) {
+        if self.client.is_none() {
+            return;
+        }
+        let Body::Dme(recs) = &d.body else { return };
+        // the record's next datagrams: an object made at the same net time as one shown here was made by the same
+        // game call (CreateLocalPersona makes the persona and the blather)
+        let mut later: Vec<FullUpdate> = Vec::new();
+        if recs.iter().any(|r| matches!(r, Record::Dme(Dme::FullUpdate(_)))) {
+            let mut s = self.rec.clone();
+            for l in &self.ahead {
+                if l.peer() != peer {
+                    continue;
+                }
+                if let Ok(x) = s.decode(peer, &l.bytes)
+                    && let Body::Dme(rs) = &x.body
+                {
+                    later.extend(rs.iter().filter_map(|r| if let Record::Dme(Dme::FullUpdate(u)) = r { Some(u.clone()) } else { None }));
+                }
+            }
+        }
+        let cl = self.client.as_mut().unwrap();
+        let me = cl.me;
+        let mut made = Vec::new();
+        let mut full = false;
+        for r in recs {
+            match r {
+                Record::Dme(Dme::StateReply(_)) if cl.state == 2 => {
+                    // zNetJoin's parameters: m_NetObjectCount 100, m_DataStreamCount 0 (znet.h:124-125)
+                    made.extend(cl.net_join(100, 0));
+                    *self.report.instants.entry("zNetJoin").or_default() += 1;
+                }
+                Record::Dme(Dme::FullUpdate(u)) if Some(u.head.creator) == me => {
+                    full = true;
+                    let same = later.iter().filter(|x| x.head.creator == u.head.creator && x.head.x0c == u.head.x0c);
+                    for u in std::iter::once(u).chain(same) {
+                        if cl.objects.iter().any(|o| o.index == u.head.index) {
+                            continue;
+                        }
+                        let name: Vec<u8> = u.head.name.0.iter().copied().take_while(|&b| b != 0).collect();
+                        // the call's net time: the caller's with its bytes, else the record's (its instant the record's)
+                        let (data, taken, at) = match self.objects.iter().position(|o| o.0 == u.head.class && o.1 == name) {
+                            Some(k) => {
+                                let o = self.objects.remove(k);
+                                (o.2, false, o.3.unwrap_or(self.last_time as i32))
+                            }
+                            None => (u.data.clone(), true, u.head.x0c),
+                        };
+                        cl.create(u.head.class, &name, data, at, taken);
+                        *self.report.instants.entry("zNetCreateObject").or_default() += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for r in recs {
+            if let Record::Dme(Dme::ClientUpdate(u)) = r
+                && Some(u.client) == me
+                && u.w[0] < 4096
+                && u.w[0] != 0
+                && cl.objects.iter().any(|o| o.index == u.w[0])
+                && !made.iter().any(|o: &crate::client::Out| o.what == "ClientUpdate")
+                && cl.my_object() != u.w[0]
+            {
+                made.extend(cl.set_my_object(u.w[0]));
+                *self.report.instants.entry("NetSetMyClientObject").or_default() += 1;
+            }
+        }
+        let pass = if full && cl.pass_due() { cl.object_pass(now) } else { Vec::new() };
+        // the game's calls came before this update's reads: queued ahead of the acks those reads queued
+        let c = self.conns.get_mut(peer).unwrap();
+        let k = c.ring.iter().rposition(|q| !(q.ty == 0x20 && q.sent == 0)).map_or(0, |k| k + 1);
+        let acks = c.ring.split_off(k);
+        self.enqueue_gen(peer, made);
+        self.conns.get_mut(peer).unwrap().ring.extend(acks);
+        self.enqueue_gen(peer, pass);
     }
 
     /// Held updates (made before the peer's first): those before the first this datagram carries are dropped (the
@@ -769,7 +1132,7 @@ impl Sender {
             } else {
                 0
             };
-            c.ring.push(Queued { ty: ty | 0x40, shared: 0, seq, payload: q.payload, sent: 0, last: Vec::new(), taken: 0, closed: false });
+            c.ring.push(Queued { ty: ty | 0x40, shared: 0, seq, payload: q.payload, sent: 0, last: Vec::new(), taken: 0, closed: false, holes: Vec::new() });
         }
     }
 
@@ -777,8 +1140,11 @@ impl Sender {
     /// went: before the candidate, taking its reliable sequence) or a ping (made: the time and slot by
     /// `func_0061BEE8`/`func_0061E300`). Answers the ring index to send.
     fn untraced(&mut self, peer: &str, d: &rt::Datagram, cand: Option<usize>, next_time: u32) -> Option<usize> {
+        let made = self.client.is_some();
+        let untraced = |r: &Record| untraced(r) && !(made && made_here(r));
         let recs: Vec<Record> = match &d.body {
             Body::Dme(r) => r.clone(),
+            Body::P2p(p2p::Msg::Tag { .. } | p2p::Msg::Ready) if made => return None,
             Body::P2p(m) => {
                 // rt_p2p's own message: taken whole
                 let mut p = Vec::new();
@@ -795,7 +1161,7 @@ impl Sender {
             if c.ring[i].payload.len() < Session::payload(d).map(|p| p.len()).unwrap_or(0)
                 && recs.len() > mine.len()
                 && recs[..mine.len()] == mine[..]
-                && recs[mine.len()..].iter().all(untraced)
+                && recs[mine.len()..].iter().all(&untraced)
                 && ty & 0x7 == d.flags & 0x7
             {
                 let mut extra = Vec::new();
@@ -834,10 +1200,10 @@ impl Sender {
             pay.push(p.request as u8);
             pay.extend_from_slice(&p.pad6.0); // never written (the struct's tail): opaque
             let at = cand.unwrap_or(c.ring.len());
-            c.ring.insert(at, Queued { ty: 0x41, shared: 0, seq: 0, payload: pay, sent: 0, last: Vec::new(), taken: 0, closed: false });
+            c.ring.insert(at, Queued { ty: 0x41, shared: 0, seq: 0, payload: pay, sent: 0, last: Vec::new(), taken: 0, closed: false, holes: Vec::new() });
             return Some(at);
         }
-        if !recs.is_empty() && recs.iter().all(untraced) {
+        if !recs.is_empty() && recs.iter().all(&untraced) {
             let p = Session::payload(d).ok()?;
             let n = recs.len();
             return Some(self.insert_taken(peer, d, p, cand, n));
@@ -866,7 +1232,7 @@ impl Sender {
                 seq = d.seq;
             }
         }
-        c.ring.insert(at, Queued { ty, shared: d.shared, seq, payload, sent: 0, last: Vec::new(), taken: n, closed: false });
+        c.ring.insert(at, Queued { ty, shared: d.shared, seq, payload, sent: 0, last: Vec::new(), taken: n, closed: false, holes: Vec::new() });
         at
     }
 }

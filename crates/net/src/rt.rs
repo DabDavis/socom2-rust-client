@@ -109,6 +109,7 @@ fn is_key(flags_shared_len: (u8, u8, u16)) -> bool {
 
 /// One console's view of its peers: the title's software key pair (off the disc) and the RC keys each peer's key
 /// exchange carried, in the order they were seen.
+#[derive(Clone)]
 pub struct Session {
     pub software: KeyPair,
     keys: Vec<(String, RcKey)>,

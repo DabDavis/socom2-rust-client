@@ -16,6 +16,7 @@
 //! session key and a peer's private RSA key (not on the wire).
 
 pub mod app;
+pub mod client;
 pub mod crypt;
 pub mod dme;
 pub mod lobby;

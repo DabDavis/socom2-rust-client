@@ -1,0 +1,445 @@
+//! (lane n11) DME's and rt_p2p's own records on a JOINER, made from their state machines rather than taken from the
+//! record (docs/lan-lane-scope.md N3 item 6). The sender ([`crate::send::Sender`]) feeds this module what came in and
+//! what the game asked for; it answers the records to queue, in the order the libraries queue them, each with its RT
+//! type (`func_0061D478` of the message class: DME's are all class 80 -> 6, rt_p2p's `func_0063C078` type 7) and the
+//! byte ranges the sender never writes.
+//!
+//! From the decomp (`src/lib/medius`):
+//! - **rt_p2p** (rt_p2p.c): the joiner's table starts in state 0 (`func_0063A250`). When the peer acks its key
+//!   datagram (`func_00641308`: the connection to state 11, the tick `func_0063F4C8` to 12 and event 4,
+//!   `func_0063ACA0`'s state-1 arm) it sends `{magic, nTag}` (`func_0063C138`, nTag 0 from the zeroed allocation).
+//!   An Info naming it joined (`bJoined`: `KM_SetLocalClientID(-1, nIndex)`, its entry to state 5) and the master's Tag
+//!   then make `func_0063BED0` send the 4-byte magic, "ready". `func_006189C8(.., 1)` -- JoinAccept's last step --
+//!   is `func_0063A760(p2p, 1)`: nTag 1 sent to every peer. A tag's bytes 5-7 are never written.
+//! - **DME** (dmelocal.c, dmemessage.c, clients.c, streammedia.c): the peer layer's join (`func_00617060`) makes this
+//!   client's record (state 2, `field_18`/`field_1C` 0, connected) with the index rt_p2p's Info gave. A client's
+//!   ClientConnects in (`ClientConnectsPacketHandler` -> `func_00614B18`) for one not yet connected sends the voice
+//!   stream's announcement (`func_00644698` -> `func_00644BD0`: world, the session's `nMaxMembers` -- set to this
+//!   client's own index by `func_00643EF0` --, the voice peer's `anInfo[1,3,0,2,4]`), this client's ClientConnects
+//!   (`nWorld`, its index, its address's four bytes -- bytes 6-7 never written --, `func_0062F818(0)`: the game's RSA
+//!   public key, `KM_GenerateRSAKeyPair` at boot: the RNG's) and its ClientState to that client (`func_00613FD0`:
+//!   state, index, `field_18`, `field_1C`, the live objects of status 3-4 it made, `nValue`, the world's `field_448`;
+//!   bytes 6-7 never written); for one connected, only the ClientState. `zNetJoin` (`func_00618B38`): state 3,
+//!   `field_18` = the objects asked (`m_NetObjectCount` 100), `field_1C` the streams (0), and `{3, me, 100, 0}` to each
+//!   connected client. A ClientState in (`func_0061F518`) is stored; the first report of a client, while this one is
+//!   in state 3, is answered with the same `{3, me, ..}`. A 0x14 message in (`func_0061F410`) is answered with a
+//!   ClientState. JoinAccept (`func_0061E128`): state 4, ClientState to all, the object and stream blocks, ClientUpdate
+//!   to all (`func_00612AB0`: `nMyObject`, `nFirstObject`, `nObjects`, `nFirstStream`, `nStreams`, the join name --
+//!   bytes 1-7, 0x12-0x15 and the name's tail never written), `MyClientJoins` (`nMyObject` = 4096, ClientUpdate again),
+//!   the joined flag, the tag. The delay message in (`func_0061F7B0`, column 23) sets `nValue` and sends ClientState
+//!   to all. A client's ClientUpdate in (`ClientUpdatePacketHandler`, our state 4/5) joins it if its record has not
+//!   (`NetClientJoins`: `field_29` set, a ClientUpdate to it). Each `NetUpdate` with the joined flag
+//!   (`func_0061BA10`) sends every live object this client made and never sent whole (`func_0061A800(-1, ..)`), else
+//!   to each client with `field_29` (then cleared): the head (creator, class, filter, `field_03`, status, owner,
+//!   index, the create's net time, the period, the name -- byte 5, bytes 10-11 and the name's tail never written),
+//!   every field's bytes. `NetSetMyClientObject` (`func_00612D80`) sets `nMyObject` and sends the ClientUpdate.
+//!
+//! Not this module's (the caller's, and why): the game's calls -- `zNetJoin`'s instant, an object's creation (its
+//! class, name and bytes: the game's), `NetSetMyClientObject` -- and the voice library's `anInfo` (only its cast to
+//! `STREAM_PEER {nAddr, nAddr2, nPort, nPort2, nGrid}` is in the source: the records show this console's own address
+//! and port as nAddr2/nPort2, the rest 0), the RSA public key (the RNG's).
+
+use crate::dme::{self, ClientConnects, ClientState, ClientUpdate, Dme, FullHead, FullUpdate, Record, StateReply, StreamAnnounce};
+use crate::p2p;
+use crate::wire::{Pad, Str};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+/// Why a byte range of a generated record is not this module's: `OPAQUE` bytes the sender never writes (carried, never
+/// compared), or a part taken (the RNG's key, the game's object bytes).
+pub const OPAQUE: &str = "opaque";
+pub const RSA_KEY: &str = "the RSA public key (RNG)";
+pub const GAME_DATA: &str = "an object's bytes (the game's)";
+
+/// One payload to queue: RT's type, the bytes, and the ranges not this module's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Out {
+    pub ty: u8,
+    pub payload: Vec<u8>,
+    pub holes: Vec<(Range<usize>, &'static str)>,
+    /// What it carries, for the report.
+    pub what: &'static str,
+}
+
+fn dme_out(r: Dme, holes: Vec<(Range<usize>, &'static str)>, what: &'static str) -> Out {
+    let mut payload = Vec::new();
+    dme::write(&[Record::Dme(r)], &mut payload).expect("a DME record");
+    // the record's own offsets past DME's two-byte prefix
+    let holes = holes.into_iter().map(|(r, why)| (r.start + 2..r.end + 2, why)).collect();
+    Out { ty: 6, payload, holes, what }
+}
+
+fn p2p_out(m: p2p::Msg, holes: Vec<(Range<usize>, &'static str)>, what: &'static str) -> Out {
+    let mut payload = Vec::new();
+    m.write(&mut payload);
+    Out { ty: 7, payload, holes, what }
+}
+
+/// Another client's record as this console's DME holds it.
+#[derive(Clone, Debug, Default)]
+struct Remote {
+    connected: bool,
+    /// `field_2A`: its first report seen.
+    reported: bool,
+    /// `field_00`: joined (NetClientJoins ran).
+    joined: bool,
+    /// `field_29`: owed every object whole at the next NetUpdate.
+    owed: bool,
+    state: u8,
+}
+
+/// An object this console made (`func_006199D0`).
+#[derive(Clone, Debug)]
+pub struct Object {
+    pub index: u16,
+    pub class: u8,
+    pub name: Vec<u8>,
+    pub data: Vec<u8>,
+    /// `field_24`: the net time at the create.
+    pub created: i32,
+    /// The bytes are the caller's guess to be checked ([`GAME_DATA`] when taken from the record).
+    pub taken: bool,
+    /// `field_2C`: sent whole once.
+    sent: bool,
+    /// `pOld` (the bytes as last sent, field by field) and `pnSent` (each field's net time when last sent).
+    old: Vec<u8>,
+    stamped: Vec<u32>,
+}
+
+impl Object {
+    /// Each registered field's range in `data` (the wire's order: the fields' bytes one after another).
+    fn ranges(&self) -> Vec<Range<usize>> {
+        let mut o = 0;
+        crate::schema::class(self.class).map_or(vec![], |c| {
+            c.fields
+                .iter()
+                .map(|f| {
+                    o += f.bytes();
+                    o - f.bytes()..o
+                })
+                .collect()
+        })
+    }
+}
+
+/// The joiner's DME client and rt_p2p table.
+#[derive(Clone, Debug, Default)]
+pub struct Client {
+    /// This console's address and port (the voice peer's, the ClientConnects').
+    pub ip: [u8; 4],
+    pub port: u16,
+    /// rt_p2p: the index the master's Info gave (`KM_SetLocalClientID`), the ready sent, the tag.
+    pub me: Option<u8>,
+    ready: bool,
+    tag_sent: bool,
+    /// DME's own record: state, `field_18`, `field_1C`, `nValue`, the world's `field_448`.
+    pub state: u8,
+    f18: u8,
+    f1c: u8,
+    value: i32,
+    world_value: i32,
+    /// `nMyObject`, `nFirstObject`, `nObjects`, `nFirstStream`, `nStreams`; the joined flag (`data_0065117C`).
+    my_object: u16,
+    first_object: u16,
+    n_objects: u16,
+    first_stream: u16,
+    n_streams: u16,
+    pub joined: bool,
+    remotes: BTreeMap<u8, Remote>,
+    pub objects: Vec<Object>,
+    /// The master (`func_0061C998`).
+    master: Option<u8>,
+}
+
+impl Client {
+    pub fn new(ip: [u8; 4], port: u16) -> Self {
+        Client { ip, port, ..Default::default() }
+    }
+
+    fn client_state(&self) -> Out {
+        let me = self.me.unwrap_or(0);
+        dme_out(
+            Dme::ClientState(ClientState {
+                state: self.state,
+                client: me,
+                value1: self.f18,
+                value2: self.f1c,
+                value3: 0, // func_00614168: the live objects of status 3-4 made here (the game's are 2)
+                pad6: Pad([0; 2]),
+                value: self.value,
+                data: self.world_value,
+            }),
+            vec![(6..8, OPAQUE)],
+            "ClientState",
+        )
+    }
+
+    fn client_update(&self) -> Out {
+        dme_out(
+            Dme::ClientUpdate(ClientUpdate {
+                client: self.me.unwrap_or(0),
+                pad1: Pad([0; 7]),
+                w: [self.my_object, self.first_object, self.n_objects, self.first_stream, self.n_streams],
+                pad12: Pad([0; 4]),
+                // the join name (zNetJoin's account name, empty here: its NUL), its tail never written
+                name: Str([0; 14]),
+            }),
+            vec![(1..8, OPAQUE), (0x12..0x16, OPAQUE), (0x17..0x24, OPAQUE)],
+            "ClientUpdate",
+        )
+    }
+
+    /// The key datagram acked (rt_p2p's connection up, the joiner's table in state 0): the tag.
+    pub fn key_acked(&mut self) -> Vec<Out> {
+        if self.tag_sent {
+            return vec![];
+        }
+        self.tag_sent = true;
+        vec![p2p_out(p2p::Msg::Tag { tag: 0, pad: Pad([0; 3]) }, vec![(5..8, OPAQUE)], "p2p tag")]
+    }
+
+    /// One of rt_p2p's messages in.
+    pub fn p2p(&mut self, m: &p2p::Msg) -> Vec<Out> {
+        match m {
+            p2p::Msg::Info(i) if i.joined != 0 && self.me.is_none() => {
+                // func_0063B9A0: KM_SetLocalClientID(-1, nIndex); then the peer layer's join (func_00617060)
+                self.me = Some(i.index as u8);
+                self.state = 2;
+                vec![]
+            }
+            p2p::Msg::Tag { .. } if self.me.is_some() && !self.ready => {
+                // func_0063BED0: the entry in state 5, a peer in state 3/4: ready
+                self.ready = true;
+                vec![p2p_out(p2p::Msg::Ready, vec![], "p2p ready")]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// `zNetJoin` (`func_00618B38`): state 3, the objects and streams asked, the announcement to each connected client.
+    pub fn net_join(&mut self, objects: u8, streams: u8) -> Vec<Out> {
+        self.state = 3;
+        self.f18 = objects;
+        self.f1c = streams;
+        self.my_object = 0; // NetCreateClient
+        self.n_objects = objects as u16;
+        self.first_object = 4096;
+        self.first_stream = 2048;
+        self.n_streams = streams as u16;
+        let n = self.remotes.values_mut().filter(|r| r.connected).map(|r| r.state = 0).count();
+        let me = self.me.unwrap_or(0);
+        (0..n).map(|_| dme_out(Dme::StateReply(StateReply { state: 3, client: me, value1: objects, value2: streams }), vec![], "StateReply")).collect()
+    }
+
+    /// One of DME's records in, from client `from`.
+    pub fn record(&mut self, from: u8, r: &Record) -> Vec<Out> {
+        let Record::Dme(d) = r else { return vec![] };
+        let me = self.me.unwrap_or(0);
+        let mut out = vec![];
+        match d {
+            Dme::ClientConnects(c) if Some(c.client) != self.me => {
+                let rm = self.remotes.entry(c.client).or_default();
+                if !rm.connected {
+                    rm.connected = true;
+                    out.push(dme_out(
+                        Dme::StreamAnnounce(StreamAnnounce {
+                            world: 0,
+                            max_members: me as i32,
+                            info1: i32::from_le_bytes([self.ip[3], self.ip[2], self.ip[1], self.ip[0]]),
+                            info3: self.port as i32,
+                            info0: 0,
+                            info2: 0,
+                            info4: 0,
+                        }),
+                        vec![],
+                        "StreamAnnounce",
+                    ));
+                    out.push(dme_out(
+                        Dme::ClientConnects(Box::new(ClientConnects { same_world: 0, client: me, ip: self.ip, pad6: Pad([0; 2]), key: [0; 64] })),
+                        vec![(6..8, OPAQUE), (8..72, RSA_KEY)],
+                        "ClientConnects",
+                    ));
+                }
+                out.push(self.client_state());
+            }
+            Dme::ClientState(s) => {
+                let my_state = self.state;
+                let Some(rm) = self.remotes.get_mut(&s.client).filter(|r| r.connected) else { return out };
+                rm.state = s.state;
+                if s.state == 5 {
+                    self.master = Some(s.client);
+                }
+                if !rm.reported {
+                    rm.reported = true;
+                    if my_state == 3 {
+                        rm.state = 0;
+                        out.push(dme_out(Dme::StateReply(StateReply { state: 3, client: me, value1: self.f18, value2: self.f1c }), vec![], "StateReply"));
+                    }
+                }
+            }
+            Dme::StateReply(s) => {
+                if self.remotes.get(&s.client).is_some_and(|r| r.connected) {
+                    out.push(self.client_state());
+                }
+            }
+            Dme::JoinAccept(j) => {
+                self.state = 4;
+                out.push(self.client_state());
+                self.master = Some(from);
+                self.joined = true;
+                self.first_object = j.objects;
+                self.first_stream = j.streams;
+                out.push(self.client_update());
+                self.my_object = 4096; // MyClientJoins: DME_NO_OBJECT
+                out.push(self.client_update());
+                out.push(p2p_out(p2p::Msg::Tag { tag: 1, pad: Pad([0; 3]) }, vec![(5..8, OPAQUE)], "p2p tag"));
+            }
+            Dme::WorldValue(v) => {
+                if self.master.is_some() {
+                    self.value = *v;
+                    out.push(self.client_state());
+                }
+            }
+            Dme::ClientUpdate(u) if (4..=5).contains(&self.state) && Some(u.client) != self.me => {
+                let rm = self.remotes.entry(u.client).or_default();
+                if !rm.joined {
+                    rm.joined = true;
+                    rm.owed = true;
+                    out.push(self.client_update());
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The game's `zNetCreateObject` (`func_006199D0`): the next free index of this client's block, at net time `now`.
+    pub fn create(&mut self, class: u8, name: &[u8], data: Vec<u8>, now: i32, taken: bool) -> u16 {
+        let index = self.next_index();
+        let n = crate::schema::class(class).map_or(0, |c| c.fields.len());
+        let old = vec![0; data.len()];
+        self.objects.push(Object { index, class, name: name.to_vec(), data, created: now, taken, sent: false, old, stamped: vec![0; n] });
+        index
+    }
+
+    /// The index the next `zNetCreateObject` takes (`func_006199D0`: the first free of this client's block).
+    pub fn next_index(&self) -> u16 {
+        (self.first_object..self.first_object + self.n_objects).find(|i| !self.objects.iter().any(|o| o.index == *i)).unwrap_or(0)
+    }
+
+    /// `nMyObject`.
+    pub fn my_object(&self) -> u16 {
+        self.my_object
+    }
+
+    /// `NetSetMyClientObject` (`func_00612D80`).
+    pub fn set_my_object(&mut self, index: u16) -> Vec<Out> {
+        self.my_object = index;
+        if (4..=5).contains(&self.state) { vec![self.client_update()] } else { vec![] }
+    }
+
+    fn full_update(&self, o: &Object) -> Out {
+        let mut name = [0u8; 16];
+        let n = o.name.len().min(15);
+        name[..n].copy_from_slice(&o.name[..n]);
+        let me = self.me.unwrap_or(0);
+        let head = FullHead {
+            creator: me,
+            class: o.class,
+            x02: 0,
+            x03: 1,
+            status: 2,
+            pad5: Pad([0; 1]),
+            owner: me as i16,
+            index: o.index,
+            pad0a: Pad([0; 2]),
+            x0c: o.created,
+            x10: 0,
+            name: Str(name),
+        };
+        let mut holes = vec![(5..6, OPAQUE), (10..12, OPAQUE), (0x14 + n + 1..0x24, OPAQUE)];
+        if o.taken {
+            holes.push((0x24..0x24 + o.data.len(), GAME_DATA));
+        }
+        dme_out(Dme::FullUpdate(FullUpdate { head, data: o.data.clone() }), holes, "FullUpdate")
+    }
+
+    /// `func_0061BA10` at a NetUpdate (the joined flag set): each object never sent whole, to all; else to each client
+    /// owed; the debts cleared.
+    /// `now` is `CurrentNetTime`: a full update stamps every field's `pnSent` (to all, `pOld` takes the bytes too).
+    pub fn object_pass(&mut self, now: u32) -> Vec<Out> {
+        if !self.joined {
+            return vec![];
+        }
+        let mut out = vec![];
+        let owed = self.remotes.values().filter(|r| r.owed).count();
+        for i in 0..self.objects.len() {
+            if !self.objects[i].sent {
+                let o = &mut self.objects[i];
+                o.sent = true;
+                o.old = o.data.clone();
+                o.stamped.iter_mut().for_each(|s| *s = now);
+                out.push(self.full_update(&self.objects[i]));
+                continue;
+            }
+            for _ in 0..owed {
+                self.objects[i].stamped.iter_mut().for_each(|s| *s = now);
+                out.push(self.full_update(&self.objects[i]));
+            }
+        }
+        for r in self.remotes.values_mut() {
+            r.owed = false;
+        }
+        out
+    }
+
+    /// The game's bytes of a made object now (the caller's, e.g. `UpdateLocalPersona`'s writes).
+    pub fn set_data(&mut self, index: u16, data: &[u8]) {
+        if let Some(o) = self.objects.iter_mut().find(|o| o.index == index)
+            && o.data.len() == data.len()
+        {
+            o.data.copy_from_slice(data);
+        }
+    }
+
+    /// The object of a class and name made here, if any.
+    pub fn object(&self, class: u8, name: &[u8]) -> Option<&Object> {
+        self.objects.iter().find(|o| o.class == class && o.name == name)
+    }
+
+    /// `func_0061A6D8` -> `func_0061A488` over object `index` at `CurrentNetTime` `now`: each field whose interval has
+    /// passed (`pnSent + nInterval >= now` holds it back) and whose bytes differ from those last sent
+    /// (`func_0061B2A0` -> `func_0061ACF0`: every element compared, the classes' LAN fields being "any change"), while
+    /// the update stays under 511 bytes: its id and bytes; the bytes kept, the time stamped. Answers the update's
+    /// pairs (`field out`'s), or `None` for none -- or for a class with a threshold or compare-function field (the
+    /// SealState's: [`crate::send::Change`], not this module's).
+    pub fn field_pass(&mut self, index: u16, now: u32) -> Option<(u8, u8, Vec<u8>)> {
+        let o = self.objects.iter_mut().find(|o| o.index == index && o.sent)?;
+        let sched = crate::send::SCHEDULES.get(o.class as usize)?;
+        if sched.iter().any(|f| f.change != crate::send::Change::Any) {
+            return None;
+        }
+        let (mut pairs, mut n, mut len) = (vec![], 0u8, 4usize);
+        for (i, r) in o.ranges().into_iter().enumerate() {
+            if len >= 511 || o.stamped[i].wrapping_add(sched[i].rate) >= now || o.data[r.clone()] == o.old[r.clone()] {
+                continue;
+            }
+            if 510 - len < r.len() + 1 {
+                continue;
+            }
+            pairs.push(i as u8);
+            pairs.extend_from_slice(&o.data[r.clone()]);
+            len += 1 + r.len();
+            n += 1;
+            let new = o.data[r.clone()].to_vec();
+            o.old[r].copy_from_slice(&new);
+            o.stamped[i] = now;
+        }
+        (n > 0).then(|| (o.class, n, pairs))
+    }
+
+    /// Whether an object pass would send anything.
+    pub fn pass_due(&self) -> bool {
+        self.joined && (self.objects.iter().any(|o| !o.sent) || self.remotes.values().any(|r| r.owed) && !self.objects.is_empty())
+    }
+}
