@@ -89,9 +89,23 @@ pub struct ConnUpdate {
     /// The object pass's and the application's payloads after tNow (`func_0063E928`: type, length).
     pub post: Vec<(u8, usize)>,
     /// DME's own records queued at rt_p2p's poll (its answers: type, length).
-    pub dispatch: Vec<(u8, usize)>,
+    pub dispatch: Vec<Disp>,
     /// DME's pings this update besides the ones the caller's 3 s rule answers (`update_conn`'s `pings`, given the
     /// local time at tNow).
+    pub pings: u32,
+}
+
+/// (lane n18) One of DME's own records queued at rt_p2p's poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Disp {
+    /// RT's type and the payload's length.
+    pub ty: u8,
+    pub len: usize,
+    /// The update's reads handed to DME before it (its trigger the last of them; the poll hands DME the messages in
+    /// read order, a ping request answered at its own): `reads.len()` after them all.
+    pub after: usize,
+    /// DME's ping requests sent right after it (`func_0061FE18`, the master's NewClient: JoinAccept, the delay value,
+    /// then `func_006192A0` three times -- each the message queued, then `nSent`'s local read).
     pub pings: u32,
 }
 
@@ -300,14 +314,20 @@ impl Census {
         for _ in 1..self.conn {
             self.rt_read();
         }
-        // rt_p2p's poll hands DME the messages: a ping request answered at once
-        for p in &ping {
-            if *p == Some(true) {
+        // rt_p2p's poll hands DME the messages in read order: a ping request answered at once, (lane n18) DME's own
+        // records after the read that made them
+        for i in 0..=ping.len() {
+            if i > 0 && ping[i - 1] == Some(true) {
                 self.queue(1, 10, true, &mut out);
             }
-        }
-        for (ty, len) in &u.dispatch {
-            self.queue(*ty, *len, true, &mut out);
+            for d in u.dispatch.iter().filter(|d| d.after.min(ping.len()) == i) {
+                self.queue(d.ty, d.len, true, &mut out);
+                for _ in 0..d.pings {
+                    self.queue(1, 10, true, &mut out);
+                    self.rt_read();
+                    self.ping_out += 1;
+                }
+            }
         }
         if self.metric_on {
             self.metric();

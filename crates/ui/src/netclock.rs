@@ -31,10 +31,10 @@ pub struct Ev {
     /// (lane n16) The record's datagrams carrying DME's and rt_p2p's own records (not pings, field updates or
     /// application messages): the clock at the send, RT's type, the records queued before tNow (DME's answers at
     /// rt_p2p's poll) and after (the object pass's full updates); (lane n18) each one's payload length, in order.
-    pub own: Vec<(i64, u8, Vec<usize>, Vec<usize>)>,
+    pub own: Vec<(i64, u8, Vec<(usize, u32)>, Vec<usize>)>,
     /// (lane n16) DME's own records queued in this update (by [`own_queues`]): RT's type, before tNow, (lane n18) the
     /// payload's length (RT joins by it: `nMaxPacket`, [`net::rtconn::MAX_PACKET`]).
-    pub own_q: Vec<(u8, bool, usize)>,
+    pub own_q: Vec<OwnQ>,
     /// (lane n17) The datagrams of DME's own records queued in this update and sent in a later one (RT's type): a
     /// taken update leaves them in the ring unsent; (lane n18) with their payload's length.
     pub own_later: Vec<(u8, usize)>,
@@ -51,6 +51,29 @@ pub struct Ev {
     pub conn_sends: u32,
     pub spin_fields: u32,
     pub host_connect: bool,
+    /// (lane n18) The update's local reads (the record's `[clock] F update` line).
+    pub locals: Vec<i64>,
+}
+
+/// (lane n18) The update's tNow from the record: NetUpdate's second local read -- unless DME's own ping requests
+/// (`func_006192A0` at rt_p2p's poll: the master's NewClient sends three) read `nSent` between L1 and tNow, each a
+/// few us after its send. The census takes the second read (the host's 7795: the first ping's `nSent`, 15 us early).
+pub fn record_tnow(e: &Ev) -> Option<i64> {
+    let reqs: Vec<i64> = e.sends.iter().filter(|x| x.3 && x.4 == 1).map(|x| x.0).collect();
+    e.locals.iter().skip(1).copied().find(|&l| !reqs.iter().any(|&s| l > s && l - s <= 5_000 && !e.locals.iter().any(|&m| m > s && m < l)))
+}
+
+/// (lane n18) One of DME's own records queued in an update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnQ {
+    pub ty: u8,
+    /// Queued at rt_p2p's poll (before tNow), else by the object pass.
+    pub pre: bool,
+    pub len: usize,
+    /// At the poll: the update's reads handed to DME before it ([`net::rtconn::Disp::after`]).
+    pub after: usize,
+    /// DME's ping requests right after it (JoinAccept's three).
+    pub pings: u32,
 }
 
 /// The LAN lobby's unconnected datagrams (refresh, server response, info request, game info).
@@ -73,7 +96,7 @@ pub fn rd_of(b: &[u8]) -> Rd {
 /// boot's gap).
 pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
     let mut sess = key.map(|k| net::rt::Session::new(k.clone()));
-    let mut kinds: VecDeque<(u8, Vec<usize>, Vec<usize>)> = VecDeque::new();
+    let mut kinds: VecDeque<(u8, Vec<(usize, u32)>, Vec<usize>)> = VecDeque::new();
     // (lane n16) the out datagrams' kinds first (an `out` line prints a field after its send's `call` line)
     for d in log.lines().filter_map(net::record::datagram) {
             // (lane n16) what DME put in it (decoded with the key)
@@ -90,11 +113,17 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                                 net::dme::Record::Dme(net::dme::Dme::Ping(p)) => k.0 = if p.request != 0 { 1 } else { 2 },
                                 net::dme::Record::Dme(net::dme::Dme::FullUpdate(_)) => k.2.push(n),
                                 net::dme::Record::Dme(net::dme::Dme::FieldUpdate(_)) | net::dme::Record::App(_) => {}
-                                _ => k.1.push(n),
+                                // (lane n18) the master's NewClient (`func_0061FE18`): JoinAccept, the delay value,
+                                // then three ping requests -- after the record that follows the JoinAccept
+                                _ => {
+                                    let after_ja = matches!(recs.iter().take_while(|x| !std::ptr::eq(*x, r)).last(),
+                                        Some(net::dme::Record::Dme(net::dme::Dme::JoinAccept(_))));
+                                    k.1.push((n, if after_ja { 3 } else { 0 }));
+                                }
                             }
                         }
                     }
-                    net::rt::Body::P2p(_) => k.1.push(u16::from_le_bytes([d.bytes[2], d.bytes[3]]) as usize),
+                    net::rt::Body::P2p(_) => k.1.push((u16::from_le_bytes([d.bytes[2], d.bytes[3]]) as usize, 0)),
                     _ => {}
                 }
             }
@@ -123,6 +152,11 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                 Some(&"rtbase") => base = v("l"),
                 Some(&"send") => send_ns = v("ns"),
                 Some(&"recv") => recv_ns = v("ns"),
+                Some(&"update") => {
+                    if let (Some(e), Some(i)) = (ev.last_mut(), w.iter().position(|x| *x == "n")) {
+                        e.locals = w[i + 2..].iter().filter_map(|x| x.split(':').next()?.parse().ok()).collect();
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -200,19 +234,27 @@ pub fn own_queues(ev: &mut [Ev], census: &[Interval]) {
     };
     for u in 0..ev.len() {
         for (ns, ty, pre, post) in ev[u].own.clone() {
-            let q = read_before(ev, u, ns);
+            // (lane n18) sent ahead of an ack this update's receive queued (a reliable read before it): queued before
+            // that receive, in an earlier update (the host's 7800 sends the ClientUpdates and full updates DME queued
+            // at 7797's read of the joiner's ClientUpdate, then the ack of 7800's read)
+            let before_ack = ev[u].sends.iter().any(|s| s.3 && s.0 > ns && s.1 & 0x60 == 0x20)
+                && ev[u].rd_rec.iter().any(|(t, r)| *t < ns && matches!(r, Rd::Data { flags, .. } if flags & 0x44 == 0x44));
+            let q = if before_ack && u > 0 { read_before(ev, u - 1, ns) } else { read_before(ev, u, ns) };
             // a full update sent before its update's tNow was queued by an earlier update's object pass
             let early = census.get(u).and_then(|c| c.tnow_ns).is_some_and(|t| ns < t);
             let qp = if early && u > 0 { read_before(ev, u - 1, ns) } else { q };
-            for &n in &pre {
-                ev[q].own_q.push((ty, true, n));
+            // (lane n18) the read that made the poll's records: the last one not a ping before the send
+            let trigger = ev[q].rd_rec.iter().rposition(|(t, r)| (q < u || *t < ns) && matches!(r, Rd::Data { flags, .. } if *flags != 0xC1));
+            let after = trigger.map_or(ev[q].rd_rec.len(), |i| i + 1);
+            for &(len, pings) in &pre {
+                ev[q].own_q.push(OwnQ { ty, pre: true, len, after, pings });
             }
-            for &n in &post {
-                ev[qp].own_q.push((ty, false, n));
+            for &len in &post {
+                ev[qp].own_q.push(OwnQ { ty, pre: false, len, after: 0, pings: 0 });
             }
             let at = if !pre.is_empty() { q } else { qp };
             if at < u {
-                ev[at].own_later.push((ty, pre.iter().chain(&post).sum()));
+                ev[at].own_later.push((ty, pre.iter().map(|x| x.0).chain(post.iter().copied()).sum()));
             }
         }
     }
@@ -285,7 +327,18 @@ impl Driver {
     /// (lane n16) With the software key pair: the record's datagrams decoded (DME's pings and own records told apart).
     pub fn keyed(log: &str, census: &str, key: Option<&net::crypt::KeyPair>) -> Option<Self> {
         let (mut ev, boot) = events(log, key);
-        let census = net::census::parse(census);
+        let mut census = net::census::parse(census);
+        // (lane n18) DME's own pings before tNow: the record's tNow past their `nSent` reads
+        for (e, iv) in ev.iter().zip(census.iter_mut()) {
+            if let (Some(t), Some(old)) = (record_tnow(e), iv.tnow_ns)
+                && t != old
+                && t > old
+            {
+                let d = ((t - old) / READ_NS) as u32;
+                iv.tnow_ns = Some(t);
+                iv.after = iv.after.map(|a| a.saturating_sub(d));
+            }
+        }
         own_queues(&mut ev, &census);
         Some(Driver {
             census,
@@ -435,8 +488,8 @@ impl Driver {
                 if c.conn_rt.is_some() && self.dme_up && !burst && iv.spins == 0 && e.msgs == 0 && other.iter().all(|(k, _)| soft(k)) {
                     let mut c2 = c.clone();
                     let mut post = e.post.clone();
-                    post.extend(e.own_q.iter().filter(|x| !x.1).map(|x| (x.0, x.2)));
-                    let dispatch = e.own_q.iter().filter(|x| x.1).map(|x| (x.0, x.2)).collect();
+                    post.extend(e.own_q.iter().filter(|x| !x.pre).map(|x| (x.ty, x.len)));
+                    let dispatch = e.own_q.iter().filter(|x| x.pre).map(|x| net::rtconn::Disp { ty: x.ty, len: x.len, after: x.after, pings: x.pings }).collect();
                     let u = ConnUpdate { reads: e.rd.clone(), unc_sends: b.sends, post, pings: 0, dispatch };
                     let b2 = Between { sends: 0, ..b.clone() };
                     let (nt, mut round) = (self.nt.clone(), self.ping_round);
