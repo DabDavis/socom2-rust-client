@@ -146,6 +146,8 @@ pub struct Scene {
     pub pad_connected: bool,
     /// (lane snd5) The menu state's sound (`crate::sound`): none, no sound calls made.
     pub sound: Option<Box<crate::sound::Sounds>>,
+    /// (lane n7) The LAN path's state (`crate::lan`).
+    pub lan: crate::lan::Lan,
 }
 
 impl Scene {
@@ -411,6 +413,8 @@ impl Host for Scene {
                 None
             }
             (Kind::Other("TELETYPE"), _) => None,
+            // (lane n7) CUIListBox::TickZAnimCmd: C2DCmdType(0) + 1..11; anything else not taken
+            (Kind::Other("LISTBOX"), _) => self.listbox_command(z, o, rel, rec),
             (Kind::Text | Kind::Button | Kind::Image | Kind::Background { .. } | Kind::Fader, _) => None,
             (k, _) => {
                 let k = format!("{k:?}");
@@ -669,7 +673,7 @@ impl Host for Scene {
                 }
                 true
             }
-            _ => return None,
+            _ => return self.lan_command(z, &v, arg, &t),
         })
     }
 }
@@ -790,6 +794,7 @@ impl Frontend {
                 tty_events: 0,
                 pad_connected: true,
                 sound: None,
+                lan: Default::default(),
                 popup: Popup {
                     valve: None,
                     choice: 0,
@@ -874,6 +879,15 @@ impl Frontend {
         // LoadFromDesign's focus ran inside load_from_design, after the scripts here: the
         // ONACTIVATE actions it set off wait until the scripts are up
         let early = std::mem::take(&mut menu.activated);
+        // (lane n7) each list box's spec variable (GetUIVar: Add) watched and applied (its event-46
+        // runs find no script started yet)
+        for k in 0..menu.lists.len() {
+            let o = menu.lists[k].obj;
+            let Some((name, value, l)) = menu.objs[o].obj.as_ref().and_then(|x| x.raw.as_ref()).and_then(crate::lan::spec_var) else { continue };
+            let i = self.s.uivars.add_ci(&name, value, l);
+            let rows = crate::listbox::rows(&self.s.uivars.vars[i].1);
+            menu.lists[k].update(rows.as_deref());
+        }
         self.s.menu = menu;
         let has_anims = !d.actions.is_empty();
         self.s.design = d;
@@ -908,8 +922,18 @@ impl Frontend {
     }
 
     /// The ONACTIVATE actions of the buttons made active.
+    pub(crate) fn run_activated_pub(&mut self) {
+        self.run_activated();
+    }
+
     fn run_activated(&mut self) {
         for o in std::mem::take(&mut self.s.menu.activated) {
+            // (lane n7) a list box's SetActive
+            if let Some(l) = self.s.menu.lists.iter_mut().find(|l| l.obj == o) {
+                let runs = l.set_active();
+                self.run_runs(runs);
+                continue;
+            }
             let acts = button_actions(&self.s.menu, o);
             for a in acts.iter().filter(|a| a.event && a.code == 2) {
                 self.run_action(a);
@@ -1004,9 +1028,12 @@ impl Frontend {
     pub fn dynamic_lod(&mut self, proc_time: f32) {
         const RATES: [i32; 4] = [40, 38, 36, 34];
         const LODS: [i32; 5] = [1, 25, 50, 75, 100];
-        // (int)(1.0f / t): C's truncation; 1/0 is +inf, whose conversion MIPS's cvt.w.s saturates
+        // (int)(1.0f / t): C's truncation. The port is compiled for x86, whose cvttss2si answers
+        // 0x80000000 for anything out of range -- 1/0's +inf among them (lane n7: under PLAT_VCLOCK
+        // a LAN record's frame measures 0 and the port keeps lodLevel 100; MIPS's cvt.w.s would
+        // saturate to 1, but a console never measures 0)
         let r = 1.0f32 / proc_time;
-        let rate = if r.is_nan() { i32::MAX } else { r as i32 };
+        let rate = if r.is_nan() || !(-2147483648.0..2147483648.0).contains(&r) { i32::MIN } else { r as i32 };
         let i = RATES.iter().position(|&x| rate >= x).unwrap_or(4);
         let v = self.z.valve_create(b"lodLevel", 1);
         self.z.set_valve(v, LODS[i]);
@@ -1077,7 +1104,7 @@ impl Frontend {
         }
         if self.s.suspend > 0.0 {
             self.s.suspend -= dt;
-        } else if self.s.fade_steps < 0 {
+        } else if self.s.fade_steps < 0 && !self.skb_pad() {
             self.handle_pad(pad);
         }
         let dt = dt.min(0.05);
@@ -1128,6 +1155,8 @@ impl Frontend {
             }
             self.s.stack.handle();
         }
+        // (lane n7) SkbTick
+        self.skb_tick();
         // the pop-up's tick, the objects' (m_6d4: the teletypes' typing, each ON_TTY_DONE run
         // as it is raised) and the buttons' ticks: the pulses, the pressed state's end
         for o in 0..self.s.ttys.len() {
@@ -1148,6 +1177,16 @@ impl Frontend {
             }
         }
         for o in self.s.menu.buttons.clone() {
+            // (lane n7) CRadioStrip::Tick: the choice LoadSpec set shown once, then C2DButton's
+            if let Some(r) = self.s.menu.radios.iter().position(|r| r.strip == o && r.fresh) {
+                self.s.menu.radios[r].fresh = false;
+                self.radio_show(r);
+                self.radio_press(r);
+            }
+            if let Some(l) = self.s.menu.lists.iter_mut().find(|l| l.obj == o) {
+                let runs = l.tick(dt);
+                self.run_runs(runs);
+            }
             self.s.menu.tick_button(o, dt);
         }
         // GetMenuStack()->GetPopUp()->Tick(dT): its buttons (ticked first in the game; nothing
@@ -1226,6 +1265,49 @@ impl Frontend {
                         }
                     }
                     Kind::Text | Kind::Image => {}
+                    // (lane n7) CRadioStrip::HandlePad: left, right and cross move the choice
+                    Kind::Other("RADIOSTRIP") => {
+                        if let Some(r) = self.s.menu.radios.iter().position(|r| r.strip == o) {
+                            let n = self.s.menu.radios[r].boxes.len();
+                            let c = self.s.menu.radios[r].choice;
+                            let moved = if pad[pad::LEFT] == 1 {
+                                Some(if c == 0 { n.saturating_sub(1) } else { c - 1 })
+                            } else if pad[pad::RIGHT] == 1 || pad[pad::CROSS] == 1 {
+                                Some(if c + 1 >= n { 0 } else { c + 1 })
+                            } else {
+                                None
+                            };
+                            if let Some(c) = moved {
+                                self.s.menu.radios[r].choice = c;
+                                self.radio_show(r);
+                                self.radio_press(r);
+                                if let Some(snd) = &mut self.s.sound {
+                                    snd.select();
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    // (lane n7) CUIListBox::HandlePad
+                    Kind::Other("LISTBOX") => {
+                        if let Some(l) = self.s.menu.lists.iter_mut().find(|l| l.obj == o) {
+                            match l.handle_pad(pad) {
+                                Ok((taken, runs, sound)) => {
+                                    if sound && let Some(snd) = &mut self.s.sound {
+                                        snd.select();
+                                    }
+                                    self.run_runs(runs);
+                                    if taken {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    self.z.refused.get_or_insert(e);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     k => {
                         if pad.iter().any(|&s| s == 1) {
                             let k = format!("{k:?}");
@@ -1564,6 +1646,11 @@ fn add_tree(menu: &mut Menu, parent: NodeId, t: &gamez::node::Node, out: &mut Ve
 fn button_actions(m: &Menu, o: usize) -> Vec<Action> {
     match m.objs[o].obj.as_ref().map(|x| &x.spec) {
         Some(Spec::Button { actions, .. }) => actions.clone(),
+        // (lane n7) a CButtonSpec subclass's (RADIOSTRIP, CHECKBOX)
+        Some(Spec::Other(_)) => match m.objs[o].obj.as_ref().and_then(|x| x.button.as_deref()) {
+            Some(Spec::Button { actions, .. }) => actions.clone(),
+            _ => vec![],
+        },
         _ => vec![],
     }
 }

@@ -484,6 +484,8 @@ pub enum UiValue {
     Str(Vec<u8>),
     /// (lane ai31) a list of strings (CCareerStats::SetUIVars' SPCareerStats: `Set(&rdr)`)
     List(Vec<Vec<u8>>),
+    /// (lane n7) an rdr tree (`Set(&rdr)`: the MP lists -- NETCNF_DB, GAMELISTVAR, PLAYLISTVAR ...)
+    Rdr(gamez::rdr::Value),
 }
 
 /// `CUIVarManager`: the variables by name, each with its longevity (zui.h's UIVAR_LONGEVITY:

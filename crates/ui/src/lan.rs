@@ -1,0 +1,452 @@
+//! The multiplayer front end's LAN path (lane n7): the UI commands of dlgNetLogin, dlgLANPlayerName,
+//! dlgLANConnect, dlgLANBriefingRoom, dlgCreateGame and dlgGameLobby (`zanim/zanim_menu.cpp`'s handlers),
+//! and the state they keep -- the network configuration, the LAN lobby, the net game -- as far as the
+//! scripts read it. Held to the port's front-end record of a LAN pair (`[fe]` lines of
+//! `ZANIM=4 tools/lan_record.sh`, ~/.cache/socom-n7).
+//!
+//! What the IOP answers is the port's stand-in (socom-port platform/net.c): ONE network configuration
+//! on memory card 1 (`Combination1`, "Port LAN (virtual)", "SCE/Ethernet (Network Adaptor)", the default),
+//! one interface ("SCE" / "Ethernet (Network Adaptor)"). What the network answers -- the lobby's game list,
+//! the session master, the connection's progress -- is [`Lan::net`]'s, which a caller fills (the replay:
+//! from the record's `[net]` lines; a live client: from `net`).
+use crate::equip::{UIVL_PERMANENT, UIVL_TEMPORARY, UiValue, UiVars};
+use crate::exec::Zanim;
+use gamez::rdr::{self, Data, Value};
+
+/// `UIVAR_SESSION` (zui.h: 1, as UIVL_TEMPORARY).
+pub const UIVAR_SESSION: u8 = UIVL_TEMPORARY;
+
+/// The port's netcnf stand-in's one combination: (name, interface, device).
+pub const COMBINATION: (&[u8], &[u8], &[u8]) = (b"Combination1", b"Port LAN (virtual)", b"SCE/Ethernet (Network Adaptor)");
+/// The port's inet stand-in's one interface: (vendor, product).
+pub const INTERFACE: (&[u8], &[u8]) = (b"SCE", b"Ethernet (Network Adaptor)");
+
+/// An rdr array of `items`.
+pub fn array(items: Vec<Value>) -> Value {
+    Value { ty: rdr::ARRAY, flags: 0, length: 0, data: Data::Array(items) }
+}
+pub fn int(i: i32) -> Value {
+    Value { ty: rdr::INTEGER, flags: 0, length: 0, data: Data::Word(i as u32) }
+}
+pub fn string(s: &[u8]) -> Value {
+    Value { ty: rdr::STRING, flags: 0, length: 0, data: Data::Str(s.to_vec()) }
+}
+
+/// The LAN front end's state (the game's globals the handlers keep).
+#[derive(Clone, Debug, Default)]
+pub struct Lan {
+    /// `data_003DF360`: the netcnf file NetCnfOpen opened ("" after NetCnfClose).
+    pub netcnf_file: Vec<u8>,
+    /// `data_00457C40`'s count: the combinations NetCnfOpen read (the stand-in's: 1 on mc0:, else 0).
+    pub combos: usize,
+    /// The software keyboard GetTextInput opened (`g_pActiveSkb`): the variable the typed text goes to
+    /// (`SkbGetText(false)`, the argument's name) and the one its shown text goes to (`SkbGetText(true)`,
+    /// the command's UIVAR), until its shrink ends.
+    pub skb: Option<(Vec<u8>, Vec<u8>)>,
+    /// The keyboard's outcomes the caller gave for this frame ([`SkbEvent`]).
+    pub skb_events: Vec<SkbEvent>,
+}
+
+/// (lane n7) What the software keyboard (`zui/zui_skb*.cpp`) hands the menu. Its keys, cursor, scaling
+/// and drawing are not modelled: the typing is the player's -- a client's own text entry -- so the
+/// outcome is the caller's (the replay: taken from the record's UI variables and `skb_done`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SkbEvent {
+    /// `SkbTakeText` + `ShutdownBegin` (the enter key): the typed text, the shown text, whether
+    /// ON_SKB_APPLY2 (func_00396EF0) rather than ON_SKB_APPLY.
+    Apply { text: Vec<u8>, shown: Vec<u8>, second: bool },
+    /// The shrink ended (`SkbScale`'s 2): `skb_done` set, the keyboard gone.
+    Done,
+}
+
+impl UiVars {
+    /// `CUIVarManager::Find(name)`: any case.
+    pub fn find_ci(&self, name: &[u8]) -> Option<usize> {
+        self.vars.iter().position(|v| v.0.eq_ignore_ascii_case(name))
+    }
+    /// `Add(name, value, longevity)` by any case (the game's Find): the variable's index.
+    pub fn add_ci(&mut self, name: &[u8], value: Option<UiValue>, longevity: u8) -> usize {
+        match self.find_ci(name) {
+            Some(i) => {
+                let v = &mut self.vars[i];
+                if let Some(x) = value
+                    && v.2 != crate::equip::UIVL_PERSISTENT
+                    && v.2 != UIVL_PERMANENT
+                {
+                    v.1 = x;
+                }
+                v.2 = v.2.max(longevity);
+                i
+            }
+            None => {
+                self.vars.push((name.to_vec(), value.unwrap_or(UiValue::None), longevity));
+                self.vars.len() - 1
+            }
+        }
+    }
+}
+
+/// `UITestUIVar`'s truth of a value.
+fn truth(v: &UiValue) -> bool {
+    match v {
+        UiValue::None => false,
+        UiValue::Int(i) => *i != 0,
+        UiValue::Real(r) => *r != 0.0,
+        UiValue::Str(s) => !s.is_empty(),
+        UiValue::List(l) => !l.is_empty(),
+        UiValue::Rdr(r) => r.count() != 0,
+    }
+}
+
+impl crate::fe::Scene {
+    /// The LAN path's UI commands (`v` the verb upper-cased, `arg` ArgName, `t` ArgText): `None` for a
+    /// verb this module does not model.
+    pub(crate) fn lan_command(&mut self, z: &mut Zanim, v: &[u8], arg: Option<&[u8]>, t: &[u8]) -> Option<bool> {
+        let name = arg.unwrap_or_default();
+        Some(match v {
+            b"CLEARUIVAR" => {
+                if let Some(i) = self.uivars.find_ci(name) {
+                    let x = &mut self.uivars.vars[i].1;
+                    *x = match x {
+                        UiValue::Int(_) => UiValue::Int(0),
+                        UiValue::Real(_) => UiValue::Real(0.0),
+                        UiValue::Str(_) => UiValue::Str(vec![]),
+                        UiValue::List(_) | UiValue::Rdr(_) => UiValue::Rdr(array(vec![])),
+                        UiValue::None => UiValue::None,
+                    };
+                    let n = self.uivars.vars[i].0.clone();
+                    self.var_changed(z, &n);
+                }
+                true
+            }
+            b"TESTUIVAR" => self.uivars.find_ci(name).is_some_and(|i| truth(&self.uivars.vars[i].1)),
+            b"PRUNEUIVARSPACES" => {
+                if let Some(i) = self.uivars.find_ci(t)
+                    && let UiValue::Str(s) = &mut self.uivars.vars[i].1
+                {
+                    // sprintf into 800 bytes; trailing spaces cut, then leading ones
+                    let mut x: &[u8] = s;
+                    while x.last() == Some(&b' ') {
+                        x = &x[..x.len() - 1];
+                    }
+                    while x.first() == Some(&b' ') {
+                        x = &x[1..];
+                    }
+                    *s = x.to_vec();
+                }
+                true
+            }
+            // the IOP's network configuration (eznetcnf.irx's stand-in)
+            b"NETCNFINIT" | b"NETCNFUNINIT" | b"REBOOTIOP" => true,
+            b"NETGETINTERFACELIST" => {
+                let mut s = INTERFACE.0.to_vec();
+                s.push(b'/');
+                s.extend_from_slice(INTERFACE.1);
+                self.set_list(z, t, array(vec![string(&s)]), UIVAR_SESSION);
+                true
+            }
+            b"NETCNFOPEN" => {
+                self.lan.netcnf_file = t.iter().take(255).copied().collect();
+                let n = usize::from(self.lan.netcnf_file.starts_with(b"mc0:"));
+                self.lan.combos = n;
+                let rows = (0..n)
+                    .map(|i| array(vec![int(i as i32 + 1), string(COMBINATION.1), string(COMBINATION.2)]))
+                    .collect();
+                self.set_list(z, b"NETCNF_DB", array(rows), UIVAR_SESSION);
+                true
+            }
+            b"NETCNFCLOSE" => {
+                self.set_list(z, b"NETCNF_DB", array(vec![]), UIVAR_SESSION);
+                self.lan.netcnf_file.clear();
+                true
+            }
+            b"NETCNFCURRCOMBO" => {
+                // the default's place among the valid entries: the stand-in's one, the default
+                let x = z.valve_create(t, 2);
+                if self.lan.combos > 0 {
+                    z.set_valve(x, 0);
+                }
+                true
+            }
+            b"NETCNFSELECTCOMBO" => {
+                // !HasChanged(0, 0): an unchanged card; the valve's entry read (the stand-in's one)
+                let x = z.valve_create(t, 2);
+                z.valves[x].value == 0 && self.lan.combos > 0 && self.lan.netcnf_file.starts_with(b"mc0:")
+            }
+            b"GETTEXTINPUT" => {
+                // SkbOpen: SkbSetPurpose's names ("$1" the anim's first argument), the keyboard
+                // shown, skb_done cleared (a keyboard found: the disc's KEYBOARD)
+                let a = z.cur_anim?;
+                let mut var = name.to_vec();
+                if var.eq_ignore_ascii_case(b"$1") {
+                    var = z.arg_str(a).unwrap_or_default().to_vec();
+                }
+                let rec = &z.ui_rec;
+                let edit: Vec<u8> = rec.get(0x78..0x98).map(|b| b.iter().take_while(|&&c| c != 0).copied().collect()).unwrap_or_default();
+                self.lan.skb = Some((var, edit));
+                let x = z.valve_create(b"skb_done", 1);
+                z.set_valve(x, 0);
+                true
+            }
+            b"PASSWORDSECURITY" => {
+                let x = z.valve_create(b"SecurePassword", 1);
+                if z.valves[x].value == 0 {
+                    let i = self.uivars.add_ci(b"PLAYERPASSWORD", None, UIVL_TEMPORARY);
+                    self.uivars.vars[i].1 = UiValue::Str(vec![]);
+                }
+                true
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// A check box's ONCHECK (`m_action0`) or ONUNCHECK (`m_action1`): its ANIMATION and ARGUMENT.
+fn check_action(m: &crate::menu::Menu, o: usize, tag: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let raw = m.objs[o].obj.as_ref()?.raw.as_ref()?;
+    let a = rdr::findtag(raw, tag)?.value()?;
+    let anim = crate::design::findstring(a, b"ANIMATION")?.to_vec();
+    Some((anim, crate::design::findstring(a, b"ARGUMENT").map(<[u8]>::to_vec)))
+}
+
+impl crate::fe::Frontend {
+    /// `ActionItem::Run`: the animation activated, handed its argument (`ActivateArg(1, 8, arg)`).
+    fn run_item(&mut self, item: Option<(Vec<u8>, Option<Vec<u8>>)>) {
+        let Some((anim, arg)) = item else { return };
+        if let Some(an) = self.z.get_anim(&anim) {
+            let args = arg.map(|s| vec![crate::exec::Arg::Str(s)]);
+            self.z.activate(&mut self.s, an, args);
+        }
+    }
+
+    /// `CRadioStrip::ShowChoice`: the chosen box active (its ONACTIVATE run), the others normal.
+    pub(crate) fn radio_show(&mut self, r: usize) {
+        let x = self.s.menu.radios[r].clone();
+        for (n, &b) in x.boxes.iter().enumerate() {
+            if n == x.choice {
+                self.s.menu.set_active(b);
+                self.run_activated_pub();
+            } else {
+                self.s.menu.set_normal(b);
+            }
+        }
+    }
+
+    /// `CRadioStrip::PressActive`: every other checked box unchecked (its ONUNCHECK run), then the chosen
+    /// one checked (its ONCHECK run).
+    pub(crate) fn radio_press(&mut self, r: usize) {
+        let n = self.s.menu.radios[r].boxes.len();
+        for i in 0..n {
+            let x = &self.s.menu.radios[r];
+            if x.checked[i] && i != x.choice {
+                let b = x.boxes[i];
+                self.s.menu.radios[r].checked[i] = false;
+                let it = check_action(&self.s.menu, b, b"ONUNCHECK");
+                self.run_item(it);
+            }
+        }
+        for i in 0..n {
+            let x = &self.s.menu.radios[r];
+            if !x.checked[i] && i == x.choice {
+                let b = x.boxes[i];
+                self.s.menu.radios[r].checked[i] = true;
+                let it = check_action(&self.s.menu, b, b"ONCHECK");
+                self.run_item(it);
+            }
+        }
+    }
+}
+
+impl crate::fe::Frontend {
+    /// The list boxes' and radio strips' anims run (`ActivateArg(1, 8, arg)` or `Activate(0)`).
+    pub(crate) fn run_runs(&mut self, runs: Vec<crate::listbox::Run>) {
+        for r in runs {
+            self.run_item(Some(r));
+        }
+    }
+}
+
+impl crate::fe::Scene {
+    /// The list boxes' anims run from inside a command (the scene as the host).
+    pub(crate) fn run_runs_z(&mut self, z: &mut Zanim, runs: Vec<crate::listbox::Run>) {
+        for (anim, arg) in runs {
+            if let Some(an) = z.get_anim(&anim) {
+                let args = arg.map(|s| vec![crate::exec::Arg::Str(s)]);
+                z.activate(self, an, args);
+            }
+        }
+    }
+
+    /// `CUIVariable::UpdateDependents`: each list box watching the variable `name` made again from it.
+    pub(crate) fn var_changed(&mut self, z: &mut Zanim, name: &[u8]) {
+        let Some(i) = self.uivars.find_ci(name) else { return };
+        let rows = crate::listbox::rows(&self.uivars.vars[i].1);
+        let mut runs = vec![];
+        for l in self.menu.lists.iter_mut().filter(|l| l.var.as_ref().is_some_and(|v| v.eq_ignore_ascii_case(name))) {
+            runs.extend(l.update(rows.as_deref()));
+        }
+        self.run_runs_z(z, runs);
+    }
+
+    /// `*Add(name, 0, longevity)` set to an rdr (`Set(&rdr)`), its watchers told.
+    pub(crate) fn set_list(&mut self, z: &mut Zanim, name: &[u8], v: Value, longevity: u8) {
+        let i = self.uivars.add_ci(name, None, longevity);
+        self.uivars.vars[i].1 = UiValue::Rdr(v);
+        let n = self.uivars.vars[i].0.clone();
+        self.var_changed(z, &n);
+    }
+}
+
+/// A spec's UIVAR block as `GetUIVar` adds it: the name, the value (a one-item array's item), the
+/// LONGEVITY (temporary unless PERMANENT or PERSISTENT).
+pub fn spec_var(raw: &Value) -> Option<(Vec<u8>, Option<UiValue>, u8)> {
+    let b = rdr::findtag(raw, b"UIVAR")?.value()?;
+    let name = crate::design::findstring(b, b"NAME")?.to_vec();
+    let value = rdr::findtag(b, b"VALUE").and_then(|f| f.value()).map(|v| {
+        let v = match &v.data {
+            Data::Array(a) if a.len() == 1 => a[0].clone(),
+            _ => v.clone(),
+        };
+        match (v.ty, &v.data) {
+            (rdr::STRING, Data::Str(s)) => UiValue::Str(s.clone()),
+            (rdr::INTEGER, Data::Word(w)) => UiValue::Int(*w as i32),
+            (rdr::REAL, Data::Word(w)) => UiValue::Real(f32::from_bits(*w)),
+            _ => UiValue::Rdr(v),
+        }
+    });
+    let l = match crate::design::findstring(b, b"LONGEVITY") {
+        Some(x) if x.eq_ignore_ascii_case(b"PERSISTENT") => crate::equip::UIVL_PERSISTENT,
+        Some(x) if x.eq_ignore_ascii_case(b"PERMANENT") => UIVL_PERMANENT,
+        _ => UIVL_TEMPORARY,
+    };
+    Some((name, value, l))
+}
+
+impl crate::fe::Scene {
+    /// `CUIListBox::TickZAnimCmd` (`rel` the type less C2DCmdType(0)): `None` not taken (on to
+    /// RunUICommand), else done.
+    pub(crate) fn listbox_command(&mut self, z: &mut Zanim, o: usize, rel: i32, rec: &[u8]) -> Option<bool> {
+        let a = z.cur_anim?;
+        let arg = rec.get(8..10).map_or(0, |b| u16::from_le_bytes([b[0], b[1]])) as usize;
+        let var = rec.get(0x10).copied().unwrap_or(0) as usize;
+        let l = self.menu.lists.iter().position(|l| l.obj == o)?;
+        let name = |z: &Zanim, i: usize| z.name(a, i).map(<[u8]>::to_vec).unwrap_or_default();
+        match rel {
+            1 => Some(true),
+            2 | 3 => {
+                self.menu.lists[l].no_highlight = rel == 3;
+                Some(true)
+            }
+            4 => Some(!self.menu.lists[l].items.is_empty()),
+            5 | 6 => {
+                let v = z.valve_create(&name(z, arg), 2);
+                let x = if rel == 5 { self.menu.lists[l].items.len() as i32 } else { self.menu.lists[l].highlighted };
+                z.set_valve(v, x);
+                Some(true)
+            }
+            7 => {
+                if let Some(v) = z.valve_by_name(&name(z, arg)) {
+                    let x = z.valves[v].value as i32;
+                    self.menu.lists[l].highlight(x);
+                }
+                Some(true)
+            }
+            8 => {
+                let (vn, un) = (name(z, arg), name(z, var));
+                if let (Some(v), Some(i)) = (z.valve_by_name(&vn), self.uivars.find_ci(&un)) {
+                    let k = z.valves[v].value as usize;
+                    let Some(e) = crate::listbox::rows(&self.uivars.vars[i].1).and_then(|r| r.get(k).cloned()) else {
+                        z.refused.get_or_insert(format!("AddItem past the end of {:?}", String::from_utf8_lossy(&un)));
+                        return Some(true);
+                    };
+                    let lb = &mut self.menu.lists[l];
+                    lb.items.push(crate::listbox::Item {
+                        ready: true,
+                        string: match &e.data {
+                            Data::Str(s) => s.clone(),
+                            _ => vec![],
+                        },
+                        value: Some(e),
+                        ..Default::default()
+                    });
+                    if lb.follow_end {
+                        let n = lb.items.len() as i32 - 1;
+                        lb.highlight(n);
+                    }
+                }
+                Some(true)
+            }
+            9 => {
+                if let Some(v) = z.valve_by_name(&name(z, arg)) {
+                    let k = z.valves[v].value as usize;
+                    if k < self.menu.lists[l].items.len() {
+                        self.menu.lists[l].items.remove(k);
+                    } else {
+                        z.refused.get_or_insert("RemoveItem past the end (the list's end node)".into());
+                    }
+                }
+                Some(true)
+            }
+            10 => {
+                let un = name(z, var);
+                if self.uivars.find_ci(&un).is_some() {
+                    let mut rows = vec![];
+                    for it in &self.menu.lists[l].items {
+                        match &it.value {
+                            Some(v) => rows.push(v.clone()),
+                            None => {
+                                z.refused.get_or_insert("GetContents of a spec's row".into());
+                                return Some(true);
+                            }
+                        }
+                    }
+                    self.set_list(z, &un, array(rows), UIVL_TEMPORARY);
+                }
+                Some(true)
+            }
+            11 => {
+                self.menu.lists[l].items.clear();
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl crate::fe::Frontend {
+    /// The keyboard's turn at the pad (func_0038DC00): whether it took the pad (it does while it
+    /// shows), the caller's outcomes for the frame applied first.
+    pub(crate) fn skb_pad(&mut self) -> bool {
+        let Some((var, edit)) = self.s.lan.skb.clone() else { return false };
+        for e in std::mem::take(&mut self.s.lan.skb_events) {
+            match e {
+                SkbEvent::Apply { text, shown, second } => {
+                    self.s.uivars.set_str_ci(&var, &text, UIVL_TEMPORARY);
+                    self.s.uivars.set_str_ci(&edit, &shown, UIVL_TEMPORARY);
+                    self.run_event(if second { 15 } else { 14 }, Some(&text));
+                }
+                SkbEvent::Done => self.s.lan.skb_events.push(SkbEvent::Done),
+            }
+        }
+        true
+    }
+
+    /// SkbTick's end of the shrink (CGameMenu's tick): `skb_done` set, the keyboard gone.
+    pub(crate) fn skb_tick(&mut self) {
+        if self.s.lan.skb_events.contains(&SkbEvent::Done) {
+            self.s.lan.skb_events.clear();
+            if let Some(v) = self.z.valve_by_name(b"skb_done") {
+                self.z.set_valve(v, 1);
+            }
+            self.s.lan.skb = None;
+        }
+    }
+}
+
+impl UiVars {
+    /// `*Add(name, 0, longevity) = s` by any case.
+    pub fn set_str_ci(&mut self, name: &[u8], s: &[u8], longevity: u8) {
+        let i = self.add_ci(name, None, longevity);
+        self.vars[i].1 = UiValue::Str(s.to_vec());
+    }
+}

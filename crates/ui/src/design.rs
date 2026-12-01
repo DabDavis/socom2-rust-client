@@ -272,6 +272,10 @@ pub struct Obj {
     pub spec: Spec,
     /// A handler button's SUBORDINATE.
     pub children: Vec<Obj>,
+    /// (lane n7) The spec's rdr whole (the MP controls -- RADIOSTRIP, CHECKBOX, LISTBOX -- read
+    /// their own fields from it), and a CButtonSpec subclass's button fields (`Spec::Button`).
+    pub raw: Option<Value>,
+    pub button: Option<Box<Spec>>,
 }
 
 impl Obj {
@@ -458,6 +462,8 @@ fn button_spec(rdr: &Value, handler: bool) -> Option<(Spec, Vec<Obj>)> {
                 var: ui_var_spec(spec_rdr),
                 spec,
                 children: kids,
+                raw: None,
+                button: None,
             });
         }
     }
@@ -505,6 +511,11 @@ fn radio_items(rdr: &Value) -> Option<Vec<Obj>> {
                 opacity: 1.0,
                 uivar: has(spec_rdr, b"UIVAR"),
                 var: ui_var_spec(spec_rdr),
+                button: match &spec {
+                    Spec::Other("CHECKBOX") | Spec::Other("RADIOSTRIP") => button_spec(spec_rdr, false).map(|b| Box::new(b.0)),
+                    _ => None,
+                },
+                raw: matches!(spec, Spec::Other(_)).then(|| spec_rdr.clone()),
                 spec,
                 children,
             });
@@ -611,6 +622,11 @@ fn objects(rdr: &Value, tag: &[u8], control: bool) -> Option<Vec<Obj>> {
                 opacity,
                 uivar: has(spec_rdr, b"UIVAR"),
                 var: ui_var_spec(spec_rdr),
+                button: match &spec {
+                    Spec::Other("CHECKBOX") | Spec::Other("RADIOSTRIP") => button_spec(spec_rdr, false).map(|b| Box::new(b.0)),
+                    _ => None,
+                },
+                raw: matches!(spec, Spec::Other(_)).then(|| spec_rdr.clone()),
                 spec,
                 children,
             });

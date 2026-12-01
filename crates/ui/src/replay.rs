@@ -87,6 +87,11 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
     let modelled = |i: usize| i > k && frames[i - 1].proc_time.is_some();
     for (i, f) in frames.iter().enumerate().skip(k).take(limit) {
         let n0 = fe.screens.len();
+        // (lane n7) the software keyboard's outcome, the player's typing: taken from the record (the
+        // frame its variable is set, the frame skb_done goes to 1)
+        if let Some((var, edit)) = fe.s.lan.skb.clone() {
+            fe.s.lan.skb_events = skb_events(f, &var, &edit);
+        }
         if modelled(i) {
             fe.dynamic_lod(frames[i - 1].proc_time.unwrap());
         }
@@ -294,6 +299,25 @@ fn deploy_lines(fe: &Frontend, mission: Option<&[u8]>, loadout: &[crate::fe::Loa
             );
         }
         out.push(s);
+    }
+    out
+}
+
+/// (lane n7) The keyboard's outcomes a recorded frame shows: its variable set (`Apply`, the shown
+/// text's variable beside it), `skb_done` set to 1 (`Done`).
+fn skb_events(f: &Frame, var: &[u8], edit: &[u8]) -> Vec<crate::lan::SkbEvent> {
+    let mut out = vec![];
+    let val = |name: &[u8]| {
+        f.uivars.iter().find_map(|l| {
+            let (n, v) = l.splitn(4, ' ').nth(3)?.split_once('=')?;
+            n.as_bytes().eq_ignore_ascii_case(name).then(|| v.as_bytes().to_vec())
+        })
+    };
+    if let Some(text) = val(var) {
+        out.push(crate::lan::SkbEvent::Apply { text, shown: val(edit).unwrap_or_default(), second: false });
+    }
+    if f.valves.iter().any(|(n, v)| n == "skb_done" && *v == 1) {
+        out.push(crate::lan::SkbEvent::Done);
     }
     out
 }

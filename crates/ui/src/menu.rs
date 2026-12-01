@@ -142,6 +142,22 @@ pub struct Menu {
     /// The buttons `SetActive` made active, in order: their ONACTIVATE actions (event 2) are the
     /// caller's to run (`exec`), which drains this.
     pub activated: Vec<usize>,
+    /// (lane n7) The radio strips (`CRadioStrip`): each strip's object, its check boxes' objects (the
+    /// SUBORDINATES in order), `m_choice`, `m_444` (LoadSpec's: the choice not yet shown), and each box's
+    /// `m_checked`.
+    pub radios: Vec<Radio>,
+    /// (lane n7) The list boxes (`crate::listbox`).
+    pub lists: Vec<crate::listbox::ListBox>,
+}
+
+/// See [`Menu::radios`].
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Radio {
+    pub strip: usize,
+    pub boxes: Vec<usize>,
+    pub checked: Vec<bool>,
+    pub choice: usize,
+    pub fresh: bool,
 }
 
 impl Default for Menu {
@@ -175,6 +191,8 @@ impl Menu {
             active_button: 0,
             can_input: vec![],
             activated: vec![],
+            radios: vec![],
+            lists: vec![],
         };
         m.back = m.create(b"CGameMenu backplane");
         m.fore = m.create(b"CGameMenu foreplane");
@@ -302,8 +320,17 @@ impl Menu {
         for c in &d.controls {
             let k = m.add_2d_node(c);
             m.buttons.push(k);
+            let mut kids = vec![];
             for ch in &c.children {
-                m.add_2d_node(ch);
+                kids.push(m.add_2d_node(ch));
+            }
+            if m.objs[k].kind == Kind::Other("LISTBOX")
+                && let Some(raw) = c.raw.as_ref()
+            {
+                m.lists.push(crate::listbox::ListBox::from_spec(k, raw, c.var.as_ref().map(|v| v.name.clone())));
+            }
+            if m.objs[k].kind == Kind::Other("RADIOSTRIP") {
+                m.radios.push(Radio { strip: k, checked: vec![false; kids.len()], boxes: kids, choice: 0, fresh: true });
             }
         }
         for o in &d.objects {
@@ -330,9 +357,18 @@ impl Menu {
 
     /// `C2DButton::SetActive` (another kind's is C2D's, nothing): the focus state shown. (Its
     /// actions on event 2 -- scripts -- are the caller's to run.)
+    /// (lane n7) A C2DButton subclass kept as `Kind::Other` (CRadioStrip, CCheckBox): SetActive's
+    /// ONACTIVATE is C2DButton's.
+    pub fn is_subbutton(&self, o: usize) -> bool {
+        matches!(self.objs[o].kind, Kind::Other("RADIOSTRIP") | Kind::Other("CHECKBOX"))
+    }
+
     pub fn set_active(&mut self, o: usize) {
-        if self.objs[o].kind == Kind::Button && self.can_input[o] {
+        if (self.objs[o].kind == Kind::Button || self.is_subbutton(o)) && self.can_input[o] {
             self.show(o, ACTIVE);
+            self.activated.push(o);
+        } else if self.objs[o].kind == Kind::Other("LISTBOX") {
+            // CUIListBox::SetActive (no input test): its runs are the caller's (run_activated)
             self.activated.push(o);
         }
     }
@@ -410,8 +446,11 @@ impl Menu {
 
     /// `C2DButton::SetNormal`.
     pub fn set_normal(&mut self, o: usize) {
-        if self.objs[o].kind == Kind::Button && self.can_input[o] {
+        if (self.objs[o].kind == Kind::Button || self.is_subbutton(o)) && self.can_input[o] {
             self.show(o, NORMAL);
+        }
+        if let Some(l) = self.lists.iter_mut().find(|l| l.obj == o) {
+            l.pressed = false;
         }
     }
 
