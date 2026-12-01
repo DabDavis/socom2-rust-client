@@ -500,7 +500,7 @@ impl Sender {
                 self.update_starts();
                 // (lane n11) an object of this client's whose bytes the caller keeps: the record's line is the
                 // comparison, the update DME's own pass over the caller's bytes
-                self.own_pass(next_time, *index);
+                self.own_pass(next_time, index.wrapping_add(1));
                 if self.own_fields && self.client.as_ref().is_some_and(|c| c.objects.iter().any(|o| o.index == *index && !o.taken)) {
                     self.own_want.push((*index, *class, *n, pairs.clone()));
                     return;
@@ -939,9 +939,9 @@ impl Sender {
         if !cl.joined {
             return;
         }
-        // (lane n14) DME's pass goes by object index (`func_0061A488`): our objects below an update the record drives
-        // (the host's game object, index 0) come before it, the rest after it -- the host's persona (1) after its
-        // game object's major-state update, as the record sends them
+        // (lane n14) DME's pass goes by object index (`func_0061A488`): at an update the record shows for object k our
+        // objects through k are passed (k's own, if ours), the rest later -- the host's persona (1) after its game
+        // object's (0, the record's) major-state update, as the record sends them
         let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken && o.index < below && !self.own_passed.contains(&o.index)).map(|o| o.index).collect();
         self.own_passed.extend(&idx);
         let mut recs = vec![];
