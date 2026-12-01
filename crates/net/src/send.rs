@@ -38,7 +38,8 @@
 //!   connection's first key) DME's and rt_p2p's own records are made too ([`crate::client::Client::host`]): rt_p2p's
 //!   Info and tag, the connect's StreamAnnounce+ClientConnects+ClientState (its voice info's word the record's), the
 //!   ClientStates, JoinAccept and the delay value, the ClientUpdates (NetClientJoins', the tag callback's), the full
-//!   updates of its objects (their bytes the record's: the game's); an ObjectFree (the game's delete) stays taken.
+//!   updates of its objects (their bytes the record's: the game's); (lane n13) an ObjectFree (`NetFreeObject` on an object
+//!   it made: [`crate::client::Client::free`]), its instant the record's.
 //!   (lane n11) On the JOINER (the end that
 //!   sends a connection's first key) DME's and rt_p2p's own records are MADE ([`crate::client`]): the tags, the
 //!   ready, the connect's StreamAnnounce+ClientConnects+ClientState, the join's announcement, the ClientStates and
@@ -271,7 +272,13 @@ fn made_here(r: &Record, host: bool) -> bool {
     matches!(
         r,
         Record::Dme(
-            Dme::ClientState(_) | Dme::StateReply(_) | Dme::ClientUpdate(_) | Dme::ClientConnects(_) | Dme::StreamAnnounce(_) | Dme::FullUpdate(_)
+            Dme::ClientState(_)
+                | Dme::StateReply(_)
+                | Dme::ClientUpdate(_)
+                | Dme::ClientConnects(_)
+                | Dme::StreamAnnounce(_)
+                | Dme::FullUpdate(_)
+                | Dme::ObjectFree(_)
         )
     ) || host && matches!(r, Record::Dme(Dme::JoinAccept(_) | Dme::WorldValue(_)))
 }
@@ -1068,6 +1075,12 @@ impl Sender {
                         cl.set_head(i, u.head.x03, u.head.status, u.head.owner);
                         *self.report.instants.entry("zNetCreateObject").or_default() += 1;
                     }
+                }
+                // (lane n13) the game's NetFreeObject on an object of ours (a grenade gone off: UpdateLocalGrenade at
+                // m_grenadestate 3) -- its instant the record's (the game's call; no game-level line marks it)
+                Record::Dme(Dme::ObjectFree(i)) if cl.objects.iter().any(|o| o.index == *i) => {
+                    made.extend(cl.free(*i));
+                    *self.report.instants.entry("NetFreeObject").or_default() += 1;
                 }
                 _ => {}
             }

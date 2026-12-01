@@ -523,6 +523,17 @@ impl Client {
         out
     }
 
+    /// (lane n13) The game's `NetFreeObject` on an object this client made (dme.c -> `func_006161D0`: its creator is us
+    /// -> `NetFreeLocalObject`): `NetFreeRemoteObject` frees it here (its status no longer 2, so the next
+    /// `zNetCreateObject` may take its index again, and no pass sends it), then `func_00615DE0(80, world, -1,
+    /// data_00686A30, 2, &index)` tells every client -- class 80 (RT's type 6, reliable and sequenced), the index alone.
+    /// Answers nothing for an object not made here (a remote one is only freed: `NetFreeRemoteObject`, no message).
+    pub fn free(&mut self, index: u16) -> Vec<Out> {
+        let Some(k) = self.objects.iter().position(|o| o.index == index) else { return vec![] };
+        self.objects.remove(k);
+        vec![dme_out(Dme::ObjectFree(index), vec![], "ObjectFree")]
+    }
+
     /// The game's bytes of a made object now (the caller's, e.g. `UpdateLocalPersona`'s writes).
     pub fn set_data(&mut self, index: u16, data: &[u8]) {
         if let Some(o) = self.objects.iter_mut().find(|o| o.index == index)
