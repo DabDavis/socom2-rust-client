@@ -2186,6 +2186,7 @@ dependencies = [
  "gamez",
  "gs",
  "iso",
+ "net",
  "oracle",
  "pkt",
  "png",

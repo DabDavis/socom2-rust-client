@@ -251,6 +251,19 @@ that cannot fail will lie).
     refused.
   - A design's `LIBRARIES UIVAR name` is the UI variable's string (mission.rdr's `UiVars`:
     EQUIPMENT_LIBRARY for dlg_equipment_main): `Design::load_with`; op 24 has no UI variables.
+- **The LAN front end** (`ui::lan`, `ui::listbox`; lane n7, README's row). Its traps:
+  - A RADIOSTRIP and a CHECKBOX are C2DButton subclasses (`Menu::is_subbutton`): SetActive runs their
+    ONACTIVATE. The strip's FIRST Tick (LoadSpec's `m_444`) shows the choice and presses it -- the chosen
+    box's ONCHECK runs then (dlgNetLogin's OpenCardOne), at the end of the frame after the load.
+  - A list box is rebuilt by `CUIVariable::UpdateDependents`: every Set of a watched variable (`Scene::set_list`,
+    `var_changed`) remakes its rows and runs its event-46 actions; set a list variable any other way and the box
+    never hears of it. HandlePad's action walk reads `pad->m_state[Event]` for codes past 16 (CPad's padding and
+    pressure floats): never a parsed state but UP (refused).
+  - The software keyboard is the player's text entry: `lan::SkbEvent`s are the caller's (the replay's from the
+    record's variable and `skb_done`); while it shows it takes the pad.
+  - The network's answers the commands wait on are `lan::NetAnswer`s, given per frame (InitNetwork's link: the
+    port's IOP stand-in timing; the valve is set the call BEFORE the one that answers done).
+  - The port is x86: `(int)(1.0f / 0.0f)` is 0x80000000, so a VCLOCK record's procTime 0 keeps lodLevel 100.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
