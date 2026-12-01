@@ -273,6 +273,15 @@ that cannot fail will lie).
   - (lane n8) The network's events reach the menus at RT's read or the handler's entry, not at the datagram's
     arrival line: a game info at `call sceBInetRecvFrom(..) -> 414` (a frame after its `in` line), the Game Signal at
     `msg in Game Signal`, the net time (`zNetGetTime` is `m_net_time`, the frame's DME update) before the menus.
+  - (lane n9) The session's events come from the datagrams (`replay::run_keyed`: `net::recv::Feed` with OVL2's keys,
+    events at RT's reads); a DME callback's input is DME's client table (`Receiver::clients`, `my_state`), our own
+    client index and state learned from what we send. `zNetGetMyGameClientIndex` is the network's
+    (`NetAnswer::MyClient`): a joiner left at 0 takes the host's persona for its own.
+  - (lane n9) UpdatePersonaLists puts the TERRORISTS into BSEALLISTVAR and the SEALs into BTERRLISTVAR (the game's
+    own crossing: `m_uiv_SealList->Set(&terrs)`). CZNetGame's `m_124` (the game object's byte 0x20) is never written
+    before a round's end: the port's heap (0xdc), not compared.
+  - (lane n9) `SuspendMenuInput` is the MENU's `m_900`: CGameMenu::Clear zeroes it, so a switch ends it (join_game's 60 s
+    outlived its screen here and swallowed the ready press).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

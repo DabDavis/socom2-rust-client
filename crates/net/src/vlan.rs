@@ -99,3 +99,26 @@ impl<S: Read + Write> Peer<S> {
         self.sock.write_all(&b)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list goes over the socket as net.c lays it out and comes back the same.
+    #[test]
+    fn a_field_list_round_trips() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (mut a, mut b) = (Peer { sock: a }, Peer { sock: b });
+        let d = Dgram { src: [10, 0, 0, 2], dst: [10, 0, 0, 255], sport: 3658, dport: 3658, data: vec![1, 2, 3] };
+        a.send(7, &[d.clone(), Dgram { data: vec![], ..d.clone() }]).unwrap();
+        let (f, ds) = b.recv().unwrap().unwrap();
+        assert_eq!((f, ds.len()), (7, 2));
+        assert_eq!(ds[0], d);
+        // the head as net.c's lan_dgram: host-order addresses, ports, length, little-endian
+        let mut w = vec![];
+        d.put(&mut w);
+        assert_eq!(&w[..16], &[2, 0, 0, 10, 0xff, 0, 0, 10, 0x4a, 0x0e, 0x4a, 0x0e, 3, 0, 0, 0]);
+        drop(a);
+        assert!(b.recv().unwrap().is_none());
+    }
+}
