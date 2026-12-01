@@ -35,7 +35,16 @@ pub struct Report {
 /// run starts from (the boot's `dlgIntroScreen.rdr`, or a later screen with the record's valves
 /// before it), at most `limit` frames, `verbose` every frame's lines. None: the record never loads
 /// the screen.
-pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbose: bool) -> Option<Report> {
+pub fn run(fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbose: bool) -> Option<Report> {
+    run_keyed(fe, frames, screen, limit, verbose, None)
+}
+
+/// (lane n9) [`run`] with the session's software key pair (OVL2's: `net::crypt::KeyPair::software`): a LAN
+/// record's datagrams are then taken in by `net::recv::Feed` -- the peer's bytes, as RT reads them -- and the
+/// network's events the menus hear (a host's game info, an info request, the Game Signal, a client's connect
+/// and join, the game and persona objects' callbacks) come from what it decodes, not from the record's lines.
+pub fn run_keyed(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbose: bool, key: Option<net::crypt::KeyPair>) -> Option<Report> {
+    let mut feed = key.map(net::recv::Feed::new);
     let mut out = String::new();
     let k = frames.iter().position(|f| f.screens.iter().any(|s| *s == screen))?;
     // the valves as they stood before the screen's frame
@@ -95,7 +104,10 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
         if let Some((var, edit)) = fe.s.lan.skb.clone() {
             fe.s.lan.skb_events = skb_events(f, &var, &edit);
         }
-        fe.s.lan.answers = net_answers(&frames[..=i], frames.get(i + 1));
+        fe.s.lan.answers = net_answers(&frames[..=i], frames.get(i + 1), feed.is_none());
+        if let Some(feed) = feed.as_mut() {
+            fe.s.lan.answers.extend(feed_answers(feed, f));
+        }
         if modelled(i) {
             fe.dynamic_lod(frames[i - 1].proc_time.unwrap());
         }
@@ -330,7 +342,7 @@ fn skb_events(f: &Frame, var: &[u8], edit: &[u8]) -> Vec<crate::lan::SkbEvent> {
 
 /// (lane n7) The network's answers a recorded frame shows: InitNetwork's link (its UI line's
 /// done/waiting past the call that starts the machine).
-fn net_answers(upto: &[Frame], next: Option<&Frame>) -> Vec<crate::lan::NetAnswer> {
+fn net_answers(upto: &[Frame], next: Option<&Frame>, from_lines: bool) -> Vec<crate::lan::NetAnswer> {
     let f = upto.last().unwrap();
     let calls = |f: &Frame, v: &str| -> Vec<bool> {
         f.ui.iter()
@@ -344,6 +356,15 @@ fn net_answers(upto: &[Frame], next: Option<&Frame>) -> Vec<crate::lan::NetAnswe
     // (lane n8) the frame's net time: the DME update's last NetGetTime ([net] F time net T -> r)
     if let Some(t) = f.net.iter().rev().find_map(|l| l.split(" time net ").nth(1)?.split(' ').next()?.parse::<i32>().ok()) {
         out.push(crate::lan::NetAnswer::Time(t));
+    }
+    // (lane n9) with the session's keys every event below comes from the datagrams ([`feed_answers`])
+    let init = calls(f, "InitNetwork(");
+    let up_next = next.is_some_and(|n| calls(n, "InitNetwork(").first() == Some(&true));
+    if !from_lines {
+        for (k, _) in init.iter().enumerate() {
+            out.push(crate::lan::NetAnswer::LinkUp(up_next && k + 1 == init.len()));
+        }
+        return out;
     }
     // (lane n8) a host's game info heard: RT reads it (`call sceBInetRecvFrom(..) -> 414`) -- the
     // datagram the k-th such read takes is the k-th 414-byte one in (unconnected, never sealed)
@@ -404,10 +425,45 @@ fn net_answers(upto: &[Frame], next: Option<&Frame>) -> Vec<crate::lan::NetAnswe
         }
     }
     // the link seen up at the call before the one that answers done (the machine's Finish)
-    let init = calls(f, "InitNetwork(");
-    let up_next = next.is_some_and(|n| calls(n, "InitNetwork(").first() == Some(&true));
     for (k, _) in init.iter().enumerate() {
         out.push(crate::lan::NetAnswer::LinkUp(up_next && k + 1 == init.len()));
+    }
+    out
+}
+
+/// (lane n9) The frame's `[net]` lines taken in by the session's receiving half (`net::recv::Feed`: the
+/// datagrams at RT's reads, decoded with the session's keys): what DME hands the game, as the menus hear it.
+fn feed_answers(feed: &mut net::recv::Feed, f: &Frame) -> Vec<crate::lan::NetAnswer> {
+    use crate::lan::NetAnswer as A;
+    use net::recv::Event as E;
+    let mut out = vec![];
+    for l in &f.net {
+        let mine = feed.rx.my_client;
+        let got = feed.line(&format!("[net] {l}"));
+        // this console's DME client index, as its own records name it
+        if let Some(c) = feed.rx.my_client.filter(|&c| Some(c) != mine) {
+            out.push(A::MyClient(c));
+        }
+        let Some((_, events)) = got else { continue };
+        for e in events {
+            match e {
+                E::Msg(net::app::Msg::LanGameInfo(i)) => out.push(A::GameInfo(i)),
+                E::Msg(net::app::Msg::LanInfoRequest(q)) => out.push(A::InfoRequest(q.m_0, q.m_4)),
+                E::Msg(net::app::Msg::GameSignal(p)) => out.push(A::GameSignal(p)),
+                E::ClientConnects { client } => out.push(A::ClientConnects { client, flags: 0 }),
+                E::ClientJoins { client, valid } => out.push(A::ClientJoins { client, valid }),
+                E::Create { client, index } | E::Update { client, index, field: _ } if feed.rx.objects.contains_key(&index) => {
+                    let o = &feed.rx.objects[&index];
+                    let field = match e {
+                        E::Update { field, .. } => Some(field),
+                        _ => None,
+                    };
+                    out.push(A::Object { class: o.class, client, index, field, data: o.data.clone() });
+                }
+                E::Free { index } => out.push(A::Free { index }),
+                _ => {}
+            }
+        }
     }
     out
 }

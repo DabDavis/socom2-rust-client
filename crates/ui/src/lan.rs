@@ -13,6 +13,8 @@ use crate::equip::{UIVL_PERMANENT, UIVL_TEMPORARY, UiValue, UiVars};
 use crate::exec::Zanim;
 use gamez::rdr::{self, Data, Value};
 
+pub mod session;
+
 /// `UIVAR_SESSION` (zui.h: 1, as UIVL_TEMPORARY).
 pub const UIVAR_SESSION: u8 = UIVL_TEMPORARY;
 
@@ -81,6 +83,23 @@ pub struct Lan {
     /// (lane n8) `theNetwork.m_net_time` (`zNetGetTime`): the frame's DME update's NetGetTime, the
     /// caller's ([`NetAnswer::Time`]).
     pub net_time: i32,
+    /// (lane n9) `data_00440EC0`: each client's connect word kept by a console not the master (`| 0x100`),
+    /// cleared at its join; `data_00440F20`, the last connect's arguments (client, word).
+    pub client_words: [i32; 24],
+    pub connect_args: Option<(u8, i32)>,
+    /// (lane n9) The lobby's events the callbacks raise (`data_0044F3C8(name, 0)`: the menu's
+    /// RunEventAnim), by code: run before the menus' tick.
+    pub events: Vec<(u8, Option<Vec<u8>>)>,
+    /// (lane n9) The remote objects the callbacks were handed (class, client, data), by index.
+    pub objects: std::collections::BTreeMap<u16, (u8, i32, Vec<u8>)>,
+    /// (lane n9) `m_game_object_index`: the session master's game object.
+    pub game_object: Option<u16>,
+    /// (lane n9) `theNetwork.m_e8`: a LAN game's key (the password's hash; 0 without one).
+    pub password_key: i32,
+    /// (lane n9) `data_004412D8`: the sides swapped.
+    pub sides_swapped: bool,
+    /// (lane n9) `g_can_use_ready` set (UIReadyToLoad pressed once).
+    pub ready_pressed: bool,
 }
 
 /// (lane n8) What `CZLANLobby::CreateGame` keeps of the menus in `m_info` (GetGameInfo brings the
@@ -118,6 +137,24 @@ pub struct NetGame {
     pub c8: i32,
     /// `m_launch_time` (net time, ms).
     pub launch_time: i32,
+    /// (lane n9) The clock: `m_clock_running` (Initialize's 1: `clock_stopped` false), `m_round_clock`
+    /// (ms left), `m_max_game_time` (ms), its word `m_4` (func_002A6AC0's).
+    pub clock_stopped: bool,
+    pub round_clock: u32,
+    pub max_game_time: u32,
+    pub clock: i32,
+    /// (lane n9) `m_net_start_flag`, `m_d4`, `m_game_type`, `m_e3_round_count`, `m_120`, `m_124`, `m_128`,
+    /// `m_111`, `m_cd`, `m_respawn`.
+    pub net_start_flag: u8,
+    pub d4: u8,
+    pub game_type: u8,
+    pub e3_round_count: u8,
+    pub m_120: u8,
+    pub m_124: u8,
+    pub m_128: u8,
+    pub m_111: u8,
+    pub cd: bool,
+    pub respawn: bool,
 }
 
 /// `TEAM_SEALS`, `TEAM_TERRORISTS` (fts_net_persona.cpp), the spectators' bit.
@@ -137,6 +174,9 @@ pub struct Persona {
     /// `m_40`, `m_41`: the persona's major and minor states.
     pub major: u8,
     pub minor: u8,
+    /// (lane n9) `m_2e` the clan tag, `m_42` the rank (`GetRankLevel(-1)`).
+    pub clan: Vec<u8>,
+    pub rank: u8,
 }
 
 /// (lane n8) The personas and the sides' counts (`data_00441448` terrorists, `..50` SEALs, `..58`
@@ -149,6 +189,8 @@ pub struct Personas {
     pub slot: u8,
     /// `zNetGetMyGameClientIndex()`.
     pub my_client: i32,
+    /// (lane n9) `data_00441580`: each client's slot held ahead of its persona ([`session::pending_slot`]).
+    pub pending: [u8; 24],
 }
 
 /// (lane n7) What the LAN front end hands the network.
@@ -170,8 +212,11 @@ pub enum LanSend {
     /// two words.
     GameInfo(Box<net::app::LanGameInfo>),
     /// (lane n8) `CZGameState::UpdateLocalGame`: the session master's game object written again (the
-    /// database, the clock, the flags, the mission sequence).
-    LocalGame,
+    /// database, the clock, the flags, the mission sequence). (lane n9) The object as Rust builds it, the
+    /// node count 0 (`zdb::NodeUniverse`'s: the world's, not the menus').
+    LocalGame(Box<session::GameObject>),
+    /// (lane n9) `SendGameSignalMessage`: the session master's Game Signal to a client.
+    GameSignal { to: u8, packet: net::app::GameSignal },
 }
 
 /// The room's game as the menus read it (zNetMediusRoom.cpp's RoomGame: the info heard).
@@ -244,6 +289,20 @@ pub enum NetAnswer {
     /// (lane n8) A console's info request (`cbLANInfoRequest`: the asker's address word, the value):
     /// the host answers with its game's info ([`LanSend::GameInfo`]).
     InfoRequest(i32, i32),
+    /// (lane n9) DME's connect callback (`zRemoteClientConnectsCallback`): the client and its word
+    /// (`ClientConnectArgs::m_10`: a spectator's bit 0, a clan game's side bit 1, a LAN game's password hash).
+    ClientConnects { client: u8, flags: i32 },
+    /// (lane n9) DME's join callback (`zRemoteClientJoinsCallback`): the client and the session's valid
+    /// clients then (`zNetGetValidGameClientCount`).
+    ClientJoins { client: u8, valid: u32 },
+    /// (lane n9) A remote object made (`field` None: the class's creation callback) or updated (`field` -1
+    /// every field, else that field's id: the update callback): its class, owner, index and data as DME holds it.
+    Object { class: u8, client: i32, index: u16, field: Option<i32>, data: Vec<u8> },
+    /// (lane n9) A remote object freed.
+    Free { index: u16 },
+    /// (lane n9) `zNetGetMyGameClientIndex()`: this console's DME client index (the host's 0, a joiner's the
+    /// index the host's rt_p2p Info gave it).
+    MyClient(u8),
 }
 
 /// (lane n7) What the software keyboard (`zui/zui_skb*.cpp`) hands the menu. Its keys, cursor, scaling
@@ -478,9 +537,29 @@ impl crate::fe::Scene {
                 self.my_minor_state(z, 1);
                 if self.lan.session_master {
                     self.lan.net_game.major_state = 1;
-                    self.lan.sent.push(LanSend::LocalGame);
+                    self.update_local_game(z);
                 }
                 self.update_local_persona(z);
+                true
+            }
+            // (lane n9) UICheckTeamStatus: the net game there and, off the session master, a team given
+            b"CHECKTEAMSTATUS" => self.lan.session_master || self.lan.personas.team != 0,
+            // (lane n9) UIReadyToLoad: past g_can_use_ready (zNetGetLocalTime + 5 s after each press) a late
+            // joiner loads, anyone else toggles ready (ToggleReady -> UpdateLocalPersona)
+            b"READYTOLOAD" => {
+                if self.lan.ready_pressed {
+                    z.refused.get_or_insert("ReadyToLoad a second time (g_can_use_ready: zNetGetLocalTime, not modelled)".into());
+                    return Some(true);
+                }
+                self.lan.ready_pressed = true;
+                if self.lan.net_game.late_joiner {
+                    self.my_major_state(z, 2);
+                    self.my_minor_state(z, 1);
+                } else {
+                    let m = if self.lan.net_game.my_minor == 2 { 1 } else { 2 };
+                    self.my_minor_state(z, m);
+                    self.update_local_persona(z);
+                }
                 true
             }
             b"CHECKFORCEDLAUNCH" => {
@@ -523,7 +602,7 @@ impl crate::fe::Scene {
             b"FORCEMEDIUSSTATUSREPORT" => {
                 // data_0066A5F8 = 1 (Medius' status report, not on the LAN); the master's game object
                 if self.lan.network && self.lan.session_master {
-                    self.lan.sent.push(LanSend::LocalGame);
+                    self.update_local_game(z);
                 }
                 true
             }
@@ -584,7 +663,7 @@ impl crate::fe::Scene {
                     if index > 0 {
                         self.mission = Some(format!("mp{index}").into_bytes());
                     }
-                    self.lan.sent.push(LanSend::LocalGame);
+                    self.update_local_game(z);
                 }
                 let db = self.mission.clone().unwrap_or_default();
                 self.pre_open(z, &db);
@@ -660,7 +739,7 @@ impl crate::fe::Scene {
                     self.network_game_init(z);
                 }
                 if self.lan.session_master {
-                    self.lan.sent.push(LanSend::LocalGame);
+                    self.update_local_game(z);
                 }
                 true
             }
@@ -751,7 +830,8 @@ impl crate::fe::Scene {
                 z.set_valve(i, x);
             }
         }
-        self.lan.net_game = NetGame::default();
+        // (lane n9) m_112, the start flag: Initialize's 1
+        self.lan.net_game = NetGame { net_start_flag: 1, ..NetGame::default() };
     }
 }
 
@@ -806,52 +886,71 @@ impl crate::fe::Scene {
             x.minor = g.my_minor;
             x.team = team;
             x.slot = slot;
+            // (lane n9) the lists rebuilt
+            self.update_persona_lists(z);
         }
     }
 
-    /// (lane n8) `CZPersonaState::CheckStateSwitch`: the sides counted (`func_002C4500`: the team-full
-    /// valve), the empty-side valve (mp_team_unbalance); the major state's moves (refused past the
-    /// menus' unknown state for now).
+    /// `CZPersonaState::CheckStateSwitch` (OVL1 0x2C3CF0; lanes n8, n9): the sides counted (func_002C4500: the
+    /// team-full valve), the empty-side valve (mp_team_unbalance), then the session's major state's moves -- in
+    /// the menus the master copies its states into its persona and starts the loading when everyone is ready
+    /// (AllReadyToLoad) and no side is empty; loading, this client follows once ready (or the ten-second
+    /// launch); in play a ready client from the menus loads; at the game's end a client not in the menus ends.
     fn check_state_switch(&mut self, z: &mut Zanim) {
-        let p = &mut self.lan.personas;
-        p.sides = [0; 4];
-        for x in &p.list {
-            let k = match x.team {
-                TEAM_TERRORISTS => 0,
-                TEAM_SEALS => 1,
-                t if t & TEAM_SPECTATORS != 0 => 2,
-                _ => 3,
-            };
-            p.sides[k] += 1;
-        }
+        self.count_sides(z, false);
+        let p = &self.lan.personas;
         let full = z.valve_create(b"mp_teams_too_big", 1);
-        z.set_valve(full, i32::from(p.sides[0] > 8 || p.sides[1] > 8));
         let manned = p.sides[0] != 0 && p.sides[1] != 0 || self.lan.net_game.a8 || z.valves[full].value != 0;
         let u = z.valve_create(b"mp_team_unbalance", 1);
         z.set_valve(u, i32::from(!manned && !self.lan.net_game.ten_second_launch));
-        match self.lan.net_game.major_state {
+        let g = self.lan.net_game.clone();
+        match g.major_state {
             0 => {}
-            // MENUS: the master copies its states into its persona (update_local_persona does after
-            // this) and starts the loading when everyone is ready and no side is empty
-            1 if self.lan.session_master => {
-                if z.valves[u].value == 0 {
-                    z.refused.get_or_insert("CheckStateSwitch: AllReadyToLoad (no side empty)".into());
+            1 => {
+                if self.lan.session_master {
+                    let me = self.lan.personas.my_client;
+                    if let Some(x) = self.lan.personas.list.iter_mut().find(|x| x.client == me) {
+                        x.major = g.my_major;
+                        x.minor = g.my_minor;
+                        if self.all_ready_to_load(z) && z.valves[u].value == 0 {
+                            self.lan.net_game.major_state = 2;
+                            self.my_major_state(z, 2);
+                            self.update_local_game(z);
+                        }
+                    }
                 }
             }
-            1 => {}
+            // (JoinAsSpectator: no spectators on these records' path)
+            2 => {
+                if g.my_major == 1 && (g.my_minor == 2 || g.ten_second_launch) {
+                    self.my_major_state(z, 2);
+                }
+            }
+            3 => {
+                if g.my_major == 1 && g.my_minor == 2 {
+                    self.my_major_state(z, 2);
+                    self.my_minor_state(z, 1);
+                }
+            }
+            6 => {
+                if g.my_major != 1 {
+                    self.my_major_state(z, 6);
+                }
+            }
             m => {
-                z.refused.get_or_insert(format!("CheckStateSwitch in major state {m}"));
+                self.my_major_state(z, m);
+                self.my_minor_state(z, 1);
             }
         }
     }
 
     /// (lane n8) `CZNetGame::MyMajorGameState`, `MyMinorGameState`: the state and its valve.
-    fn my_major_state(&mut self, z: &mut Zanim, s: u8) {
+    pub(crate) fn my_major_state(&mut self, z: &mut Zanim, s: u8) {
         self.lan.net_game.my_major = s;
         let v = z.valve_create(b"mp_major_game_state", 1);
         z.set_valve(v, s as i32);
     }
-    fn my_minor_state(&mut self, z: &mut Zanim, s: u8) {
+    pub(crate) fn my_minor_state(&mut self, z: &mut Zanim, s: u8) {
         self.lan.net_game.my_minor = s;
         let v = z.valve_create(b"mp_minor_game_state", 1);
         z.set_valve(v, s as i32);

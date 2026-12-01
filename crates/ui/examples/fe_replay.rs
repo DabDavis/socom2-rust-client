@@ -16,6 +16,15 @@ fn main() {
     let log = String::from_utf8_lossy(&gamez::runlog::read(format!("{dir}/run.log")).expect("run.log")).into_owned();
     let frames = parse(&log);
     let fe = Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end's data");
-    let r = ui::replay::run(fe, &frames, &screen, limit, verbose).expect("the screen's frame");
+    // (lane n9) a LAN record's datagrams taken in with the session's keys (OVL2's software key pair)
+    let key = frames.iter().any(|f| !f.net.is_empty()).then(software_key).flatten();
+    let r = ui::replay::run_keyed(fe, &frames, &screen, limit, verbose, key).expect("the screen's frame");
     print!("{}", r.text);
+}
+
+/// OVL2's software key pair (the disc's overlays: SOCOM_ISO).
+fn software_key() -> Option<net::crypt::KeyPair> {
+    let mut disc = oracle::disc()?;
+    let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).ok()?;
+    net::crypt::KeyPair::software(|va, n| ovl.zsealetc.at(va, n).map(|s| s.to_vec()))
 }

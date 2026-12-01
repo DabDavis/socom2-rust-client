@@ -828,6 +828,8 @@ impl Frontend {
 
     /// `CGameMenu::Clear`'s scripts: the sets stopped and unloaded.
     fn clear(&mut self) {
+        // (lane n9) m_900: the pad's suspension ends with the menu
+        self.s.suspend = 0.0;
         for n in std::mem::take(&mut self.sets) {
             self.z.unload_set(&mut self.s, &n);
         }
@@ -1021,8 +1023,21 @@ impl Frontend {
                 crate::lan::NetAnswer::GameInfo(i) => self.s.lan_game_info(&mut self.z, &i),
                 crate::lan::NetAnswer::GameSignal(p) => self.s.lan_game_signal(&mut self.z, &p),
                 crate::lan::NetAnswer::InfoRequest(a, b) => self.s.lan_info_request(&self.z, (a, b)),
+                crate::lan::NetAnswer::ClientConnects { client, flags } => self.s.lan_client_connects(&mut self.z, client, flags),
+                crate::lan::NetAnswer::ClientJoins { client, valid } => self.s.lan_client_joins(&mut self.z, client, valid),
+                crate::lan::NetAnswer::Object { class, client, index, field, data } => self.s.lan_object(&mut self.z, class, client, index, field, &data),
+                crate::lan::NetAnswer::MyClient(c) => self.s.lan.personas.my_client = c as i32,
+                crate::lan::NetAnswer::Free { index } => {
+                    if self.s.lan.objects.remove(&index).is_some_and(|o| o.0 == 1 || o.0 == 4) {
+                        self.z.refused.get_or_insert("a game or persona object freed".into());
+                    }
+                }
                 a => self.s.lan.answers.push(a),
             }
+        }
+        // (lane n9) the lobby's events the callbacks raised
+        for (e, arg) in std::mem::take(&mut self.s.lan.events) {
+            self.run_event(e, arg.as_deref());
         }
         self.tick_menu(dt, pad);
         self.render();

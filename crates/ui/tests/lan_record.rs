@@ -18,8 +18,17 @@ use ui::fe::record::{Frame, parse};
 /// (instance, frames held from boot, the command it stops at). (lane n8) The host through dlgCreateGame
 /// into dlgGameLobby, up to the joiner's join (player_join_count: DME's zRemoteClientJoinsCallback); the
 /// joiner through the game list, JoinMPGame, ConnectToGameServer and the Game Signal, up to the session's
-/// game object (its valves: RemoteGameUpdateCallback).
-const HOLD: [(usize, usize, &str); 2] = [(0, 3897, ""), (1, 3836, "")];
+/// game object (its valves: RemoteGameUpdateCallback). (lane n9) With the session's events from the
+/// datagrams (`net::recv::Feed`): both whole, through the ready states and AllReadyToLoad to the launch
+/// (SWITCHMENU(LOAD_SCREEN)) -- the record's last frame.
+const HOLD: [(usize, usize, &str); 2] = [(0, 4807, ""), (1, 4748, "")];
+
+/// OVL2's software key pair (the session's datagrams decoded as RT does).
+fn software_key() -> Option<net::crypt::KeyPair> {
+    let mut disc = oracle::disc()?;
+    let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).ok()?;
+    net::crypt::KeyPair::software(|va, n| ovl.zsealetc.at(va, n).map(|s| s.to_vec()))
+}
 
 fn rec_dir() -> String {
     std::env::var("SOCOM_LAN_REC").unwrap_or_else(|_| format!("{}/.cache/socom-n7/quiet", std::env::var("HOME").unwrap_or_default()))
@@ -57,12 +66,14 @@ fn lan_front_end_and_lobby_datagrams() {
         return;
     };
     let recs = [all.0, all.1];
+    let mut sent = vec![];
     for (i, held, stop) in HOLD {
         let fr = &recs[i];
         let fe = Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end's data");
-        let r = ui::replay::run(fe, fr, "dlgIntroScreen.rdr", usize::MAX, false).expect("the boot screen");
+        let r = ui::replay::run_keyed(fe, fr, "dlgIntroScreen.rdr", usize::MAX, false, software_key()).expect("the boot screen");
         println!("instance {i}: {} of {} frames, {} of {} commands, refused {:?}", r.frames_same, r.frames, r.cmds_same, r.cmds, r.refused);
-        assert!(r.frames_same >= held, "instance {i}: {}", r.text);
+        assert!(r.frames_same >= held.min(fr.len()), "instance {i}: {}", r.text);
+        sent.push(r.sent.clone());
         assert!(r.first_diff.is_none_or(|d| d == r.frames_same), "{}", r.text);
         if !stop.is_empty() {
             assert!(r.refused.as_deref().is_some_and(|x| x.contains("mission.rdr") || x.contains(stop)), "{:?}", r.refused);
@@ -157,16 +168,76 @@ fn lan_front_end_and_lobby_datagrams() {
         for l in f.net.iter().filter(|l| l.contains(" msg out Game Signal ")) {
             let hex = l.rsplit(' ').next().unwrap();
             let b: Vec<u8> = (0..hex.len() / 2).map(|j| u8::from_str_radix(&hex[2 * j..2 * j + 2], 16).unwrap()).collect();
-            // zRemoteClientConnectsCallback: the joiner, not a spectator, given the smaller side (the
-            // host's persona a terrorist: the SEALs, 2) at its first slot (0); the signal the master's
-            // major state (1, the menus), reason 0; data_004412D8 0, the net game's m_111 0
-            let db = vars.get("DBNAME").cloned().unwrap_or_default();
-            let mut mine = vec![];
-            net::wire::Wire::put(&ui::lan::game_signal(db.as_bytes(), major, 2, 0, 0, 0, 0), &mut mine);
-            assert_eq!(mine, b, "the Game Signal at field {}", f.field);
+            // (lane n9) zRemoteClientConnectsCallback's, from Rust's state: the side the counts give (the
+            // host's persona a terrorist: the SEALs, 2), that side's first free slot (0), the master's
+            // major state (1, the menus), GetTimeLeft (0) -- sent in the frame the ClientConnects is read
+            let mine: Vec<_> = sent[0].iter().filter_map(|(k, s)| match s {
+                ui::lan::LanSend::GameSignal { to, packet } => Some((*k, *to, packet.clone())),
+                _ => None,
+            }).collect();
+            let (k, to, p) = mine.get(n[3]).cloned().expect("Rust's Game Signal");
+            let mut w = vec![];
+            net::wire::Wire::put(&p, &mut w);
+            assert_eq!(w, b, "the Game Signal at field {}", f.field);
+            assert_eq!(fr0_index(&recs[0], f.field), Some(k), "the Game Signal's frame");
+            assert_eq!(to, 1);
             n[3] += 1;
         }
     }
         println!("held equal: {} host answers, {} joiner requests, {} game infos, {} Game Signals", n[0], n[1], n[2], n[3]);
     assert!(n.iter().all(|&x| x > 0));
+    // (lane n9) the session master's game object made from Rust's state (UpdateLocalGame): each field the
+    // host's DME sends (`[net] F field out 0 class 4 n N ID BYTES..`) equal to the object Rust last wrote by
+    // that frame, and the whole object the joiner received at its creation equal to the one Rust wrote before
+    // the host sent it -- all but the node count (field 6: zdb::NodeUniverse, the world's) and m_124 (field 11: the heap's)
+    let objs: Vec<(usize, ui::lan::session::GameObject)> = sent[0].iter().filter_map(|(k, s)| match s {
+        ui::lan::LanSend::LocalGame(g) => Some((*k, (**g).clone())),
+        _ => None,
+    }).collect();
+    let mut fields = 0;
+    for (fi, f) in recs[0].iter().enumerate() {
+        for l in f.net.iter().filter(|l| l.contains(" field out 0 class 4 ")) {
+            let hex = l.rsplit(' ').next().unwrap();
+            let b: Vec<u8> = (0..hex.len() / 2).map(|j| u8::from_str_radix(&hex[2 * j..2 * j + 2], 16).unwrap()).collect();
+            let g = objs.iter().rev().find(|(k, _)| *k <= fi).expect("Rust's game object").1.bytes();
+            let mut at = 0;
+            while at < b.len() {
+                let id = b[at];
+                let rg = net::recv::field_range(4, id).expect("a game object field");
+                let len = rg.len();
+                if id != 6 {
+                    assert_eq!(&b[at + 1..at + 1 + len], &g[rg], "the game object's field {id} sent at field {}", f.field);
+                    fields += 1;
+                }
+                at += 1 + len;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&gamez::runlog::read(format!("{}/1/run.log", rec_dir())).unwrap()).into_owned();
+    let mut got = None;
+    net::recv::run(&text, software_key().unwrap(), |field, e, rx| {
+        if let net::recv::Event::Create { index, .. } = e
+            && rx.objects[index].class == 4
+            && got.is_none()
+        {
+            got = Some((field, rx.objects[index].data.clone()));
+        }
+    });
+    let (field, mut data) = got.expect("the joiner's game object");
+    // the host sent it at the field before (its out line); Rust's object as written by the host's frame then
+    let k = fr0_index(&recs[0], field - 2).unwrap();
+    let mut g = objs.iter().rev().find(|(j, _)| *j <= k).unwrap().1.bytes();
+    data[22..24].fill(0);
+    g[22..24].fill(0);
+    // m_20 (the net game's m_124): CZNetGame's constructor and Initialize never write it before a round's
+    // end -- the port's heap left 0xdc; Rust holds 0 (field 11 is never sent incrementally in the lobby)
+    data[0x20] = 0;
+    assert_eq!(g, data, "the game object the joiner received (field {field})");
+    println!("game object: {fields} fields sent equal, the joiner's whole object equal");
+    assert!(fields > 0);
+}
+
+/// The frame index of the host's record whose lines hold `field` (the frame's F line closes it).
+fn fr0_index(fr: &[Frame], field: u32) -> Option<usize> {
+    fr.iter().position(|f| f.field >= field)
 }

@@ -16,5 +16,6 @@ net = { path = "../net" }
 
 [dev-dependencies]
 oracle.workspace = true
+overlay.workspace = true
 gs.workspace = true
 png = "0.18.1"

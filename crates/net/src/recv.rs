@@ -79,6 +79,13 @@ pub enum Event {
     Free { index: u16 },
     /// An application message handed to its handler.
     Msg(app::Msg),
+    /// (lane n9) A client connected to the session (`func_00614B18` over ClientConnectsPacketHandler: its record
+    /// marked connected, the world's client callback -> the game's connect callback, `zRemoteClientConnectsCallback`).
+    ClientConnects { client: u8 },
+    /// (lane n9) A client joined (ClientUpdatePacketHandler's first record of a client while this console's own
+    /// state is 4 or 5 -> NetClientJoins -> the client event 0 -> `zRemoteClientJoinsCallback`); `valid` the
+    /// session's valid clients then (`zNetGetValidGameClientCount`).
+    ClientJoins { client: u8, valid: u32 },
 }
 
 /// A connection's receive state (`RT_UDP_CONN`'s `nRecvSeq`, `x80`, the receive ring's reliable entries).
@@ -102,6 +109,12 @@ pub struct Receiver {
     pub ignored: BTreeMap<String, usize>,
     /// Datagrams dropped as duplicates or late.
     pub dropped: usize,
+    /// (lane n9) DME's client records as far as the game's callbacks read them: each remote client's
+    /// (connected, joined) -- `bConnected` set by func_00614B18, `field_00` by NetClientJoins.
+    pub clients: BTreeMap<u8, (bool, bool)>,
+    /// (lane n9) This console's own client state (`pLocal + 20`: its ClientState reports, 4 joined, 5 the
+    /// session's host).
+    pub my_state: u8,
 }
 
 fn newer(a: u32, b: u32) -> bool {
@@ -109,6 +122,28 @@ fn newer(a: u32, b: u32) -> bool {
 }
 
 impl Receiver {
+    /// (lane n9) `zNetGetValidGameClientCount` (func_00623090): this console and every client connected.
+    pub fn valid_clients(&self) -> u32 {
+        1 + self.clients.values().filter(|c| c.0).count() as u32
+    }
+
+    /// (lane n9) What this console sends that DME's own state follows: its client index (its ClientConnects,
+    /// its objects' creator byte) and its client state (its ClientState reports).
+    pub fn sent(&mut self, recs: &[Record]) {
+        for r in recs {
+            match r {
+                Record::Dme(Dme::FullUpdate(u)) => {
+                    self.my_client.get_or_insert(u.head.creator);
+                }
+                Record::Dme(Dme::ClientConnects(c)) => {
+                    self.my_client.get_or_insert(c.client);
+                }
+                Record::Dme(Dme::ClientState(c)) if Some(c.client) == self.my_client => self.my_state = c.state,
+                _ => {}
+            }
+        }
+    }
+
     /// A datagram from `peer`, decoded ([`crate::rt::Session::decode`]): what it hands the game, in order.
     pub fn datagram(&mut self, peer: &str, d: &Datagram) -> Vec<Event> {
         let c = self.conns.entry(peer.to_string()).or_default();
@@ -214,6 +249,31 @@ impl Receiver {
                 } else {
                     Event::Update { client: o.creator, index: h.index, field: -1 }
                 });
+            }
+            // (lane n9) a client's address and key: its record connected, once (func_00614B18 returns early
+            // for a connected one)
+            Record::Dme(Dme::ClientConnects(c)) => {
+                if Some(c.client) == self.my_client {
+                    return;
+                }
+                let e = self.clients.entry(c.client).or_default();
+                if !e.0 {
+                    e.0 = true;
+                    out.push(Event::ClientConnects { client: c.client });
+                }
+            }
+            // (lane n9) ClientUpdatePacketHandler: only while our own state is 4 or 5; a client's first record
+            // joins it (NetClientJoins)
+            Record::Dme(Dme::ClientUpdate(u)) => {
+                if !(4..=5).contains(&self.my_state) || Some(u.client) == self.my_client {
+                    return;
+                }
+                let e = self.clients.entry(u.client).or_default();
+                if !e.1 {
+                    e.1 = true;
+                    let valid = self.valid_clients();
+                    out.push(Event::ClientJoins { client: u.client, valid });
+                }
             }
             Record::Dme(Dme::ObjectFree(i)) => {
                 if self.objects.remove(i).is_some() {
@@ -324,11 +384,7 @@ impl Feed {
                     return None;
                 };
                 if let Body::Dme(recs) = &d.body {
-                    for r in recs {
-                        if let Record::Dme(Dme::FullUpdate(u)) = r {
-                            self.rx.my_client.get_or_insert(u.head.creator);
-                        }
-                    }
+                    self.rx.sent(recs);
                 }
             }
             // RT reads the socket (func_00640408): the datagram goes in at the read, not at its arrival
