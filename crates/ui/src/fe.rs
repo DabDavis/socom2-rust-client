@@ -715,12 +715,20 @@ impl Scene {
                 z.set_valve(i, value[0]);
             }
         }
-        // CloseVehicleRdr / OpenVehicleRdr, then CreateCustomCharTypes(m_vehicle_rdr, rdr)
+        // CloseVehicleRdr / OpenVehicleRdr, then CreateCustomCharTypes(m_vehicle_rdr, rdr) -- or, networked
+        // (`theNetwork.m_bNetwork`), CreateCustomCharTypes(rdr): each type fetched through chartype.rdr
         let vehicles = self.mission_rdr.as_mut().and_then(|f| f(db, b"vehicles.rdr"));
         if self.weapons.list.is_empty() {
             z.refused.get_or_insert("the custom character types with no weapon list (zweapon.rdr)".into());
         }
-        if let Err(e) = self.loadouts.create_custom(&rdr, vehicles.as_ref(), &*self.char_weapons, &self.weapons, &mut self.uivars) {
+        let made = if self.lan.network {
+            // RdrFetch_CharacterType's CRdrArchive::FindRdr("chartype.rdr", 0): the mission's readerm.zar's
+            let chartype = self.mission_rdr.as_mut().and_then(|f| f(db, b"chartype.rdr"));
+            self.loadouts.create_custom_net(&rdr, chartype.as_ref(), &*self.char_weapons, &self.weapons, &mut self.uivars)
+        } else {
+            self.loadouts.create_custom(&rdr, vehicles.as_ref(), &*self.char_weapons, &self.weapons, &mut self.uivars)
+        };
+        if let Err(e) = made {
             z.refused.get_or_insert(e);
         }
         self.uivars.set_str(b"DBNAME", db, crate::equip::UIVL_TEMPORARY);

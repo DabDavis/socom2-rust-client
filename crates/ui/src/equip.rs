@@ -637,6 +637,58 @@ impl Loadouts {
         Ok(())
     }
 
+    /// (lane n10) `CreateCustomCharTypes(rdr)` (networked, OVL1 0x2AF8C0): for each `UiVehicles` item (up to
+    /// the 32 names), the type `CCharacterType::RdrFetch_CharacterType(Name)` answers -- chartype.rdr's
+    /// navyseals, terrorists, then escortees group searched for the name (strcasecmp), the match's
+    /// `character` taken by GetByNameMod -- copied as `UiCharType<i+1>`: its weapons NOT padded (no
+    /// PadWeaponSlots on this path), its UI variables written, its name kept as the default. A name no
+    /// group holds (or a type not there) is the game's null `type->m_name`: refused.
+    pub fn create_custom_net(
+        &mut self,
+        mission: &Value,
+        chartype: Option<&Value>,
+        char_weapons: &dyn Fn(&[u8]) -> Option<Vec<CharWeap>>,
+        weapons: &Weapons,
+        vars: &mut UiVars,
+    ) -> Result<(), String> {
+        for n in self.def_names.iter_mut() {
+            n.clear();
+        }
+        let Some(list) = rdr::findtag(mission, b"UiVehicles").and_then(|f| f.value()) else { return Ok(()) };
+        let count = if list.is_array() { list.count() } else { 0 };
+        let Some(ct) = chartype else { return Err("RdrFetch_CharacterType with no chartype.rdr".into()) };
+        // CCharacterType::match_name_to_chartype: a group (an array) searched by "name", its "character"
+        let matched = |group: &[u8], name: &[u8]| -> Option<Vec<u8>> {
+            let l = rdr::findtag(ct, group).and_then(|f| f.value())?;
+            if !l.is_array() {
+                return None;
+            }
+            l.items().iter().find_map(|e| {
+                let n = rdr::find_string(e, b"name").flatten()?;
+                n.eq_ignore_ascii_case(name).then(|| rdr::find_string(e, b"character").flatten().map(<[u8]>::to_vec))?
+            })
+        };
+        for i in 0..count.min(32) {
+            let want = list.item(i).and_then(|it| rdr::find_string(it, b"Name").flatten()).unwrap_or(b"");
+            let ty = matched(b"navyseals", want).or_else(|| matched(b"terrorists", want)).or_else(|| matched(b"escortees", want));
+            let Some(w) = ty.as_deref().and_then(char_weapons) else {
+                return Err(format!(
+                    "RdrFetch_CharacterType({}): no type (the game's null m_name)",
+                    String::from_utf8_lossy(want)
+                ));
+            };
+            self.def_names[i] = ty.unwrap();
+            if self.custom[i].is_some() {
+                // Create answers 0 for a type that is there: the type kept (see create_custom)
+                self.update_ui_vars(i, weapons, vars);
+                continue;
+            }
+            self.custom[i] = Some(w);
+            self.update_ui_vars(i, weapons, vars);
+        }
+        Ok(())
+    }
+
     /// `UpdateCharWeaponUiVars(i)`: the first six weapons' descriptions ("(unknown)" for an item
     /// the list does not hold), "<NONE>" for the rest.
     pub fn update_ui_vars(&self, i: usize, weapons: &Weapons, vars: &mut UiVars) {

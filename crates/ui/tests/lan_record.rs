@@ -75,6 +75,11 @@ fn lan_front_end_and_lobby_datagrams() {
         assert!(r.frames_same >= held.min(fr.len()), "instance {i}: {}", r.text);
         sent.push(r.sent.clone());
         assert!(r.first_diff.is_none_or(|d| d == r.frames_same), "{}", r.text);
+        // (lane n10) a record that reaches CLoadState::Init: the MP launch's game state (the database,
+        // UiCharSet, the eight custom types out of chartype.rdr) equal to the port's [fe] D / L lines
+        if r.frames_same == fr.len() && fr.iter().any(|f| !f.load.is_empty()) {
+            assert_eq!(r.deploy, Some(true), "instance {i}: {}", r.text);
+        }
         if !stop.is_empty() {
             assert!(r.refused.as_deref().is_some_and(|x| x.contains("mission.rdr") || x.contains(stop)), "{:?}", r.refused);
         }
