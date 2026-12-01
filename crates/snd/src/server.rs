@@ -97,6 +97,27 @@ struct Voice {
     pm: i32,
 }
 
+/// lane snd9: an LFO, snd989.c's `struct lfo` (the IRX's 48-byte slot, four a sound: LFO_SETTINGS 0x4B50,
+/// started 0x2174, stepped 0x2370 on every other tick by 0x27D0, at most 10 running).
+#[derive(Default, Clone, Copy)]
+struct Lfo {
+    /// The shape: 0 none, 1 the cosine table, 2 square, 3 triangle, 4 saw, 5 random.
+    ty: i32,
+    /// 1 volume, 2 pan, 3 pitch mod, 4 bend, 5 another slot's rate, 6 its depth.
+    target: i32,
+    other: i32,
+    flags: i32,
+    running: bool,
+    depth: u32,
+    orig_depth: u32,
+    phase: i32,
+    step: u32,
+    orig_step: u32,
+    s18: i32,
+    s1c: i32,
+    range: i32,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Handler {
     used: bool,
@@ -117,8 +138,18 @@ struct Handler {
     app_pan: i32,
     lfo_pan: i32,
     cur_pan: i32,
+    /// The voices' pitch mod and bend (0x6500: app + LFO, the bend clamped); the app's and the LFOs'.
     pm: i32,
     pb: i32,
+    app_pm: i32,
+    app_pb: i32,
+    lfo_pm: i32,
+    lfo_pb: i32,
+    lfo: [Lfo; 4],
+    /// lane snd9: the child chain (STARTCHILDSOUND): the next after this one (+0x28; a root's first child) and
+    /// the one before (+0x24; a root's is none).
+    cnext: Option<usize>,
+    cprev: Option<usize>,
     group: i32,
     paused: bool,
     regs: [i8; 4],
@@ -271,6 +302,9 @@ pub struct Server<D: Disc> {
     pan_table: [[i16; 2]; 180],
     rnd_state: [u16; 250],
     rnd_index: usize,
+    /// lane snd9: the LFOs' shape 1 (.data 0x1B214, a cosine) and the running LFOs in list order (handler, slot).
+    lfo_sine: Vec<i16>,
+    lfo_list: Vec<(usize, usize)>,
     banks: Vec<Bank>,
     bank_token: u32,
     voices: [Voice; NVOICE],
@@ -315,6 +349,8 @@ impl<D: Disc> Server<D> {
             pan_table: [[0; 2]; 180],
             rnd_state: [0; 250],
             rnd_index: 0,
+            lfo_sine: vec![0; 2048],
+            lfo_list: Vec::new(),
             banks: vec![Bank::default(); NBANK],
             bank_token: 0x5B00_0000,
             voices: [Voice::default(); NVOICE],
@@ -419,7 +455,16 @@ impl<D: Disc> Server<D> {
         for i in 0..250 {
             self.rnd_state[i] = le16(&irx, at(0x1C404) + 2 * i);
         }
-        if self.pan_table[0][0] == 16383 && self.pan_table[90][0] == self.pan_table[90][1] && self.rnd_index < 250 {
+        for i in 0..2048 {
+            self.lfo_sine[i] = le16(&irx, at(0x1B214) + 2 * i) as i16;
+        }
+        if self.pan_table[0][0] == 16383
+            && self.pan_table[90][0] == self.pan_table[90][1]
+            && self.rnd_index < 250
+            && self.lfo_sine[0] == 32767
+            && self.lfo_sine[512] == 0
+            && self.lfo_sine[1024] == -32767
+        {
             Ok(())
         } else {
             Err(NoTables)
@@ -702,15 +747,24 @@ impl<D: Disc> Server<D> {
         }
     }
 
+    /// 0x6500: the pitch mod (app + LFO, 16 bits) and the bend (app + LFO, clamped) into the voices,
+    /// written unless the sound is paused.
     fn handler_repitch(&mut self, h: usize) {
+        {
+            let hd = &mut self.handlers[h];
+            hd.pm = (hd.app_pm + hd.lfo_pm) as i16 as i32;
+            hd.pb = (hd.app_pb + hd.lfo_pb).clamp(-32768, 32767);
+        }
         let hd = self.handlers[h];
         for i in 0..NVOICE {
             if hd.vmask & (1u64 << i) != 0 {
                 self.voices[i].pb = hd.pb;
                 self.voices[i].pm = hd.pm;
-                let v = self.voices[i];
-                let p = tone_pitch(self.tone(v.tone), v.note, v.fine, hd.pb, hd.pm);
-                self.spu.set_param(i / 24, i % 24, Param::Pitch, p as u16);
+                if !hd.paused {
+                    let v = self.voices[i];
+                    let p = tone_pitch(self.tone(v.tone), v.note, v.fine, hd.pb, hd.pm);
+                    self.spu.set_param(i / 24, i % 24, Param::Pitch, p as u16);
+                }
             }
         }
     }
@@ -736,6 +790,9 @@ impl<D: Disc> Server<D> {
     }
 
     fn handler_free(&mut self, h: usize) {
+        for k in 0..4 {
+            self.lfo_remove(h, k);
+        }
         for v in &mut self.voices {
             if v.h == Some(h) {
                 v.h = None;
@@ -744,16 +801,246 @@ impl<D: Disc> Server<D> {
         self.handlers[h].used = false;
     }
 
-    /// StopSound: its grains stop, its voices are keyed off now and are no longer its.
-    fn handler_stop(&mut self, h: usize) {
+    /// lane snd9: out of its chain (0xDC14's end: the one before takes its next).
+    fn handler_unlink(&mut self, h: usize) {
+        let (p, n) = (self.handlers[h].cprev, self.handlers[h].cnext);
+        if let Some(p) = p {
+            self.handlers[p].cnext = n;
+        }
+        if let Some(n) = n {
+            self.handlers[n].cprev = p;
+        }
+        self.handlers[h].cnext = None;
+        self.handlers[h].cprev = None;
+    }
+
+    /// StopSound (0xDC14): its grains stop, its voices are keyed off now and are no longer its; out of
+    /// its chain, and with `chain` (StopSound itself, 0xBAB8) the ones after it stopped too.
+    fn handler_stop(&mut self, h: usize, chain: bool) {
+        let nx = self.handlers[h].cnext;
         self.handler_kill_voices(h);
         self.handlers[h].vmask = 0;
         self.handler_free(h);
+        self.handler_unlink(h);
+        if let Some(nx) = nx {
+            if chain && self.handlers[nx].used {
+                self.handler_stop(nx, true);
+            }
+        }
+    }
+
+    // ---- lane snd9: LFOs, snd989.c's lfo_* (read from 989SND.IRX) -------------------------------------
+
+    /// 0x224C: off the list.
+    fn lfo_remove(&mut self, h: usize, k: usize) {
+        if !self.handlers[h].lfo[k].running {
+            return;
+        }
+        self.handlers[h].lfo[k].running = false;
+        if let Some(i) = self.lfo_list.iter().position(|&e| e == (h, k)) {
+            self.lfo_list.remove(i);
+        }
+    }
+
+    /// 0x286C: the target's range.
+    fn lfo_range(&mut self, h: usize, k: usize) {
+        let rec_vol = byte(&self.banks[self.handlers[h].bank].file, self.handlers[h].rec) as i8 as i32;
+        let l = &mut self.handlers[h].lfo[k];
+        match l.target {
+            1 => l.range = (rec_vol * l.depth as i32) >> 10,
+            2 => l.range = (l.depth.wrapping_mul(45) as i32) >> 8,
+            3 => l.range = (l.depth.wrapping_mul(0x17D) as i32) >> 6,
+            4 => l.range = (l.depth.wrapping_mul(0x7FFF) as i32) >> 10,
+            _ => {}
+        }
+    }
+
+    /// The shapes (the table at .data 0x1C21C) at the phase's whole part.
+    fn lfo_shape(&mut self, h: usize, k: usize, i: i32) -> i32 {
+        let l = self.handlers[h].lfo[k];
+        match l.ty {
+            1 => self.lfo_sine[(i & 2047) as usize] as i32,
+            2 => {
+                if i < l.s18 {
+                    0x7FFF
+                } else {
+                    -0x7FFF
+                }
+            }
+            3 => {
+                if i < 0x200 {
+                    i * 0x7FFF / 512
+                } else if i < 0x600 {
+                    0x7FFF - (i - 0x200) * 0xFFFE / 1024
+                } else {
+                    (i - 0x600) * 0x7FFF / 512 - 0x7FFF
+                }
+            }
+            4 => {
+                if i < 0x400 {
+                    i * 0x7FFF / 0x3FF
+                } else {
+                    (i - 0x400) * 0x7FFF / 1024 - 0x7FFF
+                }
+            }
+            5 => {
+                if i < 0x400 {
+                    if l.s1c == 0 {
+                        let a = self.rand();
+                        let b = self.rand();
+                        let l = &mut self.handlers[h].lfo[k];
+                        l.s1c = 1;
+                        l.s18 = -((a & 0x7FFF) as i32) * (b & 1) as i32;
+                    }
+                } else if l.s1c == 1 {
+                    let a = self.rand();
+                    let l = &mut self.handlers[h].lfo[k];
+                    l.s1c = 0;
+                    l.s18 = ((a & 0x7FFF) as i32 - 0x3FFF) * 2;
+                }
+                self.handlers[h].lfo[k].s18
+            }
+            _ => 0,
+        }
+    }
+
+    /// 0x2370: one step; 1 = the volume or pan changed, 2 = the pitch.
+    fn lfo_step(&mut self, h: usize, k: usize) -> i32 {
+        let old = self.handlers[h].lfo[k].phase;
+        {
+            let l = &mut self.handlers[h].lfo[k];
+            l.phase = (old as u32).wrapping_add(l.step.wrapping_mul(2)) as i32;
+            if l.phase > 0x7FF_FFFF {
+                l.phase -= 0x800_0000;
+            }
+        }
+        let mut v = self.lfo_shape(h, k, old >> 16);
+        let l = self.handlers[h].lfo[k];
+        if l.flags & 1 != 0 {
+            v = -v;
+        }
+        let hd = &mut self.handlers[h];
+        match l.target {
+            1 => {
+                let r = ((l.range as u32).wrapping_mul(v.wrapping_sub(0x7FFF) as u32) as i32) >> 16;
+                if hd.lfo_vol as i16 as i32 != r {
+                    hd.lfo_vol = r as i16 as i32;
+                    return 1;
+                }
+                0
+            }
+            2 => {
+                let r = ((l.range as u32).wrapping_mul(v as u32) as i32) >> 15;
+                if hd.lfo_pan as i16 as i32 != r {
+                    hd.lfo_pan = r as i16 as i32;
+                    return 1;
+                }
+                0
+            }
+            3 | 4 => {
+                let r = ((v as u32).wrapping_mul(l.range as u32) as i32) >> 15;
+                let p = if l.target == 3 { &mut hd.lfo_pm } else { &mut hd.lfo_pb };
+                if *p as i16 as i32 != r {
+                    *p = r as i16 as i32;
+                    return 2;
+                }
+                0
+            }
+            5 => {
+                let o = &mut hd.lfo[(l.other & 3) as usize];
+                let t = ((o.orig_step >> 8).wrapping_mul(l.depth)) >> 10;
+                o.step = o
+                    .orig_step
+                    .wrapping_add((((t.wrapping_mul(v as u32)) as i32) >> 15).wrapping_mul(0x100) as u32);
+                0
+            }
+            6 => {
+                let ok = (l.other & 3) as usize;
+                let o = &mut hd.lfo[ok];
+                let t = o.orig_depth.wrapping_mul(l.depth) >> 10;
+                o.depth = o.orig_depth.wrapping_add((((t.wrapping_mul(v as u32)) as i32) >> 15) as i16 as i32 as u32) as u16
+                    as u32;
+                self.lfo_range(h, ok);
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    /// Grain LFO_SETTINGS (0x4B50; 0x2174 starts it).
+    fn grain_lfo(&mut self, h: usize, param: u32) {
+        let bk = self.handlers[h].bank;
+        let region = le32(&self.banks[bk].file, SBLK + 0x34);
+        if region as u64 + param as u64 + 16 > self.banks[bk].hs as u64 {
+            return;
+        }
+        let off = SBLK + region as usize + param as usize;
+        let p: [u8; 16] = self.banks[bk].file[off..off + 16].try_into().unwrap();
+        let k = (p[0] & 3) as usize;
+        self.handlers[h].lfo[k].target = p[1] as i32;
+        if p[1] == 0 {
+            self.lfo_remove(h, k);
+            self.handlers[h].lfo[k].ty = 0;
+            return;
+        }
+        {
+            let l = &mut self.handlers[h].lfo[k];
+            l.ty = p[3] as i32;
+            l.other = p[2] as i32;
+            l.flags = p[8] as i32;
+            l.depth = le16(&p, 6) as u32;
+            l.orig_depth = l.depth;
+            l.step = le32(&p, 12);
+            l.orig_step = l.step;
+            l.s18 = if l.ty == 2 { le16(&p, 4) as i32 } else { 0 };
+            l.s1c = 0;
+        }
+        let ph = if self.handlers[h].lfo[k].flags & 2 != 0 { self.rand() & 0x7FF } else { le16(&p, 10) as u32 };
+        self.handlers[h].lfo[k].phase = (ph << 16) as i32;
+        if self.handlers[h].lfo[k].ty == 5 {
+            let a = self.rand();
+            let b = self.rand();
+            let l = &mut self.handlers[h].lfo[k];
+            l.s1c = 1;
+            l.s18 = -((a & 0x7FFF) as i32) * (b & 1) as i32;
+        }
+        self.lfo_range(h, k);
+        if !self.handlers[h].lfo[k].running {
+            if self.lfo_list.len() == 10 {
+                return;
+            }
+            self.handlers[h].lfo[k].running = true;
+            self.lfo_list.push((h, k));
+        }
+        self.lfo_step(h, k);
+    }
+
+    /// 0x27D0: every running LFO in list order; the volume and pan through SetVolPan, the pitch.
+    fn lfo_tick(&mut self) {
+        let mut i = 0;
+        while i < self.lfo_list.len() {
+            let (h, k) = self.lfo_list[i];
+            let r = self.lfo_step(h, k);
+            if r & 1 != 0 {
+                self.handler_setvolpan_ex(h, 0x7FFF_FFFF, -2, true);
+            }
+            if r & 2 != 0 {
+                self.handler_repitch(h);
+            }
+            i += 1;
+        }
     }
 
     /// lane snd8: SetVolPan on a block sound (0x5FB0): a volume below zero absolute (-vol*1024/127),
     /// 0x7FFFFFFF kept; a pan of -1 the SFX's own, -2 kept.
     fn handler_setvolpan(&mut self, h: usize, vol: i32, pan: i32) {
+        self.handler_setvolpan_ex(h, vol, pan, false);
+    }
+
+    /// lane snd9: a change on a root not from its LFOs is passed to its children: each at the root's
+    /// volume times its own (app * orig / 127), the same pan argument.
+    fn handler_setvolpan_ex(&mut self, h: usize, vol: i32, pan: i32, lfo: bool) {
+        let (ov, op) = (self.handlers[h].cur_vol, self.handlers[h].cur_pan);
         if vol < 0 {
             self.handlers[h].app_vol = (-vol << 10) / 127;
         } else if vol != 0x7FFF_FFFF {
@@ -766,10 +1053,35 @@ impl<D: Disc> Server<D> {
             self.handlers[h].app_pan = pan;
         }
         self.handler_retune(h);
+        let hd = self.handlers[h];
+        if !lfo && hd.cprev.is_none() && (hd.cur_vol != ov || hd.cur_pan != op) {
+            let mut c = hd.cnext;
+            while let Some(ci) = c {
+                self.handler_setvolpan_ex(ci, hd.app_vol * hd.orig_vol / 127, pan, false);
+                c = self.handlers[ci].cnext;
+            }
+        }
+    }
+
+    /// lane snd9: 0xD848 / 0xD8A4 -- the ones after it in its chain too (a root's children).
+    fn handler_pause(&mut self, h: usize) {
+        let mut c = Some(h);
+        while let Some(ci) = c {
+            self.handler_pause_one(ci);
+            c = self.handlers[ci].cnext;
+        }
+    }
+
+    fn handler_continue(&mut self, h: usize) {
+        let mut c = Some(h);
+        while let Some(ci) = c {
+            self.handler_continue_one(ci);
+            c = self.handlers[ci].cnext;
+        }
     }
 
     /// PauseSound / ContinueSound on a block sound (0x188C8 / 0x18B60).
-    fn handler_pause(&mut self, h: usize) {
+    fn handler_pause_one(&mut self, h: usize) {
         if self.handlers[h].paused {
             return;
         }
@@ -784,7 +1096,7 @@ impl<D: Disc> Server<D> {
         }
     }
 
-    fn handler_continue(&mut self, h: usize) {
+    fn handler_continue_one(&mut self, h: usize) {
         if !self.handlers[h].paused {
             return;
         }
@@ -832,9 +1144,23 @@ impl<D: Disc> Server<D> {
         let ngr = self.handlers[h].ngrains;
         match op {
             1 | 9 => self.grain_tone(h, param),
-            // LOOP_START, CONTROL_NULL, MARKER, LFO_SETTINGS, STARTCHILDSOUND, STOPCHILDSOUND,
-            // ON_STOP_MARKER: not modelled
-            21 | 20 | 35 | 4 | 5 | 6 | 43 => 0,
+            4 => {
+                // LFO_SETTINGS (lane snd9)
+                self.grain_lfo(h, param);
+                0
+            }
+            5 => {
+                // STARTCHILDSOUND (lane snd9)
+                self.grain_child(h, param);
+                0
+            }
+            6 => {
+                // STOPCHILDSOUND (lane snd9)
+                self.grain_stopchild(h, param);
+                0
+            }
+            // LOOP_START, CONTROL_NULL, MARKER, ON_STOP_MARKER: not modelled
+            21 | 20 | 35 | 43 => 0,
             22 => {
                 // LOOP_END: back to the LOOP_START before it
                 let mut i = self.handlers[h].next - 1;
@@ -899,21 +1225,21 @@ impl<D: Disc> Server<D> {
                 // RAND_PB
                 let v = self.rand() % 32767;
                 let bend = (v.wrapping_mul(65535) as i32) / 32767 - 32768;
-                self.handlers[h].pb = bend * p0 / 100;
+                self.handlers[h].app_pb = bend * p0 / 100;
                 self.handler_repitch(h);
                 0
             }
             28 => {
                 // PB (OpenGOAL's scale: a prediction)
-                self.handlers[h].pb = if p0 < 0 { p0 * 32768 / 128 } else { p0 * 32767 / 127 };
+                self.handlers[h].app_pb = if p0 < 0 { p0 * 32768 / 128 } else { p0 * 32767 / 127 };
                 self.handler_repitch(h);
                 0
             }
             29 => {
                 // ADD_PB
                 let hd = &mut self.handlers[h];
-                hd.pb += if p0 < 0 { p0 * 32768 / 128 } else { p0 * 32767 / 127 };
-                hd.pb = hd.pb.clamp(-32768, 32767);
+                hd.app_pb += if p0 < 0 { p0 * 32768 / 128 } else { p0 * 32767 / 127 };
+                hd.app_pb = hd.app_pb.clamp(-32768, 32767);
                 self.handler_repitch(h);
                 0
             }
@@ -1071,24 +1397,45 @@ impl<D: Disc> Server<D> {
     /// PlaySoundVolPanPMPB (17/18): a sound's grains started, its handle (0 if nothing plays).
     fn play_sound(&mut self, bankh: u32, sound: i32, vol: i32, pan: i32, pm: i32, pb: i32) -> u32 {
         let Some(bk) = self.bank_of(bankh) else { return 0 };
+        match self.play_in(bk, sound, vol, pan, pm, pb, None, 0) {
+            Some(h) => self.handlers[h].handle,
+            None => 0,
+        }
+    }
+
+    /// A sound started (0x3D0C): `parent` for a child (STARTCHILDSOUND), whose volume is the child
+    /// record's and whose app volume, pan, pitch and registers are the parent's.
+    #[allow(clippy::too_many_arguments)]
+    fn play_in(
+        &mut self,
+        bk: usize,
+        sound: i32,
+        vol: i32,
+        pan: i32,
+        pm: i32,
+        pb: i32,
+        parent: Option<usize>,
+        child_vol: i32,
+    ) -> Option<usize> {
         let f = &self.banks[bk].file;
         if sound < 0 || sound >= le16(f, SBLK + 0x16) as i32 {
-            return 0;
+            return None;
         }
         let rec = SBLK + le32(f, SBLK + 0x1C) as usize + 12 * sound as usize;
         let ngrains = byte(f, rec + 4);
         if ngrains == 0 {
-            return 0;
+            return None;
         }
-        // SFX flag 2 (0xDDD0): one at a time -- the sounds of this SFX still playing are stopped first
-        if le16(f, rec + 6) & 2 != 0 {
+        // SFX flag 2 (0xDDD0): one at a time -- the sounds of this SFX still playing are stopped first;
+        // not for a child
+        if le16(f, rec + 6) & 2 != 0 && parent.is_none() {
             for i in 0..NHANDLER {
                 if self.handlers[i].used && self.handlers[i].bank == bk && self.handlers[i].rec == rec {
-                    self.handler_stop(i);
+                    self.handler_stop(i, true);
                 }
             }
         }
-        let Some(h) = self.handlers.iter().position(|h| !h.used) else { return 0 };
+        let h = self.handlers.iter().position(|h| !h.used)?;
         let f = &self.banks[bk].file;
         let grains = SBLK + le32(f, SBLK + 0x20) as usize + le32(f, rec + 8) as usize;
         let rec_pan = le16(f, rec + 2) as i16 as i32;
@@ -1099,19 +1446,102 @@ impl<D: Disc> Server<D> {
             grains,
             ngrains: ngrains as i32,
             group: byte(f, rec + 1) as i32,
-            orig_vol: byte(f, rec) as i8 as i32,
+            orig_vol: if parent.is_some() { child_vol } else { byte(f, rec) as i8 as i32 },
             app_vol: if vol == 0x7FFF_FFFF { 1024 } else { vol },
             app_pan: if pan == -1 || pan == -2 { rec_pan } else { pan },
             pm,
             pb,
+            app_pm: pm,
+            app_pb: pb,
             ..Handler::default()
         };
+        if let Some(p) = parent {
+            self.handlers[h].regs = self.handlers[p].regs;
+        }
         let handle = self.handle_new(h);
         self.handlers[h].handle = handle;
-        if self.run_grains(h) {
+        let done = self.run_grains(h);
+        if done {
             self.handlers[h].next = -1; // ended at once: the tick frees it when its voices have
         }
-        handle
+        if let Some(p) = parent {
+            // a child that ended at once with no voices and nothing after it: stopped, not linked
+            if done && self.handlers[h].vmask == 0 && self.handlers[h].cnext.is_none() {
+                self.handler_stop(h, false);
+                return None;
+            }
+            // 0xD5F0: at its chain's tail
+            let mut t = p;
+            while let Some(n) = self.handlers[t].cnext {
+                t = n;
+            }
+            self.handlers[t].cnext = Some(h);
+            self.handlers[h].cprev = Some(t);
+        }
+        Some(h)
+    }
+
+    /// A register's value for a child record's word: -1..-4 the sound's, below -5 a global one.
+    fn child_reg(&self, h: usize, v: i32) -> i32 {
+        if v < -4 {
+            if -v - 6 < 32 { self.block_regs[(-v - 6) as usize] as i32 } else { 0 }
+        } else {
+            self.handlers[h].regs[(-v - 1) as usize] as i32
+        }
+    }
+
+    /// Grain STARTCHILDSOUND (0x59EC): [0] the volume, [1] the pan (a negative one a register's, -5
+    /// random), [3] the sound (negative: by name, not met here); none if the sound's own volume is 0.
+    fn grain_child(&mut self, h: usize, param: u32) {
+        let bk = self.handlers[h].bank;
+        let region = le32(&self.banks[bk].file, SBLK + 0x34);
+        if region as u64 + param as u64 + 16 > self.banks[bk].hs as u64 || self.handlers[h].orig_vol == 0 {
+            return;
+        }
+        let off = SBLK + region as usize + param as usize;
+        let p: [u8; 16] = self.banks[bk].file[off..off + 16].try_into().unwrap();
+        let mut v = le32(&p, 0) as i32;
+        if v < 0 {
+            v = if v == -5 { (self.rand() & 0x7F) as i32 } else { self.child_reg(h, v) };
+        }
+        let v = v.abs().min(127);
+        let mut pan = le32(&p, 4) as i32;
+        if pan < 0 {
+            pan = if pan == -5 {
+                (self.rand() % 360) as i32
+            } else {
+                self.child_reg(h, pan).abs().min(127) * 360 / 127
+            };
+        }
+        let idx = le32(&p, 12) as i32;
+        if idx < 0 {
+            return;
+        }
+        let hd = self.handlers[h];
+        let app_pan = if hd.app_pan == -1 || hd.app_pan == -2 { pan } else { hd.app_pan };
+        self.play_in(bk, idx, hd.app_vol * hd.orig_vol / 127, app_pan, hd.app_pm, hd.app_pb, Some(h), v);
+    }
+
+    /// Grain STOPCHILDSOUND (0x5CE8): every one after it in its chain playing that sound stopped.
+    fn grain_stopchild(&mut self, h: usize, param: u32) {
+        let bk = self.handlers[h].bank;
+        let f = &self.banks[bk].file;
+        let region = le32(f, SBLK + 0x34);
+        if region as u64 + param as u64 + 16 > self.banks[bk].hs as u64 {
+            return;
+        }
+        let idx = le32(f, SBLK + region as usize + param as usize + 12) as i32;
+        if idx < 0 {
+            return;
+        }
+        let rec = SBLK + le32(f, SBLK + 0x1C) as usize + 12 * idx as usize;
+        let mut c = self.handlers[h].cnext;
+        while let Some(ci) = c {
+            c = self.handlers[ci].cnext;
+            if self.handlers[ci].rec == rec {
+                self.handler_stop(ci, false);
+            }
+        }
     }
 
     // ---- streams ----------------------------------------------------------------------------------
@@ -1505,7 +1935,7 @@ impl<D: Disc> Server<D> {
                 if v == r.target {
                     self.handlers[h].vol_ramp.on = false;
                     if r.stop {
-                        self.handler_stop(h);
+                        self.handler_stop(h, false);
                         continue;
                     }
                 }
@@ -1547,22 +1977,49 @@ impl<D: Disc> Server<D> {
             self.kon_pending[c] = 0;
         }
         self.stream_tick();
+        // lane snd9: the LFOs, on every other tick (0xEB7C's order: after the grains and the key-ons)
+        if self.ticks & 1 == 0 {
+            self.lfo_tick();
+        }
         // voices that stopped are freed, a sound with no grains and no voices ends
         if self.ticks & 3 == 0 {
             for i in 0..NVOICE {
                 if self.voices[i].busy && !self.spu.voice_on(i / 24, i % 24) {
-                    if let Some(h) = self.voices[i].h {
+                    let vh = self.voices[i].h;
+                    if let Some(h) = vh {
                         self.handlers[h].vmask &= !(1u64 << i);
                     }
                     self.voices[i].busy = false;
                     self.voices[i].h = None;
                     self.spu.key_off(i / 24, 1 << (i % 24));
+                    // lane snd9: 0x6784 -- a sound whose last voice this was, its grains ended, freed if
+                    // it is a child or has nothing after it; then the one before it if left with nothing
+                    // (an AutoVol running keeps it, as lane snd8's free did)
+                    if let Some(h) = vh {
+                        let hd = self.handlers[h];
+                        if hd.vmask == 0
+                            && hd.next == -1
+                            && (hd.cprev.is_some() || hd.cnext.is_none())
+                            && !hd.vol_ramp.on
+                        {
+                            self.handler_unlink(h);
+                            self.handler_free(h);
+                            if let Some(pv) = hd.cprev {
+                                let p = self.handlers[pv];
+                                if p.cnext.is_none() && p.vmask == 0 && p.next == -1 {
+                                    self.handler_unlink(pv);
+                                    self.handler_free(pv);
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            // 0x4440: a sound with its grains ended, no voices and nothing after it ends (0xDC14)
             for h in 0..NHANDLER {
                 let hd = &self.handlers[h];
-                if hd.used && hd.next == -1 && hd.vmask == 0 && !hd.vol_ramp.on {
-                    self.handler_free(h);
+                if hd.used && hd.next == -1 && hd.vmask == 0 && !hd.vol_ramp.on && hd.cnext.is_none() {
+                    self.handler_stop(h, false);
                 }
             }
         }
@@ -1722,7 +2179,7 @@ impl<D: Disc> Server<D> {
                 if let Some(k) = self.bank_of(wd(0)) {
                     for h in 0..NHANDLER {
                         if self.handlers[h].used && self.handlers[h].bank == k {
-                            self.handler_stop(h);
+                            self.handler_stop(h, true);
                         }
                     }
                     self.banks[k].file = Vec::new();
@@ -1774,7 +2231,7 @@ impl<D: Disc> Server<D> {
                 if let Some(s) = self.stream_of(hd) {
                     self.stream_stop(s);
                 } else if let Some(h) = self.handler_of(hd) {
-                    self.handler_stop(h);
+                    self.handler_stop(h, true);
                 }
                 0
             }
@@ -1804,7 +2261,7 @@ impl<D: Disc> Server<D> {
                 }
                 for h in 0..NHANDLER {
                     if self.handlers[h].used {
-                        self.handler_stop(h);
+                        self.handler_stop(h, true);
                     }
                 }
                 0
@@ -1842,18 +2299,18 @@ impl<D: Disc> Server<D> {
                     self.autopan(s, h, wi(base + 1));
                 }
                 if s.is_none() && no == 33 && mask & 8 != 0 {
-                    self.handlers[h].pm = wd(4) as i16 as i32;
+                    self.handlers[h].app_pm = wd(4) as i16 as i32;
                     self.handler_repitch(h);
                 }
                 if s.is_none() && no == 33 && mask & 16 != 0 {
-                    self.handlers[h].pb = wd(5) as i16 as i32;
+                    self.handlers[h].app_pb = wd(5) as i16 as i32;
                     self.handler_repitch(h);
                 }
                 hd as i32
             }
             30 => {
                 if let Some(h) = self.handler_of(wd(0)) {
-                    self.handlers[h].pm = wd(1) as i16 as i32;
+                    self.handlers[h].app_pm = wd(1) as i16 as i32;
                     self.handler_repitch(h);
                 }
                 0
@@ -1889,7 +2346,7 @@ impl<D: Disc> Server<D> {
                         }
                         None => {
                             self.handlers[h].vol_ramp.on = false;
-                            if stop { self.handler_stop(h) } else { self.handler_setvolpan(h, -tgt, -2) }
+                            if stop { self.handler_stop(h, false) } else { self.handler_setvolpan(h, -tgt, -2) }
                         }
                     }
                     return Ok(0);
@@ -2103,7 +2560,8 @@ fn tone_pitch(tone: &[u8], note: i32, fine: i32, pb: i32, pm: i32) -> i32 {
     if pb >= 0 {
         v += pb * ((byte(tone, 9) as i8 as i32) << 7) / 0x7FFF;
     } else {
-        v += pb * ((byte(tone, 8) as i8 as i32) << 7) / 0x7FFF;
+        // 0x18DB8: a bend down is tone[8]*pb*128 >> 15, rounded to 0
+        v += (byte(tone, 8) as i8 as i32) * pb * 128 / 32768;
     }
     let (note, fine) = (v / 128, v % 128);
     if n < 0 {

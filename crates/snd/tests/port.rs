@@ -2,15 +2,15 @@
 //! `PLAT_SND_WAV`, sample for sample (socom-port lane snd4's trace, with `V` mix points).
 //!
 //! The records are game-derived and live outside the repository: `SND_REC` (default
-//! `~/.cache/socom-snd8/shoot`, lane snd8's re-made record) holds `snd.trace` and `port.wav`, made by
-//! `~/.cache/socom-snd8/bin/run.sh` (README there); the disc is `SOCOM_ISO`. Without either the
-//! test SKIPS (says so and passes).
+//! `~/.cache/socom-snd9/shoot`, lane snd9's re-made record: child sounds and LFOs) holds `snd.trace`
+//! and `port.wav`, made by `~/.cache/socom-snd9/bin/run.sh` (README there); the disc is `SOCOM_ISO`.
+//! Without either the test SKIPS (says so and passes).
 
 use std::path::PathBuf;
 
 fn rec_dir() -> PathBuf {
     std::env::var_os("SND_REC").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/socom-snd8/shoot")
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/socom-snd9/shoot")
     })
 }
 
