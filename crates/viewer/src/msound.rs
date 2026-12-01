@@ -145,6 +145,11 @@ impl MissionSound {
         Some(MissionSound { port, start, audio, elevation, films: 0, cams: 0, cleanups: 0, cam_vol: None, jb: Default::default(), frame: 0, prev_cam: None, said: false, popup_opens: 0, popup_closes: 0 })
     }
 
+    /// (lane snd7) The camera node as the mission's start left it (AttachTo's): what frame 0's PostTick reads.
+    pub fn first_listener(&mut self, m: [f32; 16]) {
+        self.prev_cam = Some(m);
+    }
+
     /// The record frame `k` begins: the calls made from here are its.
     pub fn begin(&mut self, k: usize, mz: &mut client::mzanim::Mission) {
         self.frame = k;

@@ -652,6 +652,14 @@ impl Scene {
                 z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
             })();
             self.msound = msound::MissionSound::attach(&iso, &db, mission, mz);
+            // (lane snd7) the camera node before its first tick, as frame 0's PostTick reads it: CAppCamera::AttachTo's
+            // (the third view's preset tie and aim carried by the player's matrix)
+            if let (Some(ms), Some((c, _, _))) = (self.msound.as_mut(), p.cam.as_ref()) {
+                let mut c = c.clone();
+                if c.attach_to(&p.player.node_matrix()) {
+                    ms.first_listener(c.matrix);
+                }
+            }
         }
         Ok(p)
     }
@@ -912,7 +920,10 @@ impl Scene {
         // (lane pplayer5) PLAYER_INDOORS: the player body's m_inside as its tick left it (`None`
         // until it has stood on a polygon flagged 26: the command refuses)
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
-            f.player_inside = p.player.inside;
+            // (lane snd7) a player the mission made (CMission's: no seed record) has the constructor's m_inside until its first
+            // stand on a polygon flagged 26 -- clear (the port answers PLAYER_INDOORS 0 from frame 0: check_camera_inside_state1
+            // starts outside_noise at once)
+            f.player_inside = p.player.inside.or(p.player.gate_computed.then_some(false));
             // (lane pworld9) CameraZoom::Tick's lens block: the zoom ticks since the last walk (the walk takes them
             // after its scheduler); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) as the camera took them
             // (lane pworld10) a weapon's zoom state's lens by the kit's goggles, the night, the mission's overrides

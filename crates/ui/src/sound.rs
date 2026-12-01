@@ -253,6 +253,9 @@ impl Sounds {
         let (idx, vol, pan, pitch) = (b[pc + 6] as usize, f(8), h(0xC) as i32, h(0xE) as i32);
         let fade_off = i16::from_le_bytes([b[pc + 0x12], b[pc + 0x13]]);
         let key = (z.anim_name(a).map(<[u8]>::to_vec).unwrap_or_default(), idx);
+        if std::env::var_os("MSND_ZDBG").is_some() {
+            eprintln!("[msnd] zsound field {} anim {a} {:?} pc {pc} sound {:?} flags {flags:#x}", self.game.field, String::from_utf8_lossy(&key.0), z.name(a, idx).map(String::from_utf8_lossy));
+        }
         let r = if flags & 1 != 0 {
             None
         } else {
