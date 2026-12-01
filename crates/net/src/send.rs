@@ -359,6 +359,9 @@ pub struct Sender {
     pub own_class: Option<u8>,
     /// (lane n21) Only objects of this class are passed as own (past the front end: the SEAL, not the persona).
     pub own_only: Option<u8>,
+    /// (lane n22) A played round (this side's own SEAL): a record send this side made nothing for sends nothing (the
+    /// record's bytes, its SEAL's places, never reach the peer).
+    pub play: bool,
     /// (lane n14) RT's generator seeded as DME seeds it (`func_00616820`'s `setNewSeed`: `census::Census::dme_seed`
     /// from the clock): this end's first key datagram is then MADE -- the end that connects draws its RC key
     /// (`KM_CreateRandomRCKey`, 16 words), the session id, a word the datagram does not carry and the first
@@ -391,7 +394,7 @@ pub struct Wire {
 impl Sender {
     pub fn new(sw: KeyPair) -> Self {
         let rec = Session::new(sw.clone());
-        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_class: None, own_only: None, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None, gate_model: false, rsa_public: None }
+        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_class: None, own_only: None, play: false, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None, gate_model: false, rsa_public: None }
     }
 
     fn key(&self, peer: &str) -> Option<RcKey> {
@@ -759,7 +762,15 @@ impl Sender {
         self.last_gen = None;
         self.send_one(l, next_time);
         let (bytes, how) = if self.report.divergences.len() > v0 {
-            (self.last_gen.take().unwrap_or_else(|| l.bytes.clone()), "DIVERGED")
+            // (lane n22) in a played round the record's bytes never go out: a send this side made nothing for is none
+            match self.last_gen.take() {
+                Some(g) => (g, "DIVERGED"),
+                None if self.play => {
+                    self.report.take("DIVERGED: nothing made (play: not sent)");
+                    return;
+                }
+                None => (l.bytes.clone(), "DIVERGED"),
+            }
         } else if self.report.derived > d0 {
             (l.bytes.clone(), "generated")
         } else {

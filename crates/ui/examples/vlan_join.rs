@@ -594,6 +594,8 @@ fn main() {
                 }
             }
             sender.own_class = Some(0);
+            // (lane n22) a played round: the record's bytes never sent
+            sender.play = true;
             q
         });
         Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_applied: false }
