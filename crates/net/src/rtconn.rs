@@ -351,6 +351,11 @@ impl Census {
             if i > 0 && ping[i - 1] == Some(true) {
                 self.queue(1, 10, true, &mut out);
             }
+            // (lane n19) a peer's p2p Ready: DME's connection callback (`func_0061D7A8` event 0 -> `func_00614B18`)
+            // reads the clock once before its records
+            if i > 0 && u.reads[i - 1] == (Rd::Data { flags: 0xC7, len: 20 }) {
+                self.rt_read();
+            }
             for d in u.dispatch.iter().filter(|d| d.after.min(ping.len()) == i) {
                 self.queue(d.ty, d.len, true, &mut out);
                 for _ in 0..d.pings {

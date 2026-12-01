@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, VecDeque};
 pub const MODELLED: [&str; 8] = ["rt_local", "rt_elapsed", "rt_metric", "sched", "zvid", "voice", "voice_dc0", "voice_c20"];
 
 /// (lane n16) The census sources rt_udp's connection model makes.
-pub const CONN_SRC: [&str; 5] = ["flush", "flush_start", "recv", "ack", "ping"];
+/// (lane n19) and DME's connection callback on a peer's p2p Ready (`func_0061D7A8`).
+pub const CONN_SRC: [&str; 6] = ["flush", "flush_start", "recv", "ack", "ping", "other:func_0061D7A8"];
 
 /// RT's datagrams and DME's milestones in one update's interval (between two `time net` lines).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
