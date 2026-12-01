@@ -363,6 +363,16 @@ that cannot fail will lie).
     joiner's first round after the join is 306 fields later, not 180. Learn the timer from the first round after a jump.
   - (lane n16) A blocking wait restarts RT's metric every second inside one update interval: place the restarts when due,
     never at the interval's tNow, or the next made restart lands one update late.
+  - (lane n17) **lintRandomize XORs its draws into the LINT it is given** (`p->d[i] ^= randomMT()` below the top word):
+    the boot's first prime is drawn over RSAGenerateKeyPair's stack LINT (zero on the port), the second over the FIRST
+    PRIME (the C copies p to q and draws p again). And the game's **LucasTest is not a primality test**: it passes only
+    when 3^((n-1)/2) is not 1 and squares to 1 -- a prime where 3 is a residue is refused (instance 1 takes 24 draws,
+    not 16). A textbook search gives other keys (`net::lint`; both controls bite).
+  - (lane n17) **RT joins a payload only to an unsent message not yet SEALED** (`func_0063E928`: `!(nType & 0x80)`;
+    the flush seals before `rt_comm_send_to`) and the flush sends only a message whose header length is its data's.
+    The joiner's 7803 sends the ClientUpdate+persona and the blather's second full update as TWO datagrams though
+    they would fit one: the model (lengths 0) joins them -- why they are apart is not settled (the census hides a
+    queue's gate read in `rt_time_elapsed_msecs`; no queue site shows at 7801 or 7803).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
