@@ -1077,6 +1077,8 @@ impl Scene {
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
         // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
         let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
+        // (lane ai4) the takes CSealCtrlAi::Tick's band asked: drawn and taken in the body's Tick, after its ScanTick
+        let mut tick_takes: std::collections::HashMap<usize, Vec<i32>> = Default::default();
         let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, Option<i32>)>> = Default::default();
         let mut sprays: std::collections::HashMap<usize, f32> = Default::default();
         let mut teleports: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
@@ -1095,6 +1097,10 @@ impl Scene {
                 c.effects.retain(|e| match e {
                     sim::aitask::Effect::TakeWeapon(w, d) => {
                         takes.entry(j).or_default().push((*w, d.clone()));
+                        false
+                    }
+                    sim::aitask::Effect::TickTake(w) => {
+                        tick_takes.entry(j).or_default().push(*w);
                         false
                     }
                     // (lane aibody6) ai::STANCE's Begin: DoSetStance's m_desiredState and SetDesiredStance's m_desiredStance
@@ -1421,6 +1427,15 @@ impl Scene {
             match lod.get(&x.idx) {
                 Some(Ok(l)) => {
                     x.play.ai_lod = Some((l.interpolate, l.lean, l.recoil));
+                    // (lane ai4) m_blink_eyes and CBlink (its first wait the making's)
+                    if x.play.player.blink.is_none()
+                        && let Some(&t) = self.blink_made.get(&x.name)
+                    {
+                        x.play.player.blink = Some(sim::pose::Blink::new(t));
+                    }
+                    if let Some(b) = x.play.player.blink.as_mut() {
+                        b.eyes = l.blink;
+                    }
                     x.play.player.ai_steps = steps.get(&x.idx).copied().flatten();
                 }
                 Some(Err(e)) => {
@@ -1536,6 +1551,12 @@ impl Scene {
                 continue;
             }
             Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
+            if let Some(ws) = tick_takes.remove(&x.idx) {
+                Self::tick_take(&mut self.mz, &mut self.ab, x, &ws);
+                if x.refused.is_some() {
+                    continue;
+                }
+            }
             shared_rand_in(&self.mz, &mut x.play);
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             shared_rand_out(&mut self.mz, &x.play);
@@ -1550,6 +1571,12 @@ impl Scene {
             for &n in &pre_parked {
                 let x = &mut fl[n];
                 Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
+                if let Some(ws) = tick_takes.remove(&x.idx) {
+                    Self::tick_take(&mut self.mz, &mut self.ab, x, &ws);
+                }
+                if x.refused.is_some() {
+                    continue;
+                }
                 shared_rand_in(&self.mz, &mut x.play);
                 x.play.resume_pre(w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
                 shared_rand_out(&mut self.mz, &x.play);
@@ -1825,6 +1852,42 @@ impl Scene {
     /// (`LookState::seal_set_look_dir`: CanHeadLook, CLook::SetLookDir), SetGoalDir(1) on the controller's goal, the
     /// draws on the game's stream, the shared side data_00650DD0. ai_slice0 is not carried: a look whose flags are 0
     /// (ScanTick then runs only on the slice's turn) refuses.
+    /// (lane ai4) CSealCtrlAi::Tick's band take (func_005604D0 -> func_0058C5D0 -> func_0057D710) on the body as its
+    /// PreTick left it, after its ScanTick: each blend's representative looked up again for the weapon kind, the
+    /// weighted lookups' PickVariant draws from the game's stream now (the record: `sC`, then 83c3e32, then the speed's
+    /// `s` line). A failure refuses the body.
+    fn tick_take(mz: &mut Option<client::mzanim::Mission>, ab: &mut AbCounts, x: &mut Follower, ws: &[i32]) {
+        let r = (|| -> Result<usize, String> {
+            let m = mz.as_mut().ok_or("no mission")?;
+            let sets = x.take_sets.get_or_insert_with(|| std::sync::Arc::new(x.play.setup.sets.clone())).clone();
+            let mut n = 0;
+            for &w in ws {
+                let reps: Vec<i32> = x.play.player.body.stack.blends.iter().rev().filter_map(|b| b.anims.first().map(|a| a.id as i32)).collect();
+                let plan = sim::aitask::TakePlan::of(sets.clone(), x.play.setup.set, reps);
+                let d = (plan.0)(w, &mut || m.draw())?;
+                n += d.len();
+                let cx = x.play.setup.ctx();
+                *cx.draws.borrow_mut() = Some(sim::machine::Draws::any(&d));
+                sim::aipose::take_weapon_kind(&mut x.play.player.body, &cx, w).map_err(|e| e.to_string())?;
+                if cx.draws.borrow().as_ref().is_some_and(|d| !d.queue.is_empty()) {
+                    return Err("a GetScript draw the plan took that the body's lookups did not".into());
+                }
+            }
+            Ok(n)
+        })();
+        match r {
+            Ok(n) => {
+                ab.weapon_draws += n;
+                ab.weapon_taken += ws.len();
+            }
+            Err(e) => {
+                let e = format!("func_0057D710 (CSealCtrlAi::Tick's band weapon kind {ws:?}): {e}");
+                eprintln!("[ab] {}: its body refused: {e}", x.name);
+                x.refused = Some(e);
+            }
+        }
+    }
+
     fn scan_tick(mz: &mut Option<client::mzanim::Mission>, dt: f32, x: &mut Follower, pre_sleep: &[Option<bool>]) {
         let Some(m) = mz.as_mut() else { return };
         let Some(f) = m.free.as_mut() else { return };

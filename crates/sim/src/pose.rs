@@ -1799,6 +1799,63 @@ impl LookState {
     }
 }
 
+/// (lane ai4) `CBlink` (a CLook, `m_org`, `m_nextT`) and the body's `m_blink_eyes` (UpdateLODFlags'): Tick_0's blink.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blink {
+    pub eyes: bool,
+    pub org: i32,
+    pub next_t: f32,
+    pub look: LookState,
+}
+
+impl Blink {
+    /// `CBlink::CBlink()`: the look straight ahead and done, `m_org` 0, the first wait `2 + 6 r` (the making's draw).
+    pub fn new(next_t: f32) -> Blink {
+        Blink { eyes: false, org: 0, next_t, look: LookState::new() }
+    }
+
+    /// `CBlink::Blink(org)` (OVL2 0x5AD870): with the last look done and none under way, down by the angle (1) --
+    /// MakeXRot(angle) applied to -z -- or back to straight ahead, at `rate` (`k`: rate, angle).
+    pub fn blink(&mut self, vu0: &mut crate::body::Vu0, org: i32, k: (f32, f32)) -> R<()> {
+        if self.look.done && self.org == 0 {
+            if org == 1 {
+                self.org = 1;
+                let h = 0.5f32 * k.1;
+                let q = Quat([h.sin(), 0.0, 0.0, h.cos()]);
+                let dir = vu0.apply(&q, [0.0, 0.0, -1.0]).ok_or("CQuat::Apply")?;
+                self.look.set_dir(dir, k.0);
+            } else {
+                self.org = -1;
+                self.look.set_dir([0.0, 0.0, -1.0], k.0);
+            }
+        }
+        Ok(())
+    }
+
+    /// `CBlink::BlinkTick(dT)` (OVL2 0x5AD730): a look under way stepped -- the way down done turns into the way back
+    /// up --; between blinks the wait runs down to 0.
+    pub fn blink_tick(&mut self, vu0: &mut crate::body::Vu0, dt: f32, k: (f32, f32)) -> R<()> {
+        if !self.look.done {
+            self.look.tick(vu0, dt)?;
+            if self.look.done {
+                if self.org == 1 {
+                    self.org = 0;
+                    self.blink(vu0, 0, k)?;
+                    self.look.done = false;
+                } else {
+                    self.org = 0;
+                }
+            }
+        } else {
+            self.next_t -= dt;
+            if self.next_t < 0.0 {
+                self.next_t = 0.0;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `CZSealBody::ApplyLookAnim(yaw, pitch)`: the head and the three parts above it (each its last's parent)
 /// turned by their tables' GetLookQuat.
 pub fn apply_look_anim(parts: &mut Parts, t: &LookTables, yaw: f32, pitch: f32) -> R<()> {

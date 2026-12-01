@@ -34,6 +34,8 @@ pub(crate) struct LodLive {
     pub walked: usize,
     /// negative control: calls whose flags differ with every target taken as not drawn
     pub ctl_differ: usize,
+    /// (lane ai4) the player's own m_blink_eyes (set once its node was drawn)
+    pub own_blink: bool,
 }
 
 impl Scene {
@@ -107,9 +109,10 @@ impl Scene {
         }
         let mut ctl = seals.clone();
         ctl.iter_mut().for_each(|s| s.rendered = false);
-        sim::tlist::update_lod_flags(&inp, &mut seals);
+        let own = sim::tlist::update_lod_flags(&inp, &mut seals);
         sim::tlist::update_lod_flags(&inp, &mut ctl);
         let l = &mut self.lod;
+        l.own_blink |= own & sim::tlist::LOD_BLINK != 0;
         l.calls += 1;
         l.walked += seals.len();
         l.drawn += seals.iter().filter(|s| s.rendered).count();

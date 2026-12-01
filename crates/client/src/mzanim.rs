@@ -3227,6 +3227,9 @@ pub struct Mission {
     /// offset past its PreTick's draws (its sensing and its state draws) -- where the game's CZSealBody::PreTick
     /// draws its body's picks (PickVariant) after its controller's PreTick, before the next entity's
     pub ai_slots: Option<(u64, Vec<u64>)>,
+    /// (lane ai4) the free walk's wind ticks (their dTs) queued for RenderWorld's CWorld::Update: the wind's three draws
+    /// land after the entities and the jukebox, the last before the overlay (`Mission::wind_free_tick`)
+    pub wind_free: Vec<f32>,
     pub z: Zanim,
     pub nodes: Nodes,
     pub effect: PipeEffect,
@@ -3572,6 +3575,7 @@ impl Mission {
             others_after_overlay: 0,
             noise_pixels: None,
             ai_slots: None,
+            wind_free: vec![],
             feed_anims: std::env::var("MZ_FEED_ANIMS")
                 .unwrap_or_else(|_| "drop_item".into())
                 .split(',')

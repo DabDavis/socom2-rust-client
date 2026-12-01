@@ -87,6 +87,9 @@ pub struct Statics<'a> {
     /// (lane aibody2) the look's tables and the prone look's anim 82 (an AI body's Tick_0 look); `None` refuses it.
     pub look_tables: Option<&'a crate::pose::LookTables>,
     pub prone: Option<&'a gamez::motion::Common>,
+    /// (lane ai4) theCharacterDynamics' m_maxBlinkRate and m_maxBlinkAngle (dynamics.rdr's max_blink_rate/_angle in
+    /// degrees, else the image's 300 deg/s and -34 deg): CBlink::Blink's look
+    pub blink: (f32, f32),
 }
 
 /// Lane pplayer2: what the kit's controller and its shot read -- a record's `W` lines' `tr`/`ws`
@@ -477,6 +480,9 @@ pub struct Player {
     /// (lane aibody2) An AI SEAL's `m_look` (CLook: LookTick's state, Tick_0's look); `None` for the player
     /// (its look straight ahead, `Look::look_dir`) and an AI seeded without one.
     pub ai_look: Option<crate::pose::LookState>,
+    /// (lane ai4) CZSealBody's m_blink and m_blink_eyes (Tick_0's blink clock, its `rand()`); `None` not modelled
+    /// (no draw: a record-seeded body)
+    pub blink: Option<crate::pose::Blink>,
     /// `m_posW` (the node's place between frames), `m_quat`, `m_velW`.
     pub pos: P,
     pub quat: Quat,
@@ -1105,6 +1111,7 @@ impl Player {
             h1100: pp.held[0].then_some((pq.m_1100_pos, pq.m_1100_norm)),
             h1120: pp.held[1],
             ai_look: None,
+            blink: None,
             look: Look {
                 animate_me: q.animate_me,
                 interpolate: q.interpolate,
@@ -1289,6 +1296,7 @@ impl Player {
             h1100: None,
             h1120: false,
             ai_look: None,
+            blink: None,
             look: Look { animate_me: true, interpolate: true, lean: false, recoil_on: false, recoil: 0.0, look_dir: [0.0, 0.0, -1.0], look_done: true },
             gate: constructed_gate(),
             gate_computed: true,
@@ -2181,8 +2189,34 @@ impl Player {
                 let top = s.stack.top().ok_or("an empty stack")?.clone();
                 env.pose(s, &top)?;
             }
-            if let Some(e) = env.err {
+            if let Some(e) = env.err.take() {
                 return Err(e);
+            }
+            drop(env);
+            // (lane ai4) Tick_0's blink (m_animate_me, the top not dead, m_blink_eyes): a blink begun when its wait has
+            // run out -- the next wait drawn, 6 r -- then BlinkTick by m_2e0
+            let top_state = s.stack.top().map_or(0, |t| t.state);
+            if let Some(b) = self.blink.as_mut().filter(|b| b.eyes && self.look.animate_me && top_state != 8) {
+                if b.next_t <= 0.0 {
+                    b.blink(vu0, 1, st.blink)?;
+                    let mut dd = cx.draws.borrow_mut();
+                    let d = dd.as_mut().ok_or("Tick_0's blink: a rand() with no stream")?;
+                    d.taken += 1;
+                    let v = match (d.live.as_mut(), &d.stream) {
+                        (Some(l), Some(x)) => x.borrow_mut().draw(l),
+                        (Some(l), None) => l.rand(),
+                        // the record's values fed (`--pad-rec`): the stream past the tick's draws so far
+                        (None, _) => {
+                            let mut g = self.rand;
+                            for _ in 1..d.taken {
+                                g.rand();
+                            }
+                            g.rand()
+                        }
+                    };
+                    b.next_t = 6.0f32 * (4.656_613e-10f32 * v as f32);
+                }
+                b.blink_tick(vu0, s.m_2e0, st.blink)?;
             }
         }
         keep(&mut self.rand, &mut out);
@@ -3002,6 +3036,8 @@ pub struct Setup {
     pub item_box_w: [Option<f32>; 3],
     pub back_on_ground: bool,
     pub aim_lim: crate::aim::Limits,
+    /// (lane ai4) [`Statics::blink`]
+    pub blink: (f32, f32),
     pub points: crate::aim::Points,
     /// Lane pplayer2: the kit's weapons (the caller's: zweapon.rdr through `ui::equip`; empty, the
     /// kit held) and the layout's swap, fire and reload buttons (the record's `K` line).
@@ -3082,6 +3118,15 @@ impl Setup {
         let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
             .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
         let aim_lim = crate::aim::Limits::read(&r);
+        // (lane ai4) CharacterDynamics::Load's max_blink_rate / max_blink_angle (DEG2RAD times the degrees), else the
+        // constructor's (fts_ovl2statics.cpp)
+        let blink = {
+            let deg = |t: &[u8], d: f32| {
+                let mut v = [0f32];
+                if gamez::rdr::find_real(&r, t, &mut v) { 0.017453292f32 * v[0] } else { d }
+            };
+            (deg(b"max_blink_rate", 5.2359877), deg(b"max_blink_angle", -0.59341192))
+        };
         let fall = FallDyn {
             max_slope_cos: dy.max_slope_cos,
             jump_factor: jf[0],
@@ -3120,6 +3165,7 @@ impl Setup {
             kit_weapons: vec![],
             kit_buttons: rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of),
             aim_lim,
+            blink,
             zoom_prefs: {
                 let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
                 files
@@ -3212,6 +3258,7 @@ impl Setup {
             night: self.night,
             look_tables: self.look_tables.as_ref(),
             prone: crate::aipose::prone_script(&self.sets, &self.motion),
+            blink: self.blink,
         }
     }
 }

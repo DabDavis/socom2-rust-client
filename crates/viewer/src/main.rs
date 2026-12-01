@@ -189,6 +189,8 @@ struct Scene {
     /// round -- w negative on most), by name: the body's m_quat as made, which the node's matrix only loses (ToQuat of
     /// it answers the other sign, rounded otherwise)
     census_quat: std::collections::HashMap<Vec<u8>, [f32; 4]>,
+    /// (lane ai4) each placed SEAL's first blink wait (CBlink's constructor: `2 + 6 r`, `mstart::made`), by name
+    pub(crate) blink_made: std::collections::HashMap<String, f32>,
     /// (lane aifirst) `--pad-rec`'s draws before the mission (`padrec::pre_draws`) and, once found, how many of them come
     /// before LoadVehicles' first (the front end's): the mission's start takes the stream from there
     pre_draws: Option<Vec<(u32, i32)>>,
@@ -308,6 +310,7 @@ impl Scene {
             tlive: None,
             ai_trig: Default::default(),
             census_quat: Default::default(),
+            blink_made: Default::default(),
             pre_draws: None,
             seed_skip: None,
             ai_brain: Default::default(),
@@ -1071,6 +1074,18 @@ impl Scene {
                 self.lod_frame(p);
             }
         }
+        // (lane ai4) the player's m_blink_eyes: UpdateLODFlags sets it when its node was drawn (never clears it)
+        if !paused0 && self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
+            let name = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().find(|s| s.player)).map(|s| s.name.clone());
+            if p.player.blink.is_none()
+                && let Some(t) = name.and_then(|n| self.blink_made.get(String::from_utf8_lossy(&n).as_ref()).copied())
+            {
+                p.player.blink = Some(sim::pose::Blink::new(t));
+            }
+            if let Some(b) = p.player.blink.as_mut() {
+                b.eyes |= self.lod.own_blink;
+            }
+        }
         // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
         p.target_sum_live = Some(self.player_target_sum(p));
         let k = self.collide.k;
@@ -1460,6 +1475,12 @@ impl Scene {
             && m.free.is_some()
         {
             m.jukebox_free_tick(dt);
+        }
+        // (lane ai4) RenderWorld's CWorld::Update: the wind's draws after the jukebox, before the overlay
+        if let Some(m) = self.mz.as_mut()
+            && m.free.is_some()
+        {
+            m.wind_free_tick();
         }
         // (lane rand1) CCoreState::Tick after RenderWorld: `if (running && !m_hud->PauseGame())` RandomizeOverlay -- a
         // draw a pixel of noise50.tif on the game's one stream, after the frame's scheduler and render (the wind's), before
@@ -2087,6 +2108,10 @@ impl Scene {
             if let sim::mstart::Outcome::Placed(p) = o {
                 teams.push((p.teams, p.player));
                 self.census_quat.insert(p.name.clone(), p.quat);
+                // (lane ai4) CBlink's first wait, every SEAL's (the player's too)
+                if let Some(Ok(m)) = lk.as_ref().map(|k| sim::mstart::made(p, k, None)) {
+                    self.blink_made.insert(String::from_utf8_lossy(&p.name).into_owned(), m.blink);
+                }
                 // (lane ai18) SEAL_AI_PARAMS' CAiTrigger, rolled at the making (mstart_made's draws)
                 if !p.player {
                     let made = match lk.as_ref() {

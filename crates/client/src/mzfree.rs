@@ -2506,8 +2506,9 @@ impl Free {
             {
                 k.refused.get_or_insert(e);
             }
-            // lane aibody6: a band's weapon kind taken there (func_0057D710 inside Tick): its GetScript draws now
-            k.draw_takes(rand);
+            // lane aibody6: a band's weapon kind taken there (func_0057D710 inside Tick); (lane ai4) its GetScript draws
+            // are the body's Tick's, after its ScanTick (CZSealBody::Tick calls ctrl->Tick at its head): left to the host
+            k.defer_takes();
         }
         seat(None, self);
         self.apply_seq(z);
@@ -3948,13 +3949,8 @@ impl crate::mzanim::Mission {
         let Some(cam) = walked.or(rec.cam).or(self.last_cam) else { return Ok(()) };
         self.nodes.named.insert(b"camera".to_vec(), cam);
         let campos = [cam[12], cam[13], cam[14]];
-        if self.ps.wind_known {
-            let mut r = self.ps.rand;
-            if self.ps.wind.tick(rec.dt, &mut r).is_err() {
-                self.ps.wind_known = false;
-            }
-            self.ps.rand = r;
-        }
+        // (lane ai4) the wind is RenderWorld's (CWorld::Update), after the scheduler's tasks: queued (`wind_free_tick`)
+        self.wind_free.push(rec.dt);
         // lane pworld6: the world camera's far plane after the walk (a recycled source's defaults read it)
         if let Some(c) = &self.campar {
             self.ps.far = Some(c.cam.p[pkt::camera::p::FAR]);
@@ -3966,6 +3962,21 @@ impl crate::mzanim::Mission {
         }
         self.ps.ref_pos = campos;
         Ok(())
+    }
+
+    /// (lane ai4) RenderWorld's CWorld::Update on a run with no record: the wind ticked by each queued dT
+    /// (`particle_free`'s), its three draws after the entities' Ticks and the jukebox, before RandomizeOverlay (corpseC
+    /// frame 0: the bodies' ScanTicks, PlayRandom, then the wind; in the walk they had taken the scans' values)
+    pub fn wind_free_tick(&mut self) {
+        for dt in std::mem::take(&mut self.wind_free) {
+            if self.ps.wind_known {
+                let mut r = self.ps.rand;
+                if self.ps.wind.tick(dt, &mut r).is_err() {
+                    self.ps.wind_known = false;
+                }
+                self.ps.rand = r;
+            }
+        }
     }
 
     /// (lane ai2) CSnd::PostTick's CSndJukebox::Tick (the scheduler's "sound_post_tick", 11.0: after the AIs, the walk and

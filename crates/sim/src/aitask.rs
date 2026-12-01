@@ -244,6 +244,10 @@ pub enum Effect {
     /// lane aibody6: with the PickVariant draws its lookups took from the game's stream at the call ([`Ctl::draw_takes`];
     /// `None` not drawn: no [`Ctl::take_plan`])
     TakeWeapon(i32, Option<Vec<i32>>),
+    /// (lane ai4) a [`Effect::TakeWeapon`] CSealCtrlAi::Tick's alertness band asked (func_005604C0/func_005604D0 ->
+    /// func_0058C5D0 -> func_0057D710): the body's Tick runs ctrl->Tick at its head, so its GetScript draws come after
+    /// that SEAL's ScanTick, on the body as its PreTick left it -- the host draws and takes it there
+    TickTake(i32),
     /// lane aibody9: CAiSFollow::OnSignal(2 or 3) on the host's follow words -- 2: the path's m_20 bit 0 off,
     /// SetDoAiMapCollide(true), m_master 0 (and the CAiState::Signal SIGNAL_2 part's SetAiBit2(false)); 3: the path's
     /// m_20 bit 0 on (SetFlags(1, 0)), UpdatePhase(0), SetDoAiMapCollide(false), m_master 0. The modes are the
@@ -648,6 +652,15 @@ impl Ctl {
     /// lane aibody6: the takes [`Ctl::weapon_kind`] just asked (func_0058C5D0 -> func_0057D710, inside its caller's
     /// frame) given their GetScript draws from the game's stream `rand` now -- the caller's, right after the call, with
     /// no draw between. A take with no plan is left undrawn (the body refuses its weighted pick); a plan's failure refuses.
+    /// (lane ai4) the takes CSealCtrlAi::Tick's band asked, left undrawn for the body's Tick ([`Effect::TickTake`])
+    pub fn defer_takes(&mut self) {
+        for e in self.effects.iter_mut() {
+            if let Effect::TakeWeapon(w, None) = e {
+                *e = Effect::TickTake(*w);
+            }
+        }
+    }
+
     pub fn draw_takes(&mut self, rand: &mut dyn FnMut() -> i32) {
         let Some(p) = self.take_plan.clone() else { return };
         let mut err = None;
