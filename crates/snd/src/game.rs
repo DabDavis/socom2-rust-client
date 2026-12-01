@@ -370,7 +370,10 @@ impl Game {
             fade_held: false,
             held: None,
             listener: None,
-            listener_inv: [[0.0; 4]; 4],
+            // (lane snd7) CSnd::m_listenermatrix, a static CMatrix: the identity until the first PostTick with a listener
+            // (the mission's first sounds' positions update reads it so: every AMBIENT record dropped at once, its voice
+            // still waiting for its handle -- no StopSound sent)
+            listener_inv: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
             listener_valid: false,
             listener_ever: false,
             refused: HashMap::new(),

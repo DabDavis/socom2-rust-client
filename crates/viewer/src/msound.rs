@@ -178,37 +178,18 @@ impl MissionSound {
         // the SEALs' footfalls (HandleFootfallSound, PrePostTick's: before PostTick): the material's sound for the
         // gait, played flat for the player looking through its own eyes, else at the foot (PlaySound3D, the
         // listener the last PostTick's)
-        // LANE SWITCH (snd7, delete): MSND_FALL_LISTENER=cur|prev the listener the falls hear
-        let alt = std::env::var("MSND_FALL_LISTENER").ok();
-        let saved = g.listener;
-        match alt.as_deref() {
-            Some("cur") => g.set_listener(Some(std::array::from_fn(|r| std::array::from_fn(|k| listener[r * 4 + k])))),
-            Some("prev") => {
-                if let Some(c) = self.prev_cam {
-                    g.set_listener(Some(std::array::from_fn(|r| std::array::from_fn(|k| c[r * 4 + k]))));
-                }
-            }
-            _ => {}
-        }
         if let Some(m) = mats {
             for f in falls {
                 if f.material >= m.list.len() {
                     continue;
                 }
                 let Some(snd) = m.ex(f.material).sounds[f.gait as usize].as_deref().and_then(|n| g.by_name(n)) else { continue };
-                if std::env::var_os("MSND_FALL_DBG").is_some() {
-                    let d = |c: &[f32; 16]| ((f.pos[0] - c[12]).powi(2) + (f.pos[1] - c[13]).powi(2) + (f.pos[2] - c[14]).powi(2)).sqrt();
-                    eprintln!("[msnd] fall frame {} {f:?} snd {snd} cur {:?} d {} prev {:?} d {:?} calc {:?}", self.frame, &listener[12..15], d(&listener), self.prev_cam.map(|c| [c[12], c[13], c[14]]), self.prev_cam.map(|c| d(&c)), g.calc_vol_pan(snd, f.pos, 1.0));
-                }
                 if f.flat {
                     g.play(snd, 1.0, -1, 0, None, 255);
                 } else {
                     g.play_3d(snd, f.pos, 1.0, 0, None, 255);
                 }
             }
-        }
-        if alt.is_some() {
-            g.set_listener(saved);
         }
         // the mission cameras
         if let Some(f) = mz.film.as_ref() {

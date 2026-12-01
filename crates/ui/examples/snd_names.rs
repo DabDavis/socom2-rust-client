@@ -42,12 +42,6 @@ fn main() {
         let mut out = vec![];
         let mut o = tab;
         let count = u16::from_le_bytes([b[blk + 0x16], b[blk + 0x17]]) as usize;
-        if std::env::var_os("SND_HEX").is_some() {
-            for r in b[tab..tab + 256].chunks(16) {
-                eprintln!("{:02x?} {}", r, String::from_utf8_lossy(r).replace(|c: char| !c.is_ascii_graphic(), "."));
-            }
-        }
-        eprintln!("blk {blk:#x} names {names:#x} tab {tab:#x} count {count} len {:#x}", b.len());
         // the buckets' entries, an empty name between them
         while o + 20 <= b.len() && out.len() < count && o < tab + 20 * 4 * count {
             if b[o] == 0 {

@@ -596,6 +596,8 @@ pub struct Steps {
     pub left: bool,
     pub right: bool,
     pub on_material: usize,
+    /// `m_posW` before this frame's PostTick (the place the step started from).
+    pub pos_w: P,
     pub falls: Vec<Footfall>,
 }
 
@@ -1490,7 +1492,7 @@ impl Player {
 
     /// (lane snd7) `CZSealBody::HandleSealStep`: on a looping top blend, the left foot's step as its phase
     /// enters (0, 0.5) and the right's as it enters (0.5, 1), each once, on the ground -- the foot's place
-    /// (`PartInSpace`, turned by `m_quat`, at `m_posW`) and HandleFootfallSound's choice kept in `steps.falls`
+    /// (`PartInSpace`, turned by `m_quat`, at `m_posW` -- the frame's start's: the step moved the node, not yet m_posW) and HandleFootfallSound's choice kept in `steps.falls`
     /// (the left's not in the prone state 2). Still, or in a state other than standing, only with the
     /// controller's third throttle past 0.1 either way, or moving in states 1, 2 and 9.
     fn seal_step(&mut self, st: &Statics, vu0: &mut Vu0, inp: &Input) -> R<()> {
@@ -1533,7 +1535,8 @@ impl Player {
         let fall = |vu0: &mut Vu0, part: usize| -> R<Footfall> {
             let (p, _) = parts.part_in_space(vu0, part, None)?;
             let p = vu0.apply(&self.quat, p).ok_or("CQuat::Apply")?;
-            let pos = [p[0] + self.pos[0], p[1] + self.pos[1], p[2] + self.pos[2]];
+            let w = self.steps.pos_w;
+            let pos = [p[0] + w[0], p[1] + w[1], p[2] + w[2]];
             Ok(Footfall { pos, material: self.steps.on_material, gait, flat })
         };
         let mut falls = vec![];
@@ -2513,7 +2516,9 @@ impl Player {
         let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, dead } = mid;
         let cx = st.cx;
         let dt = inp.dt;
-        // (lane snd7) PostCheckDIDown's m_onMaterial (this frame's Tick: the held ground as the last PostTick left it)
+        // (lane snd7) PostCheckDIDown's m_onMaterial (this frame's Tick: the held ground as the last PostTick left it), and
+        // m_posW as HandleSealStep reads it (the step moves the node; PostTick's UpdatePosW moves m_posW)
+        self.steps.pos_w = self.pos;
         if self.alt.flags != 0 {
             self.steps.on_material = st.mats.of_poly((self.alt.flags >> 10) & 0xFF);
         }
