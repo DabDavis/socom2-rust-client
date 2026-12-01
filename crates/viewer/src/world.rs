@@ -247,6 +247,22 @@ impl Scene {
     }
 
     /// A frame of the walk at `dt` from the camera `cam` (the last frame's); the anims' instances put on the grid.
+    /// (lane aibody7) the snoozer's inputs: the player's view as its last frame left it, the census places, the limits
+    pub(crate) fn snooze_in_now(&mut self) {
+        let si = (|| -> Result<client::mzfree::SnoozeIn, String> {
+            let l = self.tlive.as_ref().ok_or("the target lists not set up")?;
+            if let Some(r) = &l.player.lost {
+                return Err(format!("the player's sightings: {r}"));
+            }
+            let (cone, targets) = l.player.snap.clone().ok_or("the player's view cone not yet set (its first PreTick)")?;
+            let limits = self.snooze_limits.ok_or("theMission's AI limits (mission.rdr) not read")?;
+            Ok(client::mzfree::SnoozeIn { cone, targets, places: l.ins.iter().map(|x| x.pos).collect(), limits })
+        })();
+        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
+            f.snooze_in = Some(si);
+        }
+    }
+
     pub(crate) fn world_tick(&mut self, dt: f32, cam: [f32; 16]) {
         // lane pworld5: the AI SEALs' bodies ticked on as far as computed; lane ai5: each SEAL's frame from the walk's
         // AI (asleep: ticked on; awake or its controller refused: refused once, holding its last frame)
@@ -265,18 +281,7 @@ impl Scene {
         // (lane aibody14) the hearing runs in the sensing pass now (`collide_seen`: hear_pool, then each AI's EventTick
         // inside its SensorPreTick)
         // (lane aibody7) the snoozer's inputs: the player's view as its last frame left it, the census places, the limits
-        let si = (|| -> Result<client::mzfree::SnoozeIn, String> {
-            let l = self.tlive.as_ref().ok_or("the target lists not set up")?;
-            if let Some(r) = &l.player.lost {
-                return Err(format!("the player's sightings: {r}"));
-            }
-            let (cone, targets) = l.player.snap.clone().ok_or("the player's view cone not yet set (its first PreTick)")?;
-            let limits = self.snooze_limits.ok_or("theMission's AI limits (mission.rdr) not read")?;
-            Ok(client::mzfree::SnoozeIn { cone, targets, places: l.ins.iter().map(|x| x.pos).collect(), limits })
-        })();
-        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
-            f.snooze_in = Some(si);
-        }
+        self.snooze_in_now();
         if let Some(mut mz) = self.mz.take() {
             // (lane aibody3) the sightings are computed through the ray's frame; (lane aibody4) OnSetTargetVisible's reactions
             // that write the alertness, the CTargets and the own target are applied (`Live::react`): an AI is lost to the

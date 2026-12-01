@@ -590,6 +590,22 @@ pub struct Player {
     pub online_moved: usize,
     /// (lane snd7) HandleSealStep's footfalls (an observation: nothing in the simulation reads them).
     pub steps: Steps,
+    /// (lane ai7) HandleWater's ripple anims as SealProcessAltitude asks them since the caller last drained them (the
+    /// anims are the mission's ZAnim's: `client::mzfree`'s `seal_water`).
+    pub water: Vec<Water>,
+}
+
+/// (lane ai7) What `CZSealBody::HandleWater` (seal_env.cpp, OVL2 0x5B52B0) and SealProcessAltitude's end ask of the
+/// SEAL's two ripple anims (`m_inwateranim`, `m_belowwateranim`, run on `m_wateranimnode`) and the fall's splash.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Water {
+    /// A liquid hit: its point (`m_wateranimnode.SetPosition`), GetSpeedState's gait (0 still, 1 slow, 2 fast: the
+    /// ripple anims' index), the band (0 the surface between the box's bottom and top: StopRipple(below), the big
+    /// ripple; 1 within 10 over its top: StopRipple(in), the small; 2 deeper, 3 under the feet: neither), the fall's
+    /// splash (`m_airborne && !wasin`, band 0 only) and `m_isAlive` (dead: both stopped).
+    Hit { pos: P, gait: u8, band: u8, splash: bool, alive: bool },
+    /// SealProcessAltitude's `wasin && !m_inwater`: both ripples stopped.
+    Left,
 }
 
 /// (lane snd7) `CZSealBody::HandleSealStep` (seal_env.cpp, OVL2 0x5A3570; PrePostTick's last but one call) as
@@ -1153,6 +1169,7 @@ impl Player {
             online: None,
             online_moved: 0,
             steps: Steps::default(),
+            water: vec![],
             node_quat: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
@@ -1344,6 +1361,7 @@ impl Player {
             online: None,
             online_moved: 0,
             steps: Steps::default(),
+            water: vec![],
             node_quat: None,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
             // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
@@ -2895,6 +2913,7 @@ impl Player {
         // HandleWater -- the depth the water over the node's box bottom (PostCreateSeal's box: y 0
         // to 20 over m_posW), in the water (GetSpeedState answers a state for every stance 0-2, so
         // the gait is never -1) while its surface is over the bottom
+        let wasin = s.inwater;
         s.inwater = false;
         s.waterdepth = 0.0;
         for h in &down[0].hits {
@@ -2906,7 +2925,23 @@ impl Player {
                 let water = h.pos[1];
                 s.waterdepth = water - bottom;
                 s.inwater = (water > bottom && water < top) || (water > top && water < 10.0 + top) || water > top;
+                // (lane ai7) GetSpeedState (seal_body.cpp): |m_velM|^2 under 0.25 still, under 400 slow, else fast
+                let v = s.vel_m[0] * s.vel_m[0] + s.vel_m[1] * s.vel_m[1] + s.vel_m[2] * s.vel_m[2];
+                let gait = if v < 0.25 { 0 } else if v < 400.0 { 1 } else { 2 };
+                let band = if water > bottom && water < top {
+                    0
+                } else if water > top && water < 10.0 + top {
+                    1
+                } else if water > top {
+                    2
+                } else {
+                    3
+                };
+                self.water.push(Water::Hit { pos: h.pos, gait, band, splash: band == 0 && s.airborne && !wasin, alive: s.alive });
             }
+        }
+        if wasin && !s.inwater {
+            self.water.push(Water::Left);
         }
         if let Some(hit) = crate::step::process_altitude(&down[0].hits, &tail, 1.0, gunner[1], st.mats)? {
             // func_0059AD30 (lane pplayer3: whole -- the 0x3DEF08 anim's air, the airborne branch and

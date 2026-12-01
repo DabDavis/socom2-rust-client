@@ -377,6 +377,8 @@ pub struct Free {
     pub refused: BTreeMap<String, usize>,
     /// the game's activations queued for the next walk: the anim and its arguments
     pub pending: Vec<(String, Option<Vec<Arg>>)>,
+    /// (lane ai7) each SEAL's (by the census's index) ripple anims: `m_inwateranim`, `m_belowwateranim` (the copies)
+    pub water: BTreeMap<usize, [Option<usize>; 2]>,
     /// the walks run, and the anims that started running at each (the mission's events)
     pub walks: u32,
     pub events: Vec<(u32, String)>,
@@ -398,6 +400,8 @@ pub struct Free {
     /// lane aistate2: ai::snooze_time (data_0066AFF0: InitAi's -2.0) and aiEnabled as the caller gives it each frame (the
     /// film's SetAiEnabled: `Film::ai_enabled`)
     pub snooze_time: f32,
+    /// (lane ai7) this frame's pass already run (`snooze_pre`), ahead of the AIs' PreTicks
+    pub snooze_ran: bool,
     /// lane aibody7: the snoozer's inputs this frame (`None`: not given -- the pass refuses its candidates)
     pub snooze_in: Option<Result<SnoozeIn, String>>,
     /// lane aibody7: the passes run, decided, and the SetSnoozing calls made (id = census, on)
@@ -1478,6 +1482,22 @@ impl Free {
         }
     }
 
+    /// (lane ai7) The "ai_pre_tick" task (CSealCtrlAi::PreTick(float, void *), st_core.cpp's 0.9: after UnitTick, before
+    /// entity_pre_tick): with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass. Run by the caller
+    /// before any body's PreTick reads its controller's answer (corpseC frame 159: SEAL 9 dozed by the pass is
+    /// suspended at its PreTick of the same frame -- its anim not stepped; run inside `ai_tick` it stepped once more).
+    pub fn snooze_pre(&mut self, dt: f32, rand: &mut dyn FnMut() -> i32) {
+        let Some(c) = self.ai_consts else { return };
+        self.snooze_ran = true;
+        if self.ai_enabled {
+            self.snooze_time += dt;
+            if !(self.snooze_time <= 1.0) {
+                self.snooze_time = 0.0;
+                self.snooze_check(&c, rand);
+            }
+        }
+    }
+
     pub fn set_ai(&mut self, c: sim::aitask::Consts) {
         // lane aistate2: InitAi's data_0066AFF0 = -2.0 (ai::snooze_time: the first snooze pass ~3 s in)
         self.snooze_time = -2.0;
@@ -1744,13 +1764,10 @@ impl Free {
         self.views = (0..self.ctls.len()).map(|i| target(i)).collect();
         // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
         self.follow.clock += dt;
-        // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass
-        if self.ai_enabled {
-            self.snooze_time += dt;
-            if !(self.snooze_time <= 1.0) {
-                self.snooze_time = 0.0;
-                self.snooze_check(&c, rand);
-            }
+        // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass --
+        // (lane ai7) run ahead by the caller (`snooze_pre`: "ai_pre_tick", 0.9, before entity_pre_tick) unless not
+        if !std::mem::take(&mut self.snooze_ran) {
+            self.snooze_pre(dt, rand);
         }
         apply_routes(&mut self.ctls, &mut self.follow, &self.seals, maps);
         apply_deploys(&mut self.ctls, &mut self.follow, &self.seals, maps);
@@ -3857,9 +3874,138 @@ impl crate::mzanim::Mission {
             pending.push((format!("{name}_ambient"), args()));
         }
         load_valves(&mut self.z, &seals);
-        self.free = Some(Free { seals, pending, ..Default::default() });
+        // (lane ai7) aiEnabled (OVL1 0x3DF188) is AcquireDatabaseHandles' 1 at the mission's load: frame 0's "ai_pre_tick"
+        // counts its dT before the film's PlayCamera (corpseC's first snooze pass at 159, not 160)
+        self.free = Some(Free { seals, pending, ai_enabled: true, ..Default::default() });
     }
 
+
+    /// (lane ai7) The snoozer's "ai_pre_tick" ahead of the frame's PreTicks (`Free::snooze_pre`) on the stream.
+    pub fn snooze_pre(&mut self, dt: f32) {
+        if let Some(f) = self.free.as_mut() {
+            let r = &mut self.ps.rand;
+            f.snooze_pre(dt, &mut || r.next());
+        }
+    }
+
+    /// (lane ai7) `CZSealBody::HandleWater` and SealProcessAltitude's end on SEAL `seal` (the census's index), as its body's
+    /// tick asked them (`sim::play::Water`): `m_wateranimnode` placed at the hit; in the surface's band the small ripple
+    /// stopped and the big one of the gait activated on the node (ActivateArg(1, 3, node, 0)) unless the last one still
+    /// runs (CZAnim::Running: its state or a particle source still going), the fall's splash queued; in the band over
+    /// the head the other way round; dead or out of the water both stopped (`func_002707C0(anim, false)`). Made where
+    /// the body asks them (its Tick): the copy joins the scheduler for the next walk. The ripple anims (czanim.zar) have
+    /// no node of their own and no activation sequence, so the scheduler's host is not needed here; the splash
+    /// (`seal_fall_in_water`: a node of its own, a point argument) is queued for the next walk's activations.
+    pub fn seal_water(&mut self, seal: usize, events: &[sim::play::Water]) {
+        // (the scene's calls are not made by these anims' activation or stop: one asked is said, as a refusal)
+        struct WHost<'a> {
+            ps: &'a mut crate::particles::System,
+            sources: &'a BTreeMap<(usize, u8), usize>,
+            asked: bool,
+        }
+        impl ui::exec::Host for WHost<'_> {
+            fn database_node(&mut self, _: &[u8], _: u8) -> Option<usize> {
+                self.asked = true;
+                None
+            }
+            fn find_child(&mut self, _: usize, _: &[u8]) -> Option<usize> {
+                self.asked = true;
+                None
+            }
+            fn set_active(&mut self, _: usize, _: bool) {
+                self.asked = true;
+            }
+            fn active(&self, _: usize) -> bool {
+                false
+            }
+            fn opacity(&self, _: usize) -> f32 {
+                0.0
+            }
+            fn set_opacity(&mut self, _: usize, _: f32) {
+                self.asked = true;
+            }
+            fn position(&self, _: usize) -> [f32; 3] {
+                [0.0; 3]
+            }
+            fn set_position(&mut self, _: usize, _: [f32; 3]) {
+                self.asked = true;
+            }
+            fn has_c2d(&self, _: usize) -> bool {
+                false
+            }
+            fn c2d_command(&mut self, _: &mut Zanim, _: usize, _: &[u8]) -> Option<bool> {
+                self.asked = true;
+                None
+            }
+            fn ui_command(&mut self, _: &mut Zanim, _: Option<&[u8]>, _: Option<&[u8]>) -> Option<bool> {
+                self.asked = true;
+                None
+            }
+            fn sources_live(&self, a: usize) -> bool {
+                self.sources.iter().any(|(k, &s)| k.0 == a && self.ps.live_source(s))
+            }
+            fn stop_particles(&mut self, _z: &mut Zanim, a: usize) {
+                let mine: Vec<usize> = self.sources.iter().filter(|(k, _)| k.0 == a).map(|(_, &s)| s).collect();
+                for s in mine {
+                    self.ps.shut_off(s);
+                }
+            }
+        }
+        const BIG: [&str; 3] = ["big_ripple_anim", "big_ripple_anim_walk", "big_ripple_anim_run"];
+        const SMALL: [&str; 3] = ["small_ripple_anim", "small_ripple_anim_walk", "small_ripple_anim_run"];
+        let Some(f) = self.free.as_mut() else { return };
+        let mut h = WHost { ps: &mut self.ps, sources: &self.sources, asked: false };
+        let z = &mut self.z;
+        let slots = f.water.entry(seal).or_default();
+        let name = format!("#water{seal}").into_bytes();
+        let running = |z: &Zanim, h: &WHost, a: Option<usize>| a.is_some_and(|a| z.anim_running(a) || ui::exec::Host::sources_live(h, a));
+        // StopRipple: a running one stopped and forgotten
+        let stop = |z: &mut Zanim, h: &mut WHost, slot: &mut Option<usize>| {
+            if running(z, h, *slot) {
+                z.stop(h, slot.unwrap());
+                *slot = None;
+            }
+        };
+        for e in events {
+            match *e {
+                sim::play::Water::Hit { pos, gait, band, splash, alive } => {
+                    let mut m = crate::particles::IDENTITY;
+                    m[12] = pos[0];
+                    m[13] = pos[1];
+                    m[14] = pos[2];
+                    self.nodes.named.insert(name.clone(), m);
+                    let node = self.nodes.id(Place::Named(name.clone()));
+                    let (k, other, set) = match band {
+                        0 => (0, 1, &BIG),
+                        1 => (1, 0, &SMALL),
+                        _ => (2, 2, &BIG),
+                    };
+                    if k < 2 {
+                        stop(z, &mut h, &mut slots[other]);
+                        if !running(z, &h, slots[k]) && alive {
+                            if let Some(a) = z.get_anim(set[gait as usize].as_bytes()) {
+                                slots[k] = z.activate(&mut h, a, Some(vec![Arg::Node(3, node)]));
+                            }
+                        }
+                        if splash {
+                            f.pending.push(("seal_fall_in_water".to_string(), Some(vec![Arg::Pnt(5, pos)])));
+                        }
+                    }
+                    if !alive {
+                        stop(z, &mut h, &mut slots[1]);
+                        stop(z, &mut h, &mut slots[0]);
+                    }
+                }
+                sim::play::Water::Left => {
+                    stop(z, &mut h, &mut slots[1]);
+                    stop(z, &mut h, &mut slots[0]);
+                }
+            }
+        }
+        if h.asked {
+            *f.refused.entry("HandleWater's ripple: the anim asked the scene (not modelled here)".into()).or_default() += 1;
+        }
+    }
 
     /// Lane pworld8: the node universe's camera as the walk left it (a mission camera's anim moves it while the
     /// dynamics are released: the view then).

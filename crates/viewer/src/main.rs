@@ -974,6 +974,11 @@ impl Scene {
             // (lane ai27) what the rush reads of its target: the node's row 0, GetStance(false), m_inside
             f.follow.player_more = Some(([r[0], r[1], r[2]], p.player.body.stack.state as i32, p.player.inside));
         }
+        // (lane ai7) "ai_pre_tick" (0.9): the snoozer's pass before entity_pre_tick -- the bodies' PreTicks read its doze
+        self.snooze_in_now();
+        if let Some(m) = self.mz.as_mut() {
+            m.snooze_pre(dt);
+        }
         // lane ai9: the followers' bodies as their AI reads them this frame (made before the frame's PreTickAll: below)
         if let Some(r) = row2 {
             self.followers_pre(p, [r[8], r[9], r[10]]);
@@ -1224,6 +1229,11 @@ impl Scene {
                 p.step_with(pad, 0.0, w, &self.engine.assets, effects, &mut hook);
             }
         }
+        // (lane ai7) HandleWater's ripple anims, where the player's Tick asked them
+        let ev = std::mem::take(&mut p.player.water);
+        if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
+            m.seal_water(0, &ev);
+        }
         if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
             if cb.player_health().is_some_and(|o| o.ffc != h.ffc) {
                 eprintln!("[play] tick {}: a landing's damage at speed {} (HandleFallingDamage): {:?} health {} alive {}", p.ticks, p.player.body.fall.speed, h.ffc, h.health, h.alive);
@@ -1469,6 +1479,13 @@ impl Scene {
             }
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
+            // (lane ai7) HandleWater's ripple anims, where each follower's Tick asked them
+            if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
+                for x in self.followers.iter_mut() {
+                    let ev = std::mem::take(&mut x.play.player.water);
+                    m.seal_water(x.idx, &ev);
+                }
+            }
             self.followers_rounds();
             // (lane ai14) the down probes asked with bodies near, asked again on the frame's end bodies
             self.probe_recheck(p);
