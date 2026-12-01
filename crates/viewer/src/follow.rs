@@ -1070,11 +1070,18 @@ impl Scene {
     pub(crate) fn followers_teleports(&mut self) {
         let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) else { return };
         let mut tp: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
+        // (lane ai8) the pop's SIGNAL_3 to the script under it (CAiSScript::OnSignal(3)'s BindAnimSet(m_78)) made at the
+        // pop too: corpseC's Informant (SEAL 22) back on its Guard set at 851, its top blend 83 in that frame's S line
+        let mut back: std::collections::BTreeSet<usize> = Default::default();
         for (j, c) in f.ctls.iter_mut().enumerate() {
             let Some(c) = c.as_mut() else { continue };
             c.effects.retain(|e| match e {
                 sim::aitask::Effect::Teleport(m) => {
                     tp.insert(j, *m);
+                    false
+                }
+                sim::aitask::Effect::ScriptSetBack if tp.contains_key(&j) => {
+                    back.insert(j);
                     false
                 }
                 _ => true,
@@ -1090,6 +1097,26 @@ impl Scene {
                 x.play.player.teleport_to(&m);
                 self.ab.teleports += 1;
                 eprintln!("[ab10] {}: woken (the suspended state's pop, the film's clean-up): TeleportTo {:?}", x.name, &m[12..15]);
+            }
+            if back.remove(&x.idx) {
+                // BindAnimSet(m_78): the set the script kept at its SIGNAL_2 (a dead SEAL's none); the set bound already
+                // does nothing (bind_anim_set's first test)
+                let to = if x.play.player.body.alive { x.script_m78.take() } else { None };
+                x.script_m78 = None;
+                if let Some(set) = to.filter(|&s| s != x.play.setup.set) {
+                    let cx = x.play.setup.ctx();
+                    x.play.player.body.walk_anims = vec![sim::machine::WalkOp::Bind(set, false)];
+                    if let Err(e) = sim::play::Player::walk_anims_run(&mut x.play.player.body, &cx) {
+                        let e = format!("CAiSScript::OnSignal(3) at the film's clean-up: {e}");
+                        eprintln!("[ab] {}: its body refused: {e}", x.name);
+                        x.refused = Some(e);
+                        continue;
+                    }
+                    if let Some(s) = x.play.player.body.bound_set.take() {
+                        x.play.setup.set = s;
+                    }
+                    eprintln!("[ab25] {} frame {}: CAiSScript::OnSignal(3) binds set {set} (the film's clean-up)", x.name, x.play.player.frames);
+                }
             }
         }
     }
