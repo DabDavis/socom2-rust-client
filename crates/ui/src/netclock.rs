@@ -57,6 +57,12 @@ pub struct Ev {
     pub conn_sends: u32,
     pub spin_fields: u32,
     pub host_connect: bool,
+    /// (lane n18) The net time of DME's first update after NetHostPeerToPeer (the call runs updates of its own, with
+    /// no `time net` line: the host's first 3 s round is there).
+    pub host_round: Option<u32>,
+    /// (lane n18) DME's ping requests sent in the interval: the clock at the send and the request's time
+    /// (`CurrentNetTime` there -- the round's `data_00651184`).
+    pub ping_req: Vec<(i64, u32)>,
     /// (lane n18) The update's local reads (the record's `[clock] F update` line).
     pub locals: Vec<i64>,
 }
@@ -102,12 +108,12 @@ pub fn rd_of(b: &[u8]) -> Rd {
 /// boot's gap).
 pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<(i64, i64, i64)>) {
     let mut sess = key.map(|k| net::rt::Session::new(k.clone()));
-    let mut kinds: VecDeque<(u8, Vec<(usize, u32)>, Vec<usize>, u32)> = VecDeque::new();
+    let mut kinds: VecDeque<(u8, Vec<(usize, u32)>, Vec<usize>, u32, u32)> = VecDeque::new();
     // (lane n16) the out datagrams' kinds first (an `out` line prints a field after its send's `call` line)
     for d in log.lines().filter_map(net::record::datagram) {
             // (lane n16) what DME put in it (decoded with the key)
         if d.dir == net::record::Dir::Out {
-            let mut k = (0u8, Vec::new(), Vec::new(), 0u32);
+            let mut k = (0u8, Vec::new(), Vec::new(), 0u32, 0u32);
             if let Some(Ok(g)) = sess.as_mut().map(|s| s.decode(d.peer(), &d.bytes)) {
                 match &g.body {
                     net::rt::Body::Dme(recs) => {
@@ -116,7 +122,10 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                             let mut w = Vec::new();
                             let n = net::dme::write(std::slice::from_ref(r), &mut w).map(|_| w.len()).unwrap_or(0);
                             match r {
-                                net::dme::Record::Dme(net::dme::Dme::Ping(p)) => k.0 = if p.request != 0 { 1 } else { 2 },
+                                net::dme::Record::Dme(net::dme::Dme::Ping(p)) => {
+                                    k.0 = if p.request != 0 { 1 } else { 2 };
+                                    k.4 = p.time as u32;
+                                }
                                 net::dme::Record::Dme(net::dme::Dme::FullUpdate(_)) => k.2.push(n),
                                 net::dme::Record::Dme(net::dme::Dme::FieldUpdate(_)) => {}
                                 net::dme::Record::App(_) => k.3 += 1,
@@ -162,6 +171,12 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                 Some(&"send") => send_ns = v("ns"),
                 Some(&"recv") => recv_ns = v("ns"),
                 Some(&"update") => {
+                    if let Some(e) = ev.last_mut()
+                        && e.host_connect
+                        && e.host_round.is_none()
+                    {
+                        e.host_round = w.get(2).and_then(|x| x.parse().ok());
+                    }
                     if let (Some(e), Some(i)) = (ev.last_mut(), w.iter().position(|x| *x == "n")) {
                         e.locals = w[i + 2..].iter().filter_map(|x| x.split(':').next()?.parse().ok()).collect();
                     }
@@ -199,6 +214,9 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                     // the key exchange's datagram (`0x408000`: 64 bytes, the shared byte's top bit): 3
                     let kind = if b.len() == 80 && b[1] & 0x80 != 0 { 3 } else { k.0 };
                     e.sends.push((ns, b[0], u32::from_le_bytes(b[8..12].try_into().unwrap()), true, kind));
+                    if kind == 1 {
+                        e.ping_req.push((ns, k.4));
+                    }
                     if !k.1.is_empty() || !k.2.is_empty() {
                         e.own.push((ns, b[0] & 7, k.1, k.2));
                     }
@@ -533,9 +551,6 @@ impl Driver {
                         }
                     };
                     let (s, out) = c2.update_conn(&b2, &u, &mut rule);
-                    if std::env::var("N18_DBG").ok().and_then(|x| x.parse::<u32>().ok()) == Some(iv.field) {
-                        eprintln!("dbg {}: u {:?} b {:?} out {:?} tnow {} rec sends {:?} rec tnow {:?}", iv.field, u, b2, out, s.tnow_ns, e.sends, iv.tnow_ns);
-                    }
                     let rec: Vec<bool> = e.sends.iter().filter(|x| x.3).map(|x| Some(x.0) < iv.tnow_ns).collect();
                     let mine: Vec<bool> = out.iter().map(|x| x.pre).collect();
                     if rec.len() == mine.len() {
@@ -613,7 +628,10 @@ impl Driver {
                             }
                             None => {
                                 if flags == 0xC1 && self.ev.get(i).is_some_and(|x| x.sends.iter().any(|y| y.0 == ns && y.4 == 1)) {
-                                    self.ping_round = Some(iv.time);
+                                    // (lane n18) the round's time is the request's own (a blocking wait's update has no
+                                    // `time net` line: the interval's is a later update's)
+                                    let t = e.ping_req.iter().find(|x| x.0 == ns).map_or(iv.time, |x| x.1);
+                                    self.ping_round = Some(t);
                                     c.ping_out += 1;
                                 }
                                 if let Some(k) = c.conn_rt.as_mut() {
@@ -650,10 +668,8 @@ impl Driver {
         self.nt.update(step.local);
         let how = if self.nt.current as u32 != iv.time {
             // DME's own: JoinAccept's NetResetTime, the master's ping re-base
-            // (lane n16) a jump (JoinAccept's) leaves DME's ping timer in the old time: unknown until a round shows
-            if (self.nt.current as u32).abs_diff(iv.time) > 1000 {
-                self.ping_round = None;
-            }
+            // (lane n18) a jump (JoinAccept's) leaves DME's ping timer in the old time, as it is: the next round when the
+            // new time passes it by 3 s (the joiner's 7794 request at 73,896, JoinAccept to 71,765, the next 8104 at 76,908)
             self.nt.reset(iv.time as i32);
             How::DmeSet
         } else if made {
@@ -662,6 +678,18 @@ impl Driver {
             How::Taken
         };
         self.times.insert(iv.field, (self.nt.current as u32, how));
+        // (lane n18) DME's 3 s rounds (func_0061BEE8: `data_00651184 + 3000 < CurrentNetTime` while the world is joined)
+        // run whether or not a client is there to ping: the timer moves at every round. The host's starts at its
+        // NetHostPeerToPeer (zNetJoin zeroes it: the round at once) -- chained from there, every request of the record
+        // (7529, 7709, 7889, 8069) is a round
+        let now = self.nt.current as u32;
+        if e.host_connect {
+            self.ping_round = Some(e.host_round.unwrap_or(now));
+        } else if let Some(r) = self.ping_round
+            && r.wrapping_add(3000) < now
+        {
+            self.ping_round = Some(now);
+        }
         // DME's milestones take effect from the next update: the host's NetHostPeerToPeer (the voice library up and
         // joined, the endpoint's timer), a connection's first datagram read (rt_udp's timers), the joiner's connect
         // and join (a blocking wait's spin fields; one can run into the next update's interval)
