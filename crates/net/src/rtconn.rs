@@ -57,11 +57,15 @@ pub struct RtConn {
     pub reliable: u32,
     /// The next reliable sequence (`func_0063F948`).
     pub next_seq: u32,
+    /// (lane n19) `nState` as far as the clock sees it: 12 connected; 9 the accepting end before its key is acked
+    /// (`func_00640EA0`) -- `func_0063F3A8`'s keep-alive check (state 12) does not run and `func_0063F4C8` reads
+    /// `tLastRecv` once; 11 when the key's ack is read (`func_00641308`), which the tick's switch makes 12 with no read.
+    pub state: u8,
 }
 
 impl Default for RtConn {
     fn default() -> Self {
-        RtConn { ring: Vec::new(), last_send: (0, 0), sent_at: (0, 0), await_seq: 0, srtt: 0, rttvar: 0, rto: 1000, reliable: 0, next_seq: 0 }
+        RtConn { ring: Vec::new(), last_send: (0, 0), sent_at: (0, 0), await_seq: 0, srtt: 0, rttvar: 0, rto: 1000, reliable: 0, next_seq: 0, state: 12 }
     }
 }
 
@@ -260,6 +264,9 @@ impl Census {
                 }
                 let c = self.conn_rt.as_mut().unwrap();
                 if let Some(i) = c.ring.iter().position(|m| m.sends != 0 && m.ty == ty && m.seq == seq) {
+                    if c.ring[i].len == 64 && c.ring[i].ty == 0x44 && c.state != 12 {
+                        c.state = 11;
+                    }
                     c.ring.remove(i);
                     self.rt_read(); // tLastRecv
                 }
@@ -323,8 +330,20 @@ impl Census {
         }
         // rt_p2p's tick: the flush, then the connection's other timer reads (state 12's two, rt_p2p's)
         self.flush(true, &mut out);
-        for _ in 1..self.conn {
+        // (lane n19) the state's reads: 12 the keep-alive check and the switch's tLastRecv, 8/9 the switch's alone, 11
+        // none (made 12)
+        let skip = match self.conn_rt.as_ref().map_or(12, |c| c.state) {
+            8 | 9 => 1,
+            11 => 2,
+            _ => 0,
+        };
+        for _ in (1 + skip)..self.conn {
             self.rt_read();
+        }
+        if let Some(c) = self.conn_rt.as_mut()
+            && c.state == 11
+        {
+            c.state = 12;
         }
         // rt_p2p's poll hands DME the messages in read order: a ping request answered at once, (lane n18) DME's own
         // records after the read that made them
@@ -382,16 +401,17 @@ impl Census {
 impl RtConn {
     /// A datagram the record shows this end sending (a taken update's: its header's flags and sequence, RT's stamp
     /// at the send): what the flush there did, as far as the clock-facing state goes.
-    pub fn record_send(&mut self, stamp: (u32, u32), flags: u8, seq: u32) {
+    /// (lane n19) `key`: RT's key datagram (queued by `func_0063FA28` directly: it sets no awaited sequence).
+    pub fn record_send(&mut self, stamp: (u32, u32), flags: u8, seq: u32, key: bool) {
         let ty = flags & 0x7F;
         if ty & 4 != 0 {
             if let Some(m) = self.ring.iter_mut().find(|m| m.ty & 4 != 0 && m.seq == seq) {
                 m.sends = if m.sends == 0 { 2 } else { m.sends + 1 };
                 m.stamp = stamp;
             } else {
-                self.ring.push(RtMsg { ty, seq, len: 0, sends: 2, stamp });
+                self.ring.push(RtMsg { ty, seq, len: if key { 64 } else { 0 }, sends: 2, stamp });
             }
-            if self.await_seq == 0 || self.await_seq == seq {
+            if !key && (self.await_seq == 0 || self.await_seq == seq) {
                 self.await_seq = seq;
                 self.sent_at = stamp;
             }
@@ -422,6 +442,9 @@ impl RtConn {
             Rd::Ack => {
                 let Some(i) = self.ring.iter().position(|m| m.sends != 0) else { return };
                 let m = self.ring.remove(i);
+                if m.len == 64 && m.ty == 0x44 && self.state != 12 {
+                    self.state = 11;
+                }
                 if self.await_seq != 0 && m.seq == self.await_seq {
                     let e = elapsed_ms(self.sent_at, stamp);
                     let (srtt, rttvar) = if self.srtt == 0 {

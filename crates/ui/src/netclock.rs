@@ -38,6 +38,10 @@ pub struct Ev {
     /// (lane n17) The datagrams of DME's own records queued in this update and sent in a later one (RT's type): a
     /// taken update leaves them in the ring unsent; (lane n18) with their payload's length.
     pub own_later: Vec<(u8, usize)>,
+    /// (lane n19) RT's key answers queued in this update and sent in a later one (their sequence): the accepting end's
+    /// key (`func_00640B70` -> `func_0063FA28`, after its read of the peer's key) -- a reliable message that sets no
+    /// awaited sequence.
+    pub key_later: Vec<u32>,
     /// (lane n18) The application messages zNetFlushMessages hands DME at this update's start, before L1 (RT's type, the
     /// payload's length): queued by the game in the interval before.
     pub start_msgs: Vec<(u8, usize)>,
@@ -157,6 +161,7 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
     let mut queue: VecDeque<Vec<u8>> = VecDeque::new();
     let mut msgs: VecDeque<(usize, (u8, usize))> = VecDeque::new();
     let mut pending: Vec<(u8, usize)> = Vec::new();
+    let mut key_read: Option<usize> = None;
     // an `rt_comm_send_to` call is the next `out` line's datagram (which prints a field later)
     let mut outs: VecDeque<Vec<u8>> =
         log.lines().filter_map(net::record::datagram).filter(|d| d.dir == net::record::Dir::Out).map(|d| d.bytes).collect();
@@ -220,6 +225,15 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
                     if !k.1.is_empty() || !k.2.is_empty() {
                         e.own.push((ns, b[0] & 7, k.1, k.2));
                     }
+                    // (lane n19) the accepting end's key, queued at its read of the peer's (a first send only: a
+                    // retransmission is the ring's own)
+                    let seq = u32::from_le_bytes(b[8..12].try_into().unwrap());
+                    if kind == 3
+                        && let Some(u) = key_read.take()
+                        && u + 1 < ev.len()
+                    {
+                        ev[u].key_later.push(seq);
+                    }
                     // (lane n18) the application messages it carries, in the order they were queued
                     let at = ev.len() - 1;
                     for _ in 0..k.3 {
@@ -250,8 +264,13 @@ pub fn events(log: &str, key: Option<&net::crypt::KeyPair>) -> (Vec<Ev>, Option<
         } else if let Some(x) = rest.strip_prefix("call sceBInetRecvFrom(") {
             if x.split("-> ").nth(1).and_then(|y| y.split(' ').next()).and_then(|y| y.parse::<u32>().ok()).unwrap_or(0) > 0 {
                 let Some(b) = queue.pop_front() else { continue };
+                let is_key = b.len() == 80 && b[4..8] != [0, 0, 0, 0];
                 e.rd.push(rd_of(&b));
                 e.rd_rec.push((recv_ns.take().unwrap_or(0), rd_of(&b)));
+                if is_key {
+                    key_read = Some(ev.len() - 1);
+                }
+                let e = ev.last_mut().unwrap();
                 if b.len() >= 8 && b[4..8] != [0, 0, 0, 0] {
                     e.conn_reads += 1;
                 } else if lobby(&b) {
@@ -349,9 +368,6 @@ pub struct Driver {
     /// (lane n16) DME's ping timer (`data_00651184`: the net time of the last round), learned from the record's first
     /// ping request in a taken update.
     pub ping_round: Option<u32>,
-    /// (lane n16) DME's records flow on the connection (a sequenced reliable datagram read: past rt_p2p's key exchange
-    /// and tags, whose timers -- the key's retransmission, `func_00640940`'s -- the model does not make).
-    pub dme_up: bool,
     /// (lane n16) Connected updates made by the rt_udp model whose sends (count) are not the record's: taken.
     pub conn_differ: Vec<String>,
     /// (lane n16) Connected updates made whose sends' places (before or after tNow) are not the record's clock's.
@@ -403,7 +419,6 @@ impl Driver {
             reads: BTreeMap::new(),
             rd: BTreeMap::new(),
             ping_round: None,
-            dme_up: false,
             conn_differ: Vec::new(),
             sends_placed: (0, 0),
             reads_through: 0,
@@ -529,7 +544,7 @@ impl Driver {
                 let mut conn_made = None;
                 // (lane n18: a burst of ping reads is no longer refused -- the host's 7797 reads the answers to the three
                 // NewClient pings, each answer's callback as a lone one's once `ping_out` counts those pings)
-                if c.conn_rt.is_some() && self.dme_up && iv.spins == 0 && e.msgs == 0 && other.iter().all(|(k, _)| soft(k)) {
+                if c.conn_rt.is_some() && iv.spins == 0 && e.msgs == 0 && other.iter().all(|(k, _)| soft(k)) {
                     let mut c2 = c.clone();
                     let mut post = e.post.clone();
                     post.extend(e.own_q.iter().filter(|x| !x.pre).map(|x| (x.ty, x.len)));
@@ -606,7 +621,7 @@ impl Driver {
                     let st = c.update_taken(r, iv.vsyncs, iv.spins, iv.after.unwrap_or(3), iv.get("rt_metric") > 0, &why);
                     let mut evs: Vec<(i64, Option<Rd>, u8, u32)> = e.rd_rec.iter().map(|(ns, r)| (*ns, Some(*r), 0, 0)).collect();
                     // (the key exchange's datagrams are not followed: no update reads their timers)
-                    evs.extend(e.sends.iter().filter(|x| x.3 && x.4 != 3).map(|x| (x.0, None, x.1, x.2)));
+                    evs.extend(e.sends.iter().filter(|x| x.3).map(|x| (x.0, None, x.1, x.2)));
                     evs.sort_by_key(|x| x.0);
                     if c.conn_rt.is_none() && e.conn_reads + e.conn_sends > 0 {
                         c.conn_rt = Some(net::rtconn::RtConn::default());
@@ -634,13 +649,18 @@ impl Driver {
                                     c.ping_out += 1;
                                 }
                                 if let Some(k) = c.conn_rt.as_mut() {
-                                    k.record_send(stamp, flags, seq);
+                                    k.record_send(stamp, flags, seq, self.ev.get(i).is_some_and(|x| x.sends.iter().any(|y| y.0 == ns && y.4 == 3)));
                                 }
                             }
                         }
                     }
                     // (lane n17) what DME queued here and the record sends later stays in the ring
                     if let Some(k) = c.conn_rt.as_mut() {
+                        for &seq in &e.key_later {
+                            k.state = 9;
+                            k.ring.push(net::rtconn::RtMsg { ty: 0x44, seq, len: 64, sends: 0, stamp: (0, 0) });
+                            k.next_seq = k.next_seq.max(seq.wrapping_add(1));
+                        }
                         for &(ty, len) in e.msg_later.iter().chain(&e.own_later) {
                             let ty = ty | 0x40;
                             let seq = if ty & 4 != 0 {
@@ -698,9 +718,6 @@ impl Driver {
         }
         if e.conn_reads > 0 && c.conn == 1 {
             c.conn = 4;
-        }
-        if e.rd.iter().any(|r| matches!(r, Rd::Data { flags: 0xC6, .. })) {
-            self.dme_up = true;
         }
         if c.conn == 4 && c.conn_rt.is_none() {
             c.conn_rt = Some(net::rtconn::RtConn::default());

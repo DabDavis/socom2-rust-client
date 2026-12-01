@@ -356,8 +356,9 @@ that cannot fail will lie).
     at the next update's flush). The flush reads `tLastSend`'s age even when it stops; every send is `rt_comm_send_to`'s
     metric read, `tSent`'s start when its sequence is the awaited one (an unreliable one's is 0: with nothing awaited it
     starts `tSent` too), a reliable one's own start, then `tLastSend`'s stamp (`net::rtconn`).
-  - (lane n16) The key exchange's datagram (80 bytes, `0x408000`) is not `func_00641490`'s: no `tLastRecv` stamp; the
-    update loop never reads its retransmit age. An ack's payload is sealed: on one connection it acks the oldest reliable
+  - (lane n16) The key exchange's datagram (80 bytes, `0x408000`) is not `func_00641490`'s: no `tLastRecv` stamp.
+    (Corrected by lane n19: its retransmit age IS read by every open flush -- the accepting end's key, queued by
+    `func_0063FA28` directly (no awaited sequence), is resent at 2 x RTO: the host's 7372, then 7492.) An ack's payload is sealed: on one connection it acks the oldest reliable
     datagram not yet acked.
   - (lane n16) **JoinAccept's NetResetTime strands DME's ping timer** (`data_00651184`, net time) in the old clock: the
     joiner's first round after the join is 306 fields later, not 180. Learn the timer from the first round after a jump.
@@ -386,6 +387,10 @@ that cannot fail will lie).
     and JoinAccept's reset leaves it in the old clock. The host's starts inside NetHostPeerToPeer's own DME updates
     (no `time net` line: field 5728's two `[clock] update`s): from the next timed update it is one round late. A
     request's own time field is the round's time (a blocking wait's updates print no `time net`).
+  - (lane n19) **The connection's state changes RT's reads per update**: in state 12 `func_0063F3A8`'s keep-alive check
+    and `func_0063F4C8`'s `tLastRecv` check each read; in 8/9 (the key exchange: the accepting end from
+    `func_00640EA0`) only the second; the key's ack (`func_00641308`) makes 11, which the same tick's switch makes 12
+    with no read. Before DME is up the model now runs the connection (`RtConn::state`, `Ev::key_later`).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
