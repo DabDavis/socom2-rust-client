@@ -3,7 +3,8 @@
 //! schedule's rate in net time, changed: the position by func_002BD270) -- against the instance's own `field out`
 //! lines for its SealState object.
 //!
-//! (lane n20) The shots counter (field 32) from the kit: a round leaving a gun's magazines (fire class 1, 2, 4 -- a
+//! (lane n20) A log with the kit's fire trace (`[sim] Wf`: netjoin's, netkill2's) takes each gun round from it -- the
+//! shot counted and its velocity y kept for the vertical aim (`SaveFireMessage`); the others count the shots from the kit: a round leaving a gun's magazines (fire class 1, 2, 4 -- a
 //! grenade is thrown, not `SaveFireMessage`'s) is a shot; major state 5 re-creates the SEAL (the counter 0).
 //!
 //! The SEAL's state is TAKEN from the instance's `[sim]` lines for its player (the local SEAL's sim is not held whole
@@ -74,6 +75,9 @@ fn local_updates_held() {
         let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
         let mut local = lan::local::Local::default();
         let mut last_rounds: Option<Vec<(u32, u32)>> = None;
+        // (lane n20) a log with the kit's fire trace (`[sim] Wf`, PLAT_SIM_TRACE: every round CZKit::Fire makes for the
+        // player, its velocity) takes the shots from it; the others from the magazines
+        let wf = text.contains("\n[sim] Wf ");
         let (mut have_a, mut have_w) = (false, false);
         let mut obj = vec![0u8; 0x90];
         let mut fields = lan::local::Fields::default();
@@ -112,7 +116,7 @@ fn local_updates_held() {
                         Some((item, n))
                     })
                     .collect();
-                if let Some(prev) = &last_rounds {
+                if let Some(prev) = last_rounds.as_ref().filter(|_| !wf) {
                     for (item, n) in &rounds {
                         // a gun's round: a grenade or an explosive (fire class 3) is thrown, not SaveFireMessage's
                         if !matches!(gamez::chars::fire_class(*item as u8), 1 | 2 | 4) {
@@ -133,9 +137,19 @@ fn local_updates_held() {
                 }
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("[sim] Wf ") {
+                // <index> <EQUIP id> <pos xyz> <vel xyz> ...: a gun's round is SaveFireMessage's (vel.y into m_228)
+                let f: Vec<&str> = rest.split(' ').collect();
+                let id: u32 = f.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+                if matches!(gamez::chars::fire_class(id as u8), 1 | 2 | 4) {
+                    local.fire(f.get(6).and_then(|x| hx(x)));
+                }
+                continue;
+            }
             if line.starts_with("[sim] b pos ") && have_a && have_w {
                 // UpdateLocalSeal: the end of CSealCtrl::Tick, inside the body's Tick (between the a and b lines)
                 local.write(&mut obj);
+                local.m_228 = 0.0;
                 continue;
             }
             if line.starts_with("[sim] F ") {
@@ -226,7 +240,7 @@ fn local_updates_held() {
         if *id == 32 {
             assert!(c.extra <= c.missed && c.missed <= 3, "field 32: missed {} extra {} (lane n20: 3 / 3, the respawn)", c.missed, c.extra);
             assert!(c.equal >= 226, "field 32: {} equal (lane n20: 226)", c.equal);
-        } else if *id != 31 {
+        } else {
             assert_eq!(c.extra, 0, "field {id}: sent where the record sent none");
             assert!(c.missed <= 6, "field {id}: {} record sends not made (lane n6: 6 at most, the round ends)", c.missed);
         }
@@ -234,8 +248,10 @@ fn local_updates_held() {
     if let Some(c) = all.get(&0) {
         assert!(c.equal >= 1065, "field 0: {} equal (lane n6: 1,065)", c.equal);
     }
+    // (lane n20) the vertical aim with the shots' velocities (SaveFireMessage's m_228): lane n6's 110 misses were the
+    // updates after a shot
     if let Some(c) = all.get(&31) {
-        assert!(c.equal >= 1041 && c.missed <= 110 && c.extra <= 3, "field 31: equal {} missed {} extra {} (lane n6: 1,041 / 110 / 3)", c.equal, c.missed, c.extra);
+        assert!(c.equal >= 1282, "field 31: equal {} (lane n20: 1,282)", c.equal);
     }
 }
 
