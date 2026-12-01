@@ -327,6 +327,9 @@ pub struct Zanim {
     task_at: usize,
     /// Inside the host's `before_task` (lane M13: the game's code acting mid-walk).
     in_walk: bool,
+    /// (lane n14) The tasks `sched_tick` has visited, ever: CSched_Manager::Tick reads EE timer 0 twice a task
+    /// (`m_startTime`, `m_stopTime`), each read a microsecond of the port's virtual clock (`net::census`).
+    pub sched_visits: u64,
     cur_set: Option<usize>,
     pub cur_anim: Option<usize>,
     /// `m_CurSeq`: the current sequence's offset in the current anim's data.
@@ -1202,6 +1205,7 @@ impl Zanim {
     pub fn sched_tick(&mut self, host: &mut dyn Host, dt: f32) {
         self.task_at = 0;
         while self.task_at < self.tasks.len() {
+            self.sched_visits += 1;
             let t = self.tasks[self.task_at].clone();
             if !t.remove {
                 // lane M13: the host may act for the game's code here (an activation, a stop): the
@@ -1218,6 +1222,16 @@ impl Zanim {
                 self.task_at += 1;
             }
         }
+    }
+
+    /// (lane n14) `CSched_Manager::ClearFreeList(true)` (CGameMenu::Clear's last step): the tasks flagged for removal
+    /// erased unvisited -- each visit is two EE timer reads, so a switch's stopped scripts move the virtual clock only
+    /// if they are still on the list at the next tick (the port's: 2,900 of 2,903 lobby updates agreed without it, the
+    /// three switches' 3 and 4 stopped tasks the difference).
+    pub fn drop_removed(&mut self) {
+        let before = self.tasks[..self.task_at.min(self.tasks.len())].iter().filter(|t| t.remove).count();
+        self.tasks.retain(|t| !t.remove);
+        self.task_at -= before;
     }
 
     /// `CZAnim::State(state)`.

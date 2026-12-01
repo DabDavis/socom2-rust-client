@@ -841,6 +841,8 @@ impl Frontend {
         for n in std::mem::take(&mut self.sets) {
             self.z.unload_set(&mut self.s, &n);
         }
+        // (lane n14) zUIScheduler.ClearFreeList(true): the stopped scripts' tasks erased
+        self.z.drop_removed();
     }
 
     /// `SwitchMenu(name)` past its fade: the menu cleared and the design loaded (`LoadDesign`,

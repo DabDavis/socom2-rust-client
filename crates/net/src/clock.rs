@@ -59,6 +59,11 @@ impl Rt {
         (self.secs, self.usecs)
     }
 
+    /// (lane n14) RT's base stamp (`None` before `rt_time_initialize`).
+    pub fn base(&self) -> Option<(u32, u32)> {
+        self.base
+    }
+
     /// `rt_time_initialize`: RT's base, the stamp at this read.
     pub fn set_base(&mut self, count: u32) {
         self.base = Some(self.update(count));

@@ -55,6 +55,9 @@ pub trait Live {
     /// After frame `i`: what the front end handed the network in it, the first `in_update` of them inside the frame's
     /// network update (its callbacks, before DME's object pass), the rest the menus' after it (lane n12).
     fn after(&mut self, i: usize, frames: &[Frame], sent: &[crate::lan::LanSend], in_update: usize);
+    /// (lane n14) After frame `i`'s tick: the scheduler's tasks visited so far (`Zanim::sched_visits`), for the
+    /// virtual clock's model (`net::census`).
+    fn reads(&mut self, _i: usize, _sched_visits: u64) {}
 }
 
 /// (lane n10) [`run_keyed`] with a live network ([`Live`]) in the record's datagrams' place.
@@ -178,6 +181,7 @@ pub fn run_live(
         let now = std::mem::take(&mut fe.s.lan.sent);
         let in_update = std::mem::take(&mut fe.s.lan.sent_in_update).min(now.len());
         if let Some(l) = live.as_deref_mut() {
+            l.reads(i, fe.z.sched_visits);
             l.after(i, frames, &now, in_update);
         }
         sent.extend(now.into_iter().map(|x| (i, x)));
