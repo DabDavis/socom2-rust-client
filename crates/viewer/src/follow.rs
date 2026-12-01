@@ -65,6 +65,51 @@ pub(crate) struct CollideState {
     pub mats: Option<sim::material::Materials>,
     /// (lane aibody2) the sensing pass's VU0 (the heads and necks: PartInSpace)
     pub vu0: Option<sim::body::Vu0>,
+    /// (lane n24) a LAN round's remote SEAL as the target lists and the player's sightings see it
+    pub lan: Option<LanSight>,
+    /// (lane n24) bodies the sensing reads that the collision does not (the remote SEAL's: its own CollidePlayers is the
+    /// online one, `Player::online`, and the down probe's characters would refuse it)
+    pub extra: Vec<crate::collide::ProbeBody>,
+}
+
+/// (lane n24) A LAN round's remote SEAL for the target lists and the player's sightings: the two SEALs' teams (each its
+/// owner's persona's: CZNetPersona's first word, TEAM_TERRORISTS 0x40000001 / TEAM_SEALS 0x80000100 -- not the campaign
+/// mask the census loads) and where it stands this frame (place, state, quat, m_velW: the record's S line, or the
+/// network's object eased by PreTick). Its census place is after the walk's SEALs (m_list: made after the local SEAL).
+pub(crate) struct LanSight {
+    pub my_team: u32,
+    pub its_team: u32,
+    pub now: Option<([f32; 3], i32, [f32; 4], [f32; 3])>,
+    /// (lane n24's control N24_NECK=record) the record's ray tip toward it this frame, for its neck
+    pub rec_neck: Option<[f32; 3]>,
+}
+
+/// (lane n24) The two personas' teams of a LAN record (its `[net]` lines): this console's (its persona's FullUpdate, the
+/// object's first word) and the other console's (the persona object received). `key`: OVL2's software key pair.
+pub(crate) fn lan_teams(log: &str, key: net::crypt::KeyPair) -> Result<(u32, u32), String> {
+    use net::dme::{Dme, Record};
+    let mut feed = net::recv::Feed::new(key);
+    let mut mine = None;
+    for line in log.lines() {
+        if let Some(net::record::Event::Datagram(l)) = net::record::event(line)
+            && l.dir == net::record::Dir::Out
+            && let Ok(d) = feed.session.decode(l.peer(), &l.bytes)
+            && let net::rt::Body::Dme(recs) = &d.body
+        {
+            for r in recs {
+                if let Record::Dme(Dme::FullUpdate(u)) = r
+                    && u.head.class == 1
+                    && u.data.len() >= 4
+                {
+                    mine.get_or_insert(u32::from_le_bytes(u.data[0..4].try_into().unwrap()));
+                }
+            }
+        }
+        feed.line(line);
+    }
+    let me = feed.rx.my_client.ok_or("this console's client index not seen")? as i32;
+    let theirs = feed.rx.objects.values().find(|o| o.class == 1 && o.owner != me).and_then(|o| o.data.get(0..4)).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    Ok((mine.ok_or("this console's persona not sent")?, theirs.ok_or("the other console's persona not received")?))
 }
 
 /// (lane ai3) A part of the sensing frame (`Scene::sense_pass`).
@@ -148,6 +193,34 @@ impl Scene {
                     inc: f.ctls.get(j).and_then(|k| k.as_ref()).is_none_or(|k| k.include_in_targetlist),
                 })
                 .collect();
+            // (lane n24) a LAN round: the personas' teams, the remote SEAL after the census (its body for the sensing only)
+            let mut ins = ins;
+            self.collide.extra.clear();
+            if let Some(l) = self.collide.lan.as_ref() {
+                for (x, s) in ins.iter_mut().zip(&f.seals) {
+                    if s.player {
+                        x.team = l.my_team;
+                    }
+                }
+                if let Some((pos, st, quat, vel)) = l.now {
+                    ins.push(crate::tlist::SealIn { pos, team: l.its_team, alive: true, player: false, asleep: false, upd: true, inc: true });
+                    // its parts: the player's pose as a STAND-IN (the remote SEAL is not posed here: its neck's offset)
+                    let src = crate::collide::BodySrc {
+                        child: usize::MAX,
+                        parts: player.ps.parts.clone(),
+                        quat,
+                        held: None,
+                        satchel: false,
+                        look: None,
+                        vel_w: vel,
+                        node_pos: pos,
+                        stance: st.max(0) as u32,
+                        invisible: false,
+                        aim: pos,
+                    };
+                    self.collide.extra.push(crate::collide::ProbeBody { id: f.seals.len() as u32 + 1, pos, reach: 0.0, src: Some(src) });
+                }
+            }
             let was = live.refused.is_none();
             live.tick(&ins);
             if was && let Some(r) = &live.refused {
@@ -185,11 +258,24 @@ impl Scene {
             // each awake AI's sightings while computable (none asked: `Live::ai_sight`), the camera's reach the world's
             // m_mid_plane plus SeeFarther's factor (the player's scope)
             let far = self.sn4_far;
-            let seals: Vec<(u32, bool)> = f.seals.iter().map(|s| (client::mzfree::loaded_team(s), s.alive)).collect();
+            let mut seals: Vec<(u32, bool)> = f.seals.iter().map(|s| (client::mzfree::loaded_team(s), s.alive)).collect();
+            // (lane n24) a LAN round: the personas' teams, the remote SEAL after the census
+            if let Some(l) = self.collide.lan.as_ref() {
+                for (x, s) in seals.iter_mut().zip(&f.seals) {
+                    if s.player {
+                        x.0 = l.my_team;
+                    }
+                }
+                if l.now.is_some() {
+                    seals.push((l.its_team, true));
+                }
+            }
+            let seals = seals;
             if self.collide.vu0.is_none() {
                 self.collide.vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
             }
-            let (bodies, vu0) = (&self.collide.bodies, &mut self.collide.vu0);
+            let bodies: Vec<&crate::collide::ProbeBody> = self.collide.bodies.iter().chain(self.collide.extra.iter()).collect();
+            let (bodies, vu0) = (&bodies, &mut self.collide.vu0);
             // (lane aibody2) _GetTargetPerception's cone test: the AI's view cone (UpdateViewCone: its head, its look, the
             // node's back) against the target's neck, or the target's speed ahead, or -- a Navy SEAL -- near behind
             let mut cone_test = |i: usize, view: &sim::sense::View, team: u32, j: usize, dsq: f32, far: f32| -> Result<Option<([f32; 3], [f32; 3])>, String> {
@@ -453,6 +539,7 @@ impl Scene {
             // (lane aibody7) the player's PreTick: UpdateViewCone from the camera (its last SetMatrix, the frame before; the
             // height the view range x m_zoom_range) and the base SensorPreTick over its list as this frame's update left it
             let me_at = f.seals.iter().position(|s| s.player);
+            let lan_neck = self.collide.lan.as_ref().and_then(|l| l.rec_neck);
             let pview = self.pview;
             let pk = sim::sense::PlayerConeK::new(&self.ovl.zsealetc);
             let vc = sim::sense::ViewConsts::new(&self.ovl.zsealetc);
@@ -475,7 +562,14 @@ impl Scene {
                     let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                     let c = pc.ok_or("no cone")?;
                     let tb = body(j).ok_or("the target's body not posed (its neck)")?;
-                    let (neck, _) = tb.part_w(vu0, "neck")?;
+                    let (mut neck, _) = tb.part_w(vu0, "neck")?;
+                    // (lane n24's control) N24_NECK=record: the remote SEAL's neck the record's ray tip
+                    if tb.child == usize::MAX
+                        && std::env::var("N24_NECK").is_ok_and(|v| v == "record")
+                        && let Some(n) = lan_neck
+                    {
+                        neck = n;
+                    }
                     let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
                     let dozing = f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep || k.snoozing);
                     let s = sim::sense::Sense { cone: c, visrange: vr, far, ..Default::default() };
@@ -486,6 +580,9 @@ impl Scene {
                     // RequestRay's eye: the player's GetHeadPosW
                     let pb = body(me).ok_or("the player's body not posed (its head)")?;
                     let (head, _) = pb.part_w(vu0, "head")?;
+                    if std::env::var("N24_RAYS").is_ok() {
+                        eprintln!("[n24] ray {} -> {j}: tail {head:?} tip {neck:?}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+                    }
                     Ok(Some((head, neck)))
                 };
                 let was = live.player.lost.is_none();

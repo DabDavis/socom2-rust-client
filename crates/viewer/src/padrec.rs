@@ -27,8 +27,12 @@ pub struct Frame {
     /// (lane pplayer18) PADREC_SEAL=ID (the record's id: census + 2): that SEAL's place and quat after the frame
     pub other: Option<([u32; 3], [u32; 4])>,
     /// (lane n22) PADREC_REMOTE=ID: that SEAL's place and state after the frame (`[sim] S ID .. pos .. st`) -- a LAN
-    /// record's remote SEAL, the player's online CollidePlayers target
-    pub remote: Option<([f32; 3], i32)>,
+    /// record's remote SEAL, the player's online CollidePlayers target; (lane n24) its quat and m_velW too (the player's
+    /// sightings of it: its neck through the node's matrix, its speed)
+    pub remote: Option<([f32; 3], i32, [f32; 4], [f32; 3])>,
+    /// (lane n24, the lane's control N24_NECK=record) the player's sensor ray toward PADREC_REMOTE this frame: its tip
+    /// (`[sn] P b`: the remote SEAL's GetNeckPosW as the port posed it)
+    pub remote_neck: Option<[f32; 3]>,
     /// (lane pplayer19) the camera's CheckDIShoot entry this frame (`[sim] Ac`: its eye, matrix, mid plane, `_AutoAim`,
     /// the reticule) and the SetAimPointW calls after the player's `e` line (`[sim] Ap`: the point, normal, keep)
     pub cam: Option<sim::record::ShootLine>,
@@ -165,10 +169,21 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, remote: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, remote: None, remote_neck: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
                 let p = std::mem::take(&mut pr.pending);
                 if let Some(f) = pr.frames.last_mut() {
                     (f.cam, f.aps, f.e_seen, f.top, f.variants, f.held, f.landing_rand) = (p.cam, p.aps, p.e_seen, p.top, p.variants, p.held, p.landing_rand);
+                }
+            } else if let Some(x) = l.strip_prefix("[sn] P b ")
+                && let Ok(rid) = std::env::var("PADREC_REMOTE")
+                && let Some(f) = pr.frames.last_mut()
+            {
+                // (lane n24) the requests after `|`: .. viewer target .. tail(3) tip(3); the one toward the remote SEAL
+                if let Some((_, r)) = x.split_once("| ") {
+                    let t: Vec<&str> = r.split_whitespace().collect();
+                    if t.get(6) == Some(&rid.as_str()) {
+                        f.remote_neck = (|| Some([hexf(t.get(11)?)?, hexf(t.get(12)?)?, hexf(t.get(13)?)?]))();
+                    }
                 }
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
@@ -183,7 +198,15 @@ impl PadRec {
                 {
                     let at = |w: &str| t.iter().position(|x| *x == w);
                     let g = |i: usize, k: usize| t.get(i + k).and_then(|v| hexf(v));
-                    f.remote = (|| Some(([g(at("pos")?, 1)?, g(at("pos")?, 2)?, g(at("pos")?, 3)?], t.get(at("st")? + 1)?.parse().ok()?)))();
+                    f.remote = (|| {
+                        let (p, q, v) = (at("pos")?, at("quat")?, at("velW")?);
+                        Some((
+                            [g(p, 1)?, g(p, 2)?, g(p, 3)?],
+                            t.get(at("st")? + 1)?.parse().ok()?,
+                            [g(q, 1)?, g(q, 2)?, g(q, 3)?, g(q, 4)?],
+                            [g(v, 1)?, g(v, 2)?, g(v, 3)?],
+                        ))
+                    })();
                 }
                 let other = std::env::var("PADREC_SEAL").ok();
                 if other.as_deref().is_some_and(|o| t.first() == Some(&o))

@@ -1146,7 +1146,12 @@ impl Scene {
             }
         }
         // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
-        p.target_sum_live = Some(self.player_target_sum(p));
+        let ts = self.player_target_sum(p);
+        // (lane n24) each change said (the record's own is its `Wa` line's ws group)
+        if p.target_sum_live.as_ref().and_then(|r| r.as_ref().ok()) != ts.as_ref().ok() {
+            eprintln!("[n24] frame {}: the player's m_targetSum {:?}", play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64, ts);
+        }
+        p.target_sum_live = Some(ts);
         let k = self.collide.k;
         let pid = seen.as_ref().and_then(|s| s.iter().find(|x| !x.ai)).map(|x| x.id);
         // (lane sense4) the player's live target list's order (Err: refused -- every order tried, as before)
@@ -3742,6 +3747,22 @@ fn main() {
             // (lane pplayer17) `--pad-rec DIR`: the port record's own pad and dT frame by frame (`padrec.rs`), the hits
             // compared at the end
             let padrec = pos("--pad-rec").and_then(|i| args.get(i + 1)).map(|d| padrec::PadRec::read(std::path::Path::new(d)).unwrap_or_else(|e| panic!("[padrec] {e}")));
+            // (lane n24) PADREC_REMOTE: a LAN round -- the two SEALs' teams are their personas' (the record's own [net] lines)
+            if std::env::var("PADREC_REMOTE").is_ok()
+                && let Some(d) = pos("--pad-rec").and_then(|i| args.get(i + 1))
+            {
+                let read = |va: u32, n: usize| s.ovl.zsealetc.at(va, n).map(|b| b.to_vec());
+                let r = gamez::runlog::read(format!("{d}/run.log"))
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| follow::lan_teams(&String::from_utf8_lossy(&b), net::crypt::KeyPair::software(read).ok_or("OVL2's software key pair")?));
+                match r {
+                    Ok((my_team, its_team)) => {
+                        eprintln!("[n24] the LAN round's teams (the personas'): this side {my_team:08x}, the remote SEAL {its_team:08x}");
+                        s.collide.lan = Some(follow::LanSight { my_team, its_team, now: None, rec_neck: None });
+                    }
+                    Err(e) => eprintln!("[n24] the LAN round's teams not read ({e}): the remote SEAL not in the target lists"),
+                }
+            }
             // (lane n23) `--vlan DIR` (with `--pad-rec RECDIR`): the live harness (vlan_join, dme) on a thread of this
             // process, its play feed this player's object streamed tick by tick -- the SEAL ticked here, not read from a file
             // (lane n23) the remote SEAL as the harness's receiving half holds it, by the tick the harness asks for next
@@ -4112,13 +4133,18 @@ fn main() {
                     // ticks before this one took its datagrams in, eased by CRemoteCtrl::PreTick (lan::remote; no body
                     // velocity: a stand-in), its state the object's desired state (a stand-in: the body's own lags it)
                     let net_remote = vlan_remote.as_mut().and_then(|v| v.at(p.ticks as usize, frame_dt));
-                    if let (Some(vr), Some((np, _))) = (vlan_remote.as_mut(), net_remote)
-                        && let Some((rp, _)) = k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote)
-                    {
+                    let rec_remote = k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote);
+                    if let (Some(vr), Some((np, ..)), Some((rp, ..))) = (vlan_remote.as_mut(), net_remote, rec_remote) {
                         vr.off.push(((np[0] - rp[0]).powi(2) + (np[2] - rp[2]).powi(2)).sqrt());
                     }
+                    let remote_now = if vlan_remote.is_some() { net_remote } else { rec_remote };
+                    // (lane n24) the same SEAL for the target lists and the player's sightings (`CollideState::lan`)
+                    if let Some(l) = s.collide.lan.as_mut() {
+                        l.now = remote_now;
+                        l.rec_neck = r.frames[k as usize].remote_neck;
+                    }
                     if let Ok(rid) = std::env::var("PADREC_REMOTE")
-                        && let Some((pos, st)) = if vlan_remote.is_some() { net_remote } else { k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote) }
+                        && let Some((pos, st, ..)) = remote_now
                     {
                         let me = p.player.pos;
                         let d = [pos[0] - me[0], pos[1] - me[1], pos[2] - me[2]];
@@ -5487,7 +5513,7 @@ struct VlanRemote {
 impl VlanRemote {
     /// Frame `k`'s remote SEAL (place, state): waits until the harness asks for tick `k` (every update before it run), then
     /// PreTick toward the object's targets. None before the remote SEAL is made.
-    fn at(&mut self, k: usize, dt: f32) -> Option<([f32; 3], i32)> {
+    fn at(&mut self, k: usize, dt: f32) -> Option<([f32; 3], i32, [f32; 4], [f32; 3])> {
         while !self.done && self.last.as_ref().is_none_or(|l| l.0 < k) {
             match self.rx.recv() {
                 Ok(m) => self.last = Some(m),
@@ -5509,6 +5535,7 @@ impl VlanRemote {
         let e = self.ease.take(*now, dt);
         let b = self.body.get_or_insert(lan::remote::Body { pos: tg.pos, quat: tg.quat });
         lan::remote::pre_tick(b, &tg, e, false);
-        Some((b.pos, obj[0x7f] as i8 as i32))
+        // (lane n24) its m_velW not known here (the body's own tick: a stand-in 0)
+        Some((b.pos, obj[0x7f] as i8 as i32, b.quat, [0.0; 3]))
     }
 }
