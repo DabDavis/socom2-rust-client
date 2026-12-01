@@ -551,14 +551,18 @@ pub(crate) fn alert_tick(
         })
     };
     let o = crate::tick::alert_tick_with(al.tick, &l, dt, way.map(|w| w.r), al.k, Some(&refuse_push)).map_err(|e| e.to_string())?;
-    let mut fudge_w = None;
+    let fudge_w: Option<[f32; 3]> = None;
     if o.way {
         let w = way.ok_or("func_00557190 with no cause")?;
         // SetThrottle(0, t * 0.95) and SetFudgeVelW (m_fudge_velW: ComputeNextPosition adds it to m_next_velw)
         if let Some(t) = w.thg0 {
             f.thr[0] = t;
         }
-        fudge_w = w.fudge;
+        // (lane ai8) but CSealCtrlAi::Tick, at the head of the body's Tick (before ComputeNextPosition), sets m_fudge_velW
+        // = m_780 (FudgeDecay's; no writer of m_780 on these paths: zero) unless m_3f4 is 5 -- the follow's mode is 6, a
+        // mover's 1, 3 or 4: the SEAL does not move by it (corpseC SEAL 3 at 1041: the record's Y line fv (-17.4, 0,
+        // -13.4), its N line f44 0). Only a mode-5 frame would keep it
+        let _ = w.fudge;
         if trace() {
             eprintln!("[ai12] {} way past {}: {:?}", al.me, f.alert.who, w);
         }
