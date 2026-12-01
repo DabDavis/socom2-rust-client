@@ -267,3 +267,164 @@ impl Fields {
         out
     }
 }
+
+/// A hex float as the port's trace prints it (`%a`: `0x1.8p+1`, `-0x0p+0`).
+pub fn hexfloat(s: &str) -> Option<f32> {
+    let neg = s.starts_with('-');
+    let s = s.trim_start_matches('-').strip_prefix("0x")?;
+    let (mant, exp) = s.split_once('p')?;
+    let exp: i32 = exp.parse().ok()?;
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let mut v = u64::from_str_radix(int, 16).ok()? as f64;
+    let mut scale = 1.0 / 16.0;
+    for c in frac.chars() {
+        v += c.to_digit(16)? as f64 * scale;
+        scale /= 16.0;
+    }
+    let v = v * 2f64.powi(exp);
+    Some((if neg { -v } else { v }) as f32)
+}
+
+/// (lane n21, from lane n6's tests/local.rs) The local SEAL's object as a port record's own trace builds it, line by
+/// line: the player's `[sim]` lines (`a` the place, quat, throttles, states; `Wa` the kit, weapon state and aim goal;
+/// `Hp` the health; `Wf` each round's velocity) written by UpdateLocalSeal at the `b` line (and, dead, at each `Hp`:
+/// the post-mortem path's own call), a round's start (`[net] .. state major 5`) re-creating the SEAL. The record's
+/// SEAL state taken -- the encode path from it to the object is [`Local`]'s.
+#[derive(Clone, Debug)]
+pub struct TraceFeed {
+    pub local: Local,
+    /// The object as UpdateLocalSeal last left it (0x90 bytes; the fields [`COMPUTED`] does not write stay 0).
+    pub obj: Vec<u8>,
+    pub have_a: bool,
+    pub have_w: bool,
+    last_rounds: Option<Vec<(u32, u32)>>,
+    /// The record carries the kit's fire trace (`[sim] Wf`): the shots from it, else from the magazines.
+    wf: bool,
+}
+
+impl TraceFeed {
+    /// For a record whose text `has_wf` the kit's fire trace (`[sim] Wf` lines).
+    pub fn new(has_wf: bool) -> Self {
+        TraceFeed { local: Local::default(), obj: vec![0u8; 0x90], have_a: false, have_w: false, last_rounds: None, wf: has_wf }
+    }
+
+    /// Whether the object has been written (the player's `a` and `Wa` lines seen).
+    pub fn ready(&self) -> bool {
+        self.have_a && self.have_w
+    }
+
+    /// One line of the record.
+    pub fn line(&mut self, line: &str) {
+        if line.starts_with("[net] ") && line.contains(" state major 5 ") {
+            self.local.recreate();
+            return;
+        }
+        let w: Vec<&str> = line.split(' ').collect();
+        if line.starts_with("[sim] a pos ") {
+            let at = |k: &str| w.iter().position(|x| *x == k);
+            let f = |i: usize| w.get(i).and_then(|x| hexfloat(x));
+            if let (Some(t), Some(s)) = (at("thr"), at("stance")) {
+                if let (Some(x), Some(y), Some(z), Some(q0), Some(q1), Some(q2), Some(q3)) = (f(3), f(4), f(5), f(15), f(16), f(17), f(18)) {
+                    self.local.pos = [x, y, z];
+                    self.local.quat = [q0, q1, q2, q3];
+                    self.local.throttle = [f(t + 1).unwrap_or(0.0), f(t + 2).unwrap_or(0.0), f(t + 3).unwrap_or(0.0), f(t + 4).unwrap_or(0.0)];
+                    self.local.desired_state = w.get(s + 1).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    self.local.desired_stance = w.get(s + 2).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    self.have_a = true;
+                }
+            }
+            return;
+        }
+        if line.starts_with("[sim] Wa ") {
+            let at = |k: &str| w.iter().position(|x| *x == k);
+            // (lane n20) a shot: the rounds the kit's items hold (`i ITEM a b` then six magazines) fall
+            let rounds: Vec<(u32, u32)> = w
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| **x == "i")
+                .filter_map(|(i, _)| {
+                    let item: u32 = w.get(i + 1)?.parse().ok()?;
+                    let n: u32 = (0..6).map(|k| w.get(i + 4 + k).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0)).sum();
+                    Some((item, n))
+                })
+                .collect();
+            if let Some(prev) = self.last_rounds.as_ref().filter(|_| !self.wf) {
+                for (item, n) in &rounds {
+                    // a gun's round: a grenade or an explosive (fire class 3) is thrown, not SaveFireMessage's
+                    if !matches!(gamez::chars::fire_class(*item as u8), 1 | 2 | 4) {
+                        continue;
+                    }
+                    if let Some((_, p)) = prev.iter().find(|(i, _)| i == item) {
+                        for _ in *n..*p {
+                            self.local.fire(None);
+                        }
+                    }
+                }
+            }
+            self.last_rounds = Some(rounds);
+            // (lane n20) the kit: <num_items> <selected> ... then `i <id> <fire mode> <current mag> <ten magazines>`
+            let items: Vec<KitItem> = w
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| **x == "i")
+                .filter_map(|(i, _)| {
+                    let g = |k: usize| w.get(i + k).and_then(|x| x.parse::<i32>().ok());
+                    let mut reloads = [0i32; 10];
+                    for (k, r) in reloads.iter_mut().enumerate() {
+                        *r = g(4 + k)?;
+                    }
+                    Some(KitItem { id: g(1)?, fire_mode: g(2)?, reloads })
+                })
+                .collect();
+            if let Some(sel) = w.get(3).and_then(|x| x.parse::<i32>().ok())
+                && let Some((item, mode)) = kit_current(&items, sel)
+            {
+                self.local.cur_item = item;
+                self.local.fire_mode = mode;
+            }
+            if let (Some(ws), Some(am)) = (at("ws"), at("am")) {
+                self.local.weapon_state = w.get(ws + 1).and_then(|x| x.parse().ok()).unwrap_or(0);
+                self.local.aim_goal_y = w.get(am + 7).and_then(|x| hexfloat(x)).unwrap_or(0.0);
+                self.have_w = true;
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("[sim] Hp ") {
+            // <m_health> <m_ffc 0..5> <m_isAlive> <m_lastkiller_id> <m_fc0> max <m_1014 0..5>
+            let f: Vec<&str> = rest.split(' ').collect();
+            for k in 0..6 {
+                self.local.health[k] = f.get(1 + k).and_then(|x| hexfloat(x)).unwrap_or(0.0);
+                self.local.health_max[k] = f.get(11 + k).and_then(|x| hexfloat(x)).unwrap_or(1.0);
+            }
+            self.local.last_killer = f.get(8).and_then(|x| x.parse().ok()).unwrap_or(0);
+            self.local.death_kind = f.get(9).and_then(|x| x.parse().ok()).unwrap_or(0);
+            // a dead SEAL is ticked by the post-mortem path (seal_ai.cpp's, `theNetwork.m_9`), which calls
+            // UpdateLocalSeal itself and prints no `b` line: the object written for it
+            if f.get(7) == Some(&"0") && self.have_a && self.have_w {
+                self.local.write(&mut self.obj);
+                self.local.m_228 = 0.0;
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("[sim] Wf ") {
+            // <index> <EQUIP id> <pos xyz> <vel xyz> ...: a gun's round is SaveFireMessage's (vel.y into m_228)
+            let f: Vec<&str> = rest.split(' ').collect();
+            let id: u32 = f.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            if matches!(gamez::chars::fire_class(id as u8), 1 | 2 | 4) {
+                self.local.fire(f.get(6).and_then(|x| hexfloat(x)));
+            }
+            return;
+        }
+        if line.starts_with("[sim] b pos ") && self.have_a && self.have_w {
+                // UpdateLocalSeal: the end of CSealCtrl::Tick, inside the body's Tick (between the a and b lines)
+                self.local.write(&mut self.obj);
+                self.local.m_228 = 0.0;
+                return;
+            }
+        if line.starts_with("[sim] b pos ") && self.have_a && self.have_w {
+            // UpdateLocalSeal: the end of CSealCtrl::Tick, inside the body's Tick (between the a and b lines)
+            self.local.write(&mut self.obj);
+            self.local.m_228 = 0.0;
+        }
+    }
+}

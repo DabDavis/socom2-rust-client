@@ -30,22 +30,6 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn hx(s: &str) -> Option<f32> {
-    let neg = s.starts_with('-');
-    let s = s.trim_start_matches('-').strip_prefix("0x")?;
-    let (mant, exp) = s.split_once('p')?;
-    let exp: i32 = exp.parse().ok()?;
-    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
-    let mut v = u64::from_str_radix(int, 16).ok()? as f64;
-    let mut scale = 1.0 / 16.0;
-    for c in frac.chars() {
-        v += c.to_digit(16)? as f64 * scale;
-        scale /= 16.0;
-    }
-    let v = v * 2f64.powi(exp);
-    Some((if neg { -v } else { v }) as f32)
-}
-
 #[derive(Default)]
 struct Count {
     equal: usize,
@@ -73,13 +57,9 @@ fn local_updates_held() {
     let mut updates_total = 0usize;
     for path in &paths {
         let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
-        let mut local = lan::local::Local::default();
-        let mut last_rounds: Option<Vec<(u32, u32)>> = None;
-        // (lane n20) a log with the kit's fire trace (`[sim] Wf`, PLAT_SIM_TRACE: every round CZKit::Fire makes for the
-        // player, its velocity) takes the shots from it; the others from the magazines
-        let wf = text.contains("\n[sim] Wf ");
-        let (mut have_a, mut have_w) = (false, false);
-        let mut obj = vec![0u8; 0x90];
+        // (lane n21) the object from the record's own trace: lan::local::TraceFeed (lane n20's shots from `[sim] Wf` where
+        // the record has it, else from the magazines)
+        let mut feed = lan::local::TraceFeed::new(text.contains("\n[sim] Wf "));
         let mut fields = lan::local::Fields::default();
         let mut own: Option<u16> = None;
         let mut pending: Vec<(u8, Vec<u8>)> = vec![];
@@ -88,105 +68,8 @@ fn local_updates_held() {
         let mut field = 0u32;
         for line in text.lines() {
             let w: Vec<&str> = line.split(' ').collect();
-            if line.starts_with("[sim] a pos ") {
-                let at = |k: &str| w.iter().position(|x| *x == k);
-                let f = |i: usize| w.get(i).and_then(|x| hx(x));
-                if let (Some(t), Some(s)) = (at("thr"), at("stance")) {
-                    if let (Some(x), Some(y), Some(z), Some(q0), Some(q1), Some(q2), Some(q3)) = (f(3), f(4), f(5), f(15), f(16), f(17), f(18)) {
-                        local.pos = [x, y, z];
-                        local.quat = [q0, q1, q2, q3];
-                        local.throttle = [f(t + 1).unwrap_or(0.0), f(t + 2).unwrap_or(0.0), f(t + 3).unwrap_or(0.0), f(t + 4).unwrap_or(0.0)];
-                        local.desired_state = w.get(s + 1).and_then(|x| x.parse().ok()).unwrap_or(0);
-                        local.desired_stance = w.get(s + 2).and_then(|x| x.parse().ok()).unwrap_or(0);
-                        have_a = true;
-                    }
-                }
-                continue;
-            }
-            if line.starts_with("[sim] Wa ") {
-                let at = |k: &str| w.iter().position(|x| *x == k);
-                // (lane n20) a shot: the rounds the kit's items hold (`i ITEM a b` then six magazines) fall
-                let rounds: Vec<(u32, u32)> = w
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, x)| **x == "i")
-                    .filter_map(|(i, _)| {
-                        let item: u32 = w.get(i + 1)?.parse().ok()?;
-                        let n: u32 = (0..6).map(|k| w.get(i + 4 + k).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0)).sum();
-                        Some((item, n))
-                    })
-                    .collect();
-                if let Some(prev) = last_rounds.as_ref().filter(|_| !wf) {
-                    for (item, n) in &rounds {
-                        // a gun's round: a grenade or an explosive (fire class 3) is thrown, not SaveFireMessage's
-                        if !matches!(gamez::chars::fire_class(*item as u8), 1 | 2 | 4) {
-                            continue;
-                        }
-                        if let Some((_, p)) = prev.iter().find(|(i, _)| i == item) {
-                            for _ in *n..*p {
-                                local.fire(None);
-                            }
-                        }
-                    }
-                }
-                last_rounds = Some(rounds);
-                // (lane n20) the kit: <num_items> <selected> ... then `i <id> <fire mode> <current mag> <ten magazines>`
-                let items: Vec<lan::local::KitItem> = w
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, x)| **x == "i")
-                    .filter_map(|(i, _)| {
-                        let g = |k: usize| w.get(i + k).and_then(|x| x.parse::<i32>().ok());
-                        let mut reloads = [0i32; 10];
-                        for (k, r) in reloads.iter_mut().enumerate() {
-                            *r = g(4 + k)?;
-                        }
-                        Some(lan::local::KitItem { id: g(1)?, fire_mode: g(2)?, reloads })
-                    })
-                    .collect();
-                if let Some(sel) = w.get(3).and_then(|x| x.parse::<i32>().ok())
-                    && let Some((item, mode)) = lan::local::kit_current(&items, sel)
-                {
-                    local.cur_item = item;
-                    local.fire_mode = mode;
-                }
-                if let (Some(ws), Some(am)) = (at("ws"), at("am")) {
-                    local.weapon_state = w.get(ws + 1).and_then(|x| x.parse().ok()).unwrap_or(0);
-                    local.aim_goal_y = w.get(am + 7).and_then(|x| hx(x)).unwrap_or(0.0);
-                    have_w = true;
-                }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("[sim] Hp ") {
-                // <m_health> <m_ffc 0..5> <m_isAlive> <m_lastkiller_id> <m_fc0> max <m_1014 0..5>
-                let f: Vec<&str> = rest.split(' ').collect();
-                for k in 0..6 {
-                    local.health[k] = f.get(1 + k).and_then(|x| hx(x)).unwrap_or(0.0);
-                    local.health_max[k] = f.get(11 + k).and_then(|x| hx(x)).unwrap_or(1.0);
-                }
-                local.last_killer = f.get(8).and_then(|x| x.parse().ok()).unwrap_or(0);
-                local.death_kind = f.get(9).and_then(|x| x.parse().ok()).unwrap_or(0);
-                // a dead SEAL is ticked by the post-mortem path (seal_ai.cpp's, `theNetwork.m_9`), which calls
-                // UpdateLocalSeal itself and prints no `b` line: the object written for it
-                if f.get(7) == Some(&"0") && have_a && have_w {
-                    local.write(&mut obj);
-                    local.m_228 = 0.0;
-                }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("[sim] Wf ") {
-                // <index> <EQUIP id> <pos xyz> <vel xyz> ...: a gun's round is SaveFireMessage's (vel.y into m_228)
-                let f: Vec<&str> = rest.split(' ').collect();
-                let id: u32 = f.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
-                if matches!(gamez::chars::fire_class(id as u8), 1 | 2 | 4) {
-                    local.fire(f.get(6).and_then(|x| hx(x)));
-                }
-                continue;
-            }
-            if line.starts_with("[sim] b pos ") && have_a && have_w {
-                // UpdateLocalSeal: the end of CSealCtrl::Tick, inside the body's Tick (between the a and b lines)
-                local.write(&mut obj);
-                local.m_228 = 0.0;
+            feed.line(line);
+            if line.starts_with("[sim] ") && !line.starts_with("[sim] F ") {
                 continue;
             }
             if line.starts_with("[sim] F ") {
@@ -195,10 +78,6 @@ fn local_updates_held() {
             }
             if !line.starts_with("[net] ") {
                 continue;
-            }
-            // (lane n20) a round's start re-creates every SEAL
-            if line.contains(" state major 5 ") {
-                local.recreate();
             }
             match net::record::event(line) {
                 Some(net::record::Event::FieldOut { index, class: 0, pairs, .. }) => {
@@ -209,9 +88,10 @@ fn local_updates_held() {
                         }
                     }
                 }
-                Some(net::record::Event::TimeNet { time, .. }) if have_a && have_w && own.is_some() => {
+                Some(net::record::Event::TimeNet { time, .. }) if feed.ready() && own.is_some() => {
                     updates += 1;
                     let before = fields.clone();
+                    let obj = feed.obj.clone();
                     let ours = fields.select(time, &obj, &lan::local::COMPUTED);
                     let rec: Vec<&(u8, Vec<u8>)> = pending.iter().filter(|(id, _)| lan::local::COMPUTED.iter().any(|f| f.id == *id)).collect();
                     for (id, b) in &rec {
