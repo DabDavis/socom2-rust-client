@@ -688,15 +688,6 @@ impl Play {
                 col.set_chars(self.cast_chars.clone());
                 let o = self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)?;
                 self.cast_seen = Some((sc.from, sc.mat, sc.mid_plane, o.calls.iter().map(|c| c.pt).collect()));
-                // (lane n26, a DEBUG print) N26_CAST=FROM:TO: the cast's kept hit and the probe's
-                if let Some((f0, f1)) = std::env::var("N26_CAST").ok().and_then(|v| {
-                    let (a, b) = v.split_once(':')?;
-                    Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
-                }) && (f0..=f1).contains(&self.ticks)
-                {
-                    let nm = |h: &Option<sim::collide::Hit>| h.as_ref().map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.pos));
-                    eprintln!("[n26] tick {}: chars {} last {:?} probe {:?}", self.ticks, self.cast_chars.len(), nm(&o.last), o.probe.as_ref().map(|p| (p.0, p.1, nm(&p.2))));
-                }
                 Ok(o)
             })();
             match cast {

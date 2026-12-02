@@ -1269,6 +1269,7 @@ fn frame(
                         aim,
                         max_slope_cos: fd.max_slope_cos,
                         m203: false,
+                        remote: false,
                     },
                 ));
             }

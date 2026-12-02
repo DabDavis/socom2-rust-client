@@ -921,6 +921,9 @@ pub struct Pitch {
     pub max_slope_cos: f32,
     /// The kit's current weapon in its M203 mode (`CurWeaponIsM203Mode`).
     pub m203: bool,
+    /// (lane n26) `IsRemote()`: a remote SEAL (a CRemoteCtrl) bends to the goal as it is -- the aim point's path is
+    /// `!(IsAi && !m_aim_point_valid) && !IsRemote()` (seal_env.cpp's PitchAnim)
+    pub remote: bool,
 }
 
 /// PitchAnim's answer: the aim it may have put back (m_1464) and whether it cleared `m_258` bit 0.
@@ -941,8 +944,8 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// `CZSealBody::PitchAnim(goal)` (OVL2 0x5ACA70; lane S18): the player's aim direction in the
 /// body's frame -- from the aim point (or the fire point) to m_1464, which a fire point too near a
 /// wall puts back to the last frame's or pulls in front of him -- and the low and high spine turned
-/// toward it by 0.1 and 0.4 of the weapon's weight. The player's path only (an AI's goal kept,
-/// a remote SEAL's: not written).
+/// toward it by 0.1 and 0.4 of the weapon's weight. The player's path, and (lane n26) a remote SEAL's: the goal as it
+/// is (`Pitch::remote`; an AI's is [`pitch_ai`]).
 pub fn pitch_anim(parts: &mut Parts, vu0: &mut crate::body::Vu0, state: i32, w: f32, p: &Pitch) -> R<PitchOut> {
     let mut out = PitchOut::default();
     if state == 2 || w <= 0.0 {
@@ -953,8 +956,10 @@ pub fn pitch_anim(parts: &mut Parts, vu0: &mut crate::body::Vu0, state: i32, w: 
     let a = &p.aim;
     let add = |x: [f32; 3], y: [f32; 3]| [x[0] + y[0], x[1] + y[1], x[2] + y[2]];
     let sub = |x: [f32; 3], y: [f32; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
-    // GetAP, else the fire point
-    let ap = if a.aimpt {
+    // GetAP, else the fire point (lane n26: a remote SEAL takes neither -- the goal as it is)
+    let ap = if p.remote {
+        None
+    } else if a.aimpt {
         Some(add(a.aimpos, p.pos_w))
     } else if p.m203 {
         return Err("PitchAnim's fire point in the M203's mode (GetFirepointPos by name): not written");

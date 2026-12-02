@@ -2255,7 +2255,7 @@ impl Player {
         let pitch = if self.aim_on {
             Some((
                 crate::mrun::can_pitch(cx, s)?,
-                crate::pose::Pitch { goal: self.aim.goal, quat: self.quat.0, pos_w: self.pos, aim: self.aim, max_slope_cos: st.fall.max_slope_cos, m203: false },
+                crate::pose::Pitch { goal: self.aim.goal, quat: self.quat.0, pos_w: self.pos, aim: self.aim, max_slope_cos: st.fall.max_slope_cos, m203: false, remote: self.remote },
             ))
         } else {
             None

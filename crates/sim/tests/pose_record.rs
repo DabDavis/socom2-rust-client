@@ -185,7 +185,7 @@ fn pose_records() {
                             let barred = [8, 9, 10, 5, 4].contains(&st) || [8, 5, 4].contains(&ts);
                             let can = !barred && last.and_then(|s| s.get(&motion)).is_some_and(|c| c.pitchtwist);
                             let a = f.phases[0].as_ref().unwrap();
-                            (can, pose::Pitch { goal: aim.goal, quat: a.quat, pos_w: a.pos, aim, max_slope_cos, m203: false })
+                            (can, pose::Pitch { goal: aim.goal, quat: a.quat, pos_w: a.pos, aim, max_slope_cos, m203: false, remote: false })
                         }),
                         recoil_in: Some(pose::RecoilIn {
                             on: q.recoil_on,
