@@ -54,6 +54,18 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16) ->
     out
 }
 
+/// (lane n26) The LAN round's remote SEAL in the scene: its body, the record's objects by frame or the live harness's
+/// source (by tick), its object index and the local SEAL's record id, and the body's x z distance from the record's S
+/// line at each frame's start (the comparison).
+pub(crate) struct Live {
+    pub body: Body,
+    pub objs: Vec<Option<RecObj>>,
+    pub vlan: Option<Box<dyn FnMut(usize) -> Option<(Vec<u8>, u32)>>>,
+    pub idx: u16,
+    pub pid: u32,
+    pub off: Vec<f32>,
+}
+
 /// The remote SEAL's body in the viewer.
 #[derive(Default)]
 pub(crate) struct Body {
@@ -134,6 +146,14 @@ impl Body {
         }
         let p = &mut self.remote.as_mut()?.player;
         Some(p.body.wep_weight().unwrap_or(p.body.wep_w))
+    }
+
+    /// (lane n26) Its body as a walk meets it (the camera's CheckDIShoot ray: GetIntersects' characters): the made SEAL's
+    /// tree posed by its parts at its place (`sim::aipose::char_node`), the PERSON material's index `person`.
+    pub(crate) fn node(&self, person: Option<usize>) -> Option<gamez::node::Node> {
+        let r = self.remote.as_ref().filter(|_| self.refused.is_none())?;
+        let p = &r.player;
+        sim::aipose::char_node(&r.made, &p.ps.parts, p.quat.0, p.pos, person?, crate::collide::held_node(&p.body.kit), &[]).ok()
     }
 
     /// Its posed parts (the neck's), with `now`.

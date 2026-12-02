@@ -46,6 +46,9 @@ pub struct Play {
     /// lane sense4: the player's m_targetSum as the target lists computed it this frame (`tlist.rs`; None: not asked)
     pub target_sum_live: Option<Result<u32, String>>,
     pub target_sum_said: bool,
+    /// (lane n26) the characters the camera's CheckDIShoot ray meets besides the world (a LAN round's remote SEAL's body
+    /// as its tick left it this frame: `lanremote`)
+    pub cast_chars: Vec<gamez::node::Node>,
     pub setup: Setup,
     pub player: Player,
     /// The SEAL's world child.
@@ -268,7 +271,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -282,7 +285,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -547,9 +550,10 @@ impl Play {
                 }) && (f0..=f1).contains(&self.ticks)
                 {
                     let hx = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
-                    let sn = |s: &Option<sim::play::Snap>| s.as_ref().map(|s| format!("velM {} velW {} sthr {}", hx(&s.vel_m), hx(&s.vel_w), hx(&s.sthr)));
+                    // (lane n26) each stage's place and quat too, and d / e
+                    let sn = |s: &Option<sim::play::Snap>| s.as_ref().map(|s| format!("pos {} quat {} velM {} velW {} sthr {}", hx(&s.pos), hx(&s.quat), hx(&s.vel_m), hx(&s.vel_w), hx(&s.sthr)));
                     let top = self.player.body.stack.top().map(|t| (t.anim_type, t.state, format!("{:08x}", t.tfrac.to_bits())));
-                    eprintln!("[pp18] child {} tick {}: aim {} a {:?} b {:?} top {:?} dt {:08x}", self.child, self.ticks, hx(&self.player.aim.point), sn(&o.a), sn(&o.b), top, self.tick_dt.unwrap_or(0.0).to_bits());
+                    eprintln!("[pp18] child {} tick {}: aim {} a {:?} b {:?} d {:?} e {:?} f44 {} nvw {} top {:?} dt {:08x}", self.child, self.ticks, hx(&self.player.aim.point), sn(&o.a), sn(&o.b), sn(&o.d), sn(&Some(o.e.clone())), hx(&o.f44), hx(&o.next_velw), top, self.tick_dt.unwrap_or(0.0).to_bits());
                 }
                 // (lane n21) PADREC_FEED=PATH: this SEAL's SealState as UpdateLocalSeal writes it after the tick (lan::local),
                 // one line a tick -- the live harness's play feed (vlan_join VLAN_SEAL=PATH)
@@ -681,8 +685,18 @@ impl Play {
                 if let (true, Some((f, mat, mid, aa, ret))) = (self.rec_feed, self.rec_cam) {
                     (sc.from, sc.mat, sc.mid_plane, sc.auto_aim, sc.reticule) = (f, mat, mid, aa, ret);
                 }
+                col.set_chars(self.cast_chars.clone());
                 let o = self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)?;
                 self.cast_seen = Some((sc.from, sc.mat, sc.mid_plane, o.calls.iter().map(|c| c.pt).collect()));
+                // (lane n26, a DEBUG print) N26_CAST=FROM:TO: the cast's kept hit and the probe's
+                if let Some((f0, f1)) = std::env::var("N26_CAST").ok().and_then(|v| {
+                    let (a, b) = v.split_once(':')?;
+                    Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+                }) && (f0..=f1).contains(&self.ticks)
+                {
+                    let nm = |h: &Option<sim::collide::Hit>| h.as_ref().map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.pos));
+                    eprintln!("[n26] tick {}: chars {} last {:?} probe {:?}", self.ticks, self.cast_chars.len(), nm(&o.last), o.probe.as_ref().map(|p| (p.0, p.1, nm(&p.2))));
+                }
                 Ok(o)
             })();
             match cast {

@@ -1945,6 +1945,14 @@ impl MHost<'_> {
 
 impl Host for MHost<'_> {
     fn database_node(&mut self, name: &[u8], scope: u8) -> Option<NodeId> {
+        // (lane n26) the player's camera-effects node by name in the database: the world's only node so named
+        // (CZSealBody::Create makes it for a player SEAL alone). MP2's camera_jiggle names it directly (a ref with no
+        // parent, search 0); the campaign's through `player` (`find_child` below) -- the same node either way
+        if name == b"camera_effects" && (scope == 3 || scope == 0) && !crate::particles::nc("nofx") {
+            let key = b"player/camera_effects".to_vec();
+            self.nodes.named.entry(key.clone()).or_insert(crate::particles::IDENTITY);
+            return Some(self.nodes.id(Place::Named(key)));
+        }
         if scope == 3 || scope == 0 {
             if self.tree.name == name {
                 return Some(self.nodes.id(Place::World(vec![])));

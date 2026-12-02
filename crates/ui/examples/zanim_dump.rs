@@ -30,6 +30,11 @@ fn main() {
                 continue;
             }
             println!("set {:?} anim {:?} names {:?}", String::from_utf8_lossy(&s.name), String::from_utf8_lossy(n), s.names.iter().map(|x| String::from_utf8_lossy(x)).collect::<Vec<_>>());
+            // (lane n26) the node refs: parent ref, name, search scope
+            for (k, w) in an.node_refs.iter().enumerate() {
+                let name = an.name_index.get((w >> 8 & 0x7FF) as usize).and_then(|&i| s.names.get(i as usize));
+                println!(" node ref {k}: parent {} name {:?} search {}", w & 0xFF, name.map(|n| String::from_utf8_lossy(n)), w >> 19 & 7);
+            }
             for (k, q) in an.seqs.iter().enumerate() {
                 println!(" seq {k} flags {:#x}", q.flags);
                 for c in &q.cmds {

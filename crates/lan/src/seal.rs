@@ -111,6 +111,9 @@ pub struct Remote {
     /// 0-2) and `m_210` (the heading: field 3). RemoteRespawn puts the place there (the spawn's), not the object.
     pub net_pos: [f32; 3],
     pub net_quat: crate::quat::Quat,
+    /// (lane n26) The SEAL as CreateRemoteSeal made it (its node tree, the type's model): posed by its parts where a
+    /// walk meets the body (the camera's CheckDIShoot ray, `sim::aipose::char_node`).
+    pub made: gamez::chars::Seal,
 }
 
 /// The six health bytes' locations (IncrementalUpdateRemoteSeal: `m_82` head 0, `m_83` body 3, `m_84` 5, `m_85` 4,
@@ -195,7 +198,7 @@ impl Remote {
         let vu0 = sim::body::Vu0::new(&ovl.ftscore).ok_or("the VU0 microcode")?;
         let p = cast.chars.types[ty].health;
         let health = sim::damage::Health { ffc: p[0], armor: p[1], max: p[2], health: 1.0, alive: true };
-        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat })
+        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made })
     }
 
     /// (lane n5) `IncrementalUpdateRemoteSeal(field)` for the fields the body keeps apart from the object (`field` -1:
