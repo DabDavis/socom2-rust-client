@@ -1088,7 +1088,7 @@ impl Scene {
         if self.collide.lan.is_some() {
             let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
             let o = match l.vlan.as_mut() {
-                Some(v) => v(p.ticks.saturating_sub(1) as usize).map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now }),
+                Some(v) => v(p.ticks.saturating_sub(1) as usize).map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws: vec![], pose: None }),
                 None => l.objs.get_mut(k).and_then(|o| o.take()),
             };
             if let (Some(o), Some(w)) = (o, self.world.as_ref()) {
@@ -3792,7 +3792,13 @@ fn main() {
                     net::crypt::KeyPair::software(read),
                     std::env::var("PADREC_REMOTE").ok().and_then(|v| v.parse::<u16>().ok()),
                 ) {
-                    let objs = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx);
+                    // (lane n27) the record's callers.txt (each [rand] ra0 named), for the remote's PickVariant draws
+                    let callers: std::collections::HashMap<String, String> = std::fs::read_to_string(format!("{d}/callers.txt"))
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| l.split_once(' ').map(|(a, f)| (a.to_string(), f.to_string())))
+                        .collect();
+                    let objs = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx, &callers);
                     eprintln!("[n25] the remote SEAL {idx}'s object on {} of {} frames of the record", objs.iter().filter(|o| o.is_some()).count(), objs.len());
                     let pid = std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
                     s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, vlan: None, idx, pid, off: vec![] });
@@ -4474,13 +4480,25 @@ fn main() {
                 lan_off.sort_by(|a, b| a.total_cmp(b));
                 let n = lan_off.len();
                 eprintln!(
-                    "[n25] the remote SEAL's body ({} frames ticked{}) against the record's S lines (x z): {n} frames, median {:.3} p90 {:.3} max {:.3}",
+                    "[n25] the remote SEAL's body ({} frames ticked{}; its PickVariant draws {} made, {} equal{}) against the record's S lines (x z): {n} frames, median {:.3} p90 {:.3} max {:.3}",
                     lan_body.frames,
                     lan_body.refused.as_ref().map_or(String::new(), |e| format!(", refused: {e}")),
+                    lan_body.draws.0,
+                    lan_body.draws.1,
+                    lan_body.draws.2.as_ref().map_or(String::new(), |d| format!(", first difference {d}")),
                     lan_off[n / 2],
                     lan_off[n * 9 / 10],
                     lan_off[n - 1]
                 );
+                if lan_body.pose.0 > 0 {
+                    eprintln!(
+                        "[n27] the remote SEAL's parts against the record's pose lines: {} of {} frames whole; first {:?}; by part {:?}",
+                        lan_body.pose.1,
+                        lan_body.pose.0,
+                        lan_body.pose.3,
+                        lan_body.pose.2.iter().take(12).collect::<Vec<_>>()
+                    );
+                }
             }
             if let Some(r) = padrec.as_ref() {
                 match r.compare(&rec_hits, rec_ran) {
