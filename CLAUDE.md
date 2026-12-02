@@ -416,6 +416,10 @@ that cannot fail will lie).
     0xC001 on ctc2, though the decomp's update names it SetTeamMask): those share bits, the real masks do not. Open: why.
   - (lane n24) The record's `[sn] P b` lines carry each sensor ray the player asks (tail = its head, tip = the target's neck):
     the way to check the sightings' inputs when the player's visibility itself is not traced (`[ai] V` is AI-only).
+  - (lane n25) **Every input a LAN record's remote SEAL needs is already in `lan::seal::Remote`** (held whole to the S lines
+    by tests/seal.rs): the viewer's stand-ins (the player's pose as its neck, weight 0) cost 4 of the 5 m_targetSum changes
+    and 776 weapon-state ticks. Look for the held model before standing a value in. ctc1/ctc2's "contact at 915" was never
+    the SEALs' contact: the remote is 255 units away there (the record's own `[ai] C` targets).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
