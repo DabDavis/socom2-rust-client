@@ -80,6 +80,8 @@ pub(crate) struct LanSight {
     pub my_team: u32,
     pub its_team: u32,
     pub now: Option<([f32; 3], i32, [f32; 4], [f32; 3])>,
+    /// (lane n25) its posed parts (`lanremote::Body`: the neck the player's sensor ray aims at); None: not made
+    pub parts: Option<sim::pose::Parts>,
 }
 
 /// (lane n24) The two personas' teams of a LAN record (its `[net]` lines): this console's (its persona's FullUpdate, the
@@ -202,10 +204,10 @@ impl Scene {
                 }
                 if let Some((pos, st, quat, vel)) = l.now {
                     ins.push(crate::tlist::SealIn { pos, team: l.its_team, alive: true, player: false, asleep: false, upd: true, inc: true });
-                    // its parts: the player's pose as a STAND-IN (the remote SEAL is not posed here: its neck's offset)
+                    // its parts: its own body's (`lanremote`); the player's pose only before it is made (a STAND-IN, said)
                     let src = crate::collide::BodySrc {
                         child: usize::MAX,
-                        parts: player.ps.parts.clone(),
+                        parts: l.parts.clone().unwrap_or_else(|| player.ps.parts.clone()),
                         quat,
                         held: None,
                         satchel: false,
