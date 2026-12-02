@@ -80,8 +80,6 @@ pub(crate) struct LanSight {
     pub my_team: u32,
     pub its_team: u32,
     pub now: Option<([f32; 3], i32, [f32; 4], [f32; 3])>,
-    /// (lane n24's control N24_NECK=record) the record's ray tip toward it this frame, for its neck
-    pub rec_neck: Option<[f32; 3]>,
 }
 
 /// (lane n24) The two personas' teams of a LAN record (its `[net]` lines): this console's (its persona's FullUpdate, the
@@ -539,7 +537,6 @@ impl Scene {
             // (lane aibody7) the player's PreTick: UpdateViewCone from the camera (its last SetMatrix, the frame before; the
             // height the view range x m_zoom_range) and the base SensorPreTick over its list as this frame's update left it
             let me_at = f.seals.iter().position(|s| s.player);
-            let lan_neck = self.collide.lan.as_ref().and_then(|l| l.rec_neck);
             let pview = self.pview;
             let pk = sim::sense::PlayerConeK::new(&self.ovl.zsealetc);
             let vc = sim::sense::ViewConsts::new(&self.ovl.zsealetc);
@@ -562,14 +559,7 @@ impl Scene {
                     let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                     let c = pc.ok_or("no cone")?;
                     let tb = body(j).ok_or("the target's body not posed (its neck)")?;
-                    let (mut neck, _) = tb.part_w(vu0, "neck")?;
-                    // (lane n24's control) N24_NECK=record: the remote SEAL's neck the record's ray tip
-                    if tb.child == usize::MAX
-                        && std::env::var("N24_NECK").is_ok_and(|v| v == "record")
-                        && let Some(n) = lan_neck
-                    {
-                        neck = n;
-                    }
+                    let (neck, _) = tb.part_w(vu0, "neck")?;
                     let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
                     let dozing = f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep || k.snoozing);
                     let s = sim::sense::Sense { cone: c, visrange: vr, far, ..Default::default() };
@@ -580,9 +570,6 @@ impl Scene {
                     // RequestRay's eye: the player's GetHeadPosW
                     let pb = body(me).ok_or("the player's body not posed (its head)")?;
                     let (head, _) = pb.part_w(vu0, "head")?;
-                    if std::env::var("N24_RAYS").is_ok() {
-                        eprintln!("[n24] ray {} -> {j}: tail {head:?} tip {neck:?}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed));
-                    }
                     Ok(Some((head, neck)))
                 };
                 let was = live.player.lost.is_none();

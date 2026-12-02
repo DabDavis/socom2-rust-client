@@ -408,6 +408,14 @@ that cannot fail will lie).
     it the record's `Recv` events handed to `Sender::event` -- a tap on only the first saw 130 of 238 datagrams and never
     the port's SEAL (`Live::take_in` on both). `cargo build -p viewer --example X` builds only the example: the viewer
     binary stays stale (a run that looks like the change did nothing).
+  - (lane n24) **An MP map's mission data is RUN/MP/<MAP>/, not RUN/SP/** (`run_dir`): the viewer's `run/sp/` everywhere had
+    the free loop -- script, target lists, sightings -- never start on an MP map ("the target lists not set up"); MP2's
+    MZANIM.ZAR is in its package. MP1 was never the blind spot here: every SP-only path is.
+  - (lane n24) **A LAN round's team masks are the personas'** (TEAM_TERRORISTS 0x40000001, TEAM_SEALS 0x80000100: a persona
+    object's first word; the `[sn] E` lines agree), not the census's campaign mask -- and NOT the SealState's `m_c` (0x8001 /
+    0xC001 on ctc2, though the decomp's update names it SetTeamMask): those share bits, the real masks do not. Open: why.
+  - (lane n24) The record's `[sn] P b` lines carry each sensor ray the player asks (tail = its head, tip = the target's neck):
+    the way to check the sightings' inputs when the player's visibility itself is not traced (`[ai] V` is AI-only).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

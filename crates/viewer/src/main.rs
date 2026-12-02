@@ -3758,7 +3758,7 @@ fn main() {
                 match r {
                     Ok((my_team, its_team)) => {
                         eprintln!("[n24] the LAN round's teams (the personas'): this side {my_team:08x}, the remote SEAL {its_team:08x}");
-                        s.collide.lan = Some(follow::LanSight { my_team, its_team, now: None, rec_neck: None });
+                        s.collide.lan = Some(follow::LanSight { my_team, its_team, now: None });
                     }
                     Err(e) => eprintln!("[n24] the LAN round's teams not read ({e}): the remote SEAL not in the target lists"),
                 }
@@ -4141,7 +4141,6 @@ fn main() {
                     // (lane n24) the same SEAL for the target lists and the player's sightings (`CollideState::lan`)
                     if let Some(l) = s.collide.lan.as_mut() {
                         l.now = remote_now;
-                        l.rec_neck = r.frames[k as usize].remote_neck;
                     }
                     if let Ok(rid) = std::env::var("PADREC_REMOTE")
                         && let Some((pos, st, ..)) = remote_now

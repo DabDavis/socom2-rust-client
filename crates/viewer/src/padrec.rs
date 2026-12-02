@@ -30,9 +30,6 @@ pub struct Frame {
     /// record's remote SEAL, the player's online CollidePlayers target; (lane n24) its quat and m_velW too (the player's
     /// sightings of it: its neck through the node's matrix, its speed)
     pub remote: Option<([f32; 3], i32, [f32; 4], [f32; 3])>,
-    /// (lane n24, the lane's control N24_NECK=record) the player's sensor ray toward PADREC_REMOTE this frame: its tip
-    /// (`[sn] P b`: the remote SEAL's GetNeckPosW as the port posed it)
-    pub remote_neck: Option<[f32; 3]>,
     /// (lane pplayer19) the camera's CheckDIShoot entry this frame (`[sim] Ac`: its eye, matrix, mid plane, `_AutoAim`,
     /// the reticule) and the SetAimPointW calls after the player's `e` line (`[sim] Ap`: the point, normal, keep)
     pub cam: Option<sim::record::ShootLine>,
@@ -169,21 +166,10 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, remote: None, remote_neck: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, remote: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
                 let p = std::mem::take(&mut pr.pending);
                 if let Some(f) = pr.frames.last_mut() {
                     (f.cam, f.aps, f.e_seen, f.top, f.variants, f.held, f.landing_rand) = (p.cam, p.aps, p.e_seen, p.top, p.variants, p.held, p.landing_rand);
-                }
-            } else if let Some(x) = l.strip_prefix("[sn] P b ")
-                && let Ok(rid) = std::env::var("PADREC_REMOTE")
-                && let Some(f) = pr.frames.last_mut()
-            {
-                // (lane n24) the requests after `|`: .. viewer target .. tail(3) tip(3); the one toward the remote SEAL
-                if let Some((_, r)) = x.split_once("| ") {
-                    let t: Vec<&str> = r.split_whitespace().collect();
-                    if t.get(6) == Some(&rid.as_str()) {
-                        f.remote_neck = (|| Some([hexf(t.get(11)?)?, hexf(t.get(12)?)?, hexf(t.get(13)?)?]))();
-                    }
                 }
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
