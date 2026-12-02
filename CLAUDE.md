@@ -432,6 +432,11 @@ that cannot fail will lie).
     another side draws must be a world child here (`client::seals::place`) for the render to stamp. And **`Rendered(2)` is
     the last TWO renders** (CCoreState::Tick: scheduler, zVid_Swap's frameNumber++, then RenderWorld -- a render stamps the
     number the next tick reads). PLAT_RAND_TRACE=2's draw lines end in the value (`ra0 ra1 ra2 w<n> value`): read the LAST word.
+  - (lane n28) **A LAN record traces EVERY SEAL's PickVariant draws inside the player's brackets** (PLAT_RAND_TRACE=2's
+    `w<id + 1>`): filter by the SEAL's own id, or the joiner's player takes the remote's draws. The joiner's own SEAL is made
+    as the record made it (`follow::lan_own_seal`: type and items off its own out FullUpdate), not the map's default kit (a
+    live run of master's viewer without it or `PADREC_LOADOUT` panicked in its VU1 thread, pipeline.rs:775: not chased). vlan_join's
+    `RemoteSink` is numbered by the FRAME that reads it (called at `time net`): frame k's tick sees the update that ended k - 1.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

@@ -185,6 +185,12 @@ impl Body {
         let r = (|| -> Result<(), String> {
             if self.remote.is_none() {
                 self.remote = Some(lan::seal::Remote::make(files, ovl, assets, world, db, index, &o.obj).map_err(|e| format!("CreateRemoteSeal: {e}"))?);
+                // (lane n28) what it was made as: the object's character type and packed items (the other side's kit)
+                eprintln!(
+                    "[n28] the remote SEAL {index} made: type {:?}, items {:?}",
+                    String::from_utf8_lossy(&lan::seal::char_name(&o.obj)),
+                    lan::seal::unpack_weapons(&o.obj).iter().map(|w| w.0).collect::<Vec<_>>()
+                );
             } else {
                 let r = self.remote.as_mut().unwrap();
                 for &f in &o.fields {

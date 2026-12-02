@@ -112,6 +112,53 @@ pub(crate) fn lan_teams(log: &str, key: net::crypt::KeyPair) -> Result<(u32, u32
     Ok((mine.ok_or("this console's persona not sent")?, theirs.ok_or("the other console's persona not received")?))
 }
 
+/// (lane n28) This console's own SEAL as a LAN record sends it (its SealState, class 0: the first FullUpdate out, then
+/// the FieldUpdates out applied as a receiver does): the character type it was made as and its packed items
+/// (`lan::seal::char_name` / `unpack_weapons`) at the end of the first datagram that leaves it named -- the player's kit,
+/// whichever side the record is. (The full update goes out before the SEAL is made: no name, no items.)
+pub(crate) fn lan_own_seal(log: &str, key: net::crypt::KeyPair) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use net::dme::{Dme, Record};
+    let mut feed = net::recv::Feed::new(key);
+    let mut obj: Option<(u16, Vec<u8>)> = None;
+    for line in log.lines() {
+        if let Some(net::record::Event::Datagram(l)) = net::record::event(line)
+            && l.dir == net::record::Dir::Out
+            && let Ok(d) = feed.session.decode(l.peer(), &l.bytes)
+            && let net::rt::Body::Dme(recs) = &d.body
+        {
+            for r in recs {
+                match r {
+                    Record::Dme(Dme::FullUpdate(u)) if u.head.class == 0 && obj.is_none() => {
+                        let size = net::schema::class(0).ok_or("SealState's class")?.size;
+                        let mut data = vec![0u8; size];
+                        for f in u.fields() {
+                            let rg = net::recv::field_range(0, f.field).ok_or("a SealState field past the schema")?;
+                            data[rg].copy_from_slice(&f.data);
+                        }
+                        obj = Some((u.head.index, data));
+                    }
+                    Record::Dme(Dme::FieldUpdate(u)) => {
+                        if let Some((_, data)) = obj.as_mut().filter(|(ix, _)| *ix == u.index) {
+                            for f in &u.fields {
+                                let rg = net::recv::field_range(0, f.field).ok_or("a SealState field past the schema")?;
+                                data[rg].copy_from_slice(&f.data);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, data)) = &obj
+                && !lan::seal::char_name(data).is_empty()
+            {
+                return Ok((lan::seal::char_name(data), lan::seal::unpack_weapons(data).iter().map(|w| w.0).collect()));
+            }
+        }
+        feed.line(line);
+    }
+    Err("this console's SEAL never sent named".into())
+}
+
 /// (lane ai3) A part of the sensing frame (`Scene::sense_pass`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SensePart {

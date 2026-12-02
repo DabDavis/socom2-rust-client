@@ -75,6 +75,8 @@ struct Pending {
     variants: Vec<sim::record::Variant>,
     phase: usize,
     vb: Option<Vec<i32>>,
+    /// (lane n28) a draw in the open bracket another SEAL's (PLAT_RAND_TRACE=2's `w<id + 1>`)
+    vb_other: bool,
     held: Option<f32>,
     landing_rand: Vec<i32>,
 }
@@ -224,6 +226,7 @@ impl PadRec {
                 }
             } else if l == "[sim] Vb" {
                 pr.pending.vb = Some(vec![]);
+                pr.pending.vb_other = false;
             } else if l.starts_with("[rand] state ") {
                 // (lane n27) PLAT_RAND_STATE's line before each draw: not a draw
             } else if let Some(x) = l.strip_prefix("[rand] ")
@@ -233,6 +236,15 @@ impl PadRec {
                 // (=2: lane n27 -- read as the second word, every Vb draw was lost and the player refused at tick 0)
                 if let Some(r) = x.rsplit(' ').next().and_then(|r| r.parse().ok()) {
                     v.push(r);
+                }
+                // (lane n28) the brackets trace EVERY SEAL's PickVariant, not only the player's: on the LAN joiner's record
+                // they are the remote's (w4: the host's SEAL 3) -- a draw saying whose (`w<id + 1>`) that is not the
+                // player's (PADREC_PLAYER_ID) makes the bracket another SEAL's
+                if let Some(w) = x.split(' ').nth(3).and_then(|w| w.strip_prefix('w')).and_then(|w| w.parse::<u32>().ok())
+                    && let Some(me) = std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok())
+                    && w != me + 1
+                {
+                    pr.pending.vb_other = true;
                 }
             } else if let Some(x) = l.strip_prefix("[rand] ")
                 && let Some(at) = pr.handle_landing
@@ -246,7 +258,9 @@ impl PadRec {
                 pr.handle_landing = u32::from_str_radix(x.trim(), 16).ok();
             } else if let Some(x) = l.strip_prefix("[sim] V ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
-                if let (Some(rand), Some(kind), Some(result)) = (pr.pending.vb.take(), t.first().and_then(|v| v.parse().ok()), t.get(1).and_then(|v| v.parse().ok())) {
+                if let (Some(rand), Some(kind), Some(result)) = (pr.pending.vb.take(), t.first().and_then(|v| v.parse().ok()), t.get(1).and_then(|v| v.parse().ok()))
+                    && !std::mem::take(&mut pr.pending.vb_other)
+                {
                     let phase = pr.pending.phase;
                     pr.pending.variants.push(sim::record::Variant { phase, rand, kind, result });
                 }

@@ -616,8 +616,25 @@ impl Scene {
         let gear = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
             .map(|r| sim::pose::gear_of(&gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default())))
             .unwrap_or([None; 3]);
+        // (lane n28) a LAN record's player is made as the record's own SEAL was: its type and items from the record's
+        // first SealState FullUpdate out (`follow::lan_own_seal`) -- the host's and the joiner's differ
+        let own = if std::env::var("PADREC_REMOTE").is_ok()
+            && let Some(d) = std::env::args().skip_while(|a| a != "--pad-rec").nth(1)
+        {
+            let read = |va: u32, n: usize| self.ovl.zsealetc.at(va, n).map(|b| b.to_vec());
+            let key = net::crypt::KeyPair::software(read).ok_or("OVL2's software key pair")?;
+            let b = gamez::runlog::read(format!("{d}/run.log")).map_err(|e| e.to_string())?;
+            let r = follow::lan_own_seal(&String::from_utf8_lossy(&b), key)?;
+            eprintln!("[n28] the record's own SEAL: type {:?}, items {:?}", String::from_utf8_lossy(&r.0), r.1);
+            Some(r)
+        } else {
+            None
+        };
         let ch = self.chars.as_mut().ok_or("no characters in this map")?;
-        let base = ch.current_type().ok_or("no character type's model in this world")?;
+        let base = match &own {
+            Some((name, _)) => ch.cast.chars.types.iter().position(|t| &t.name == name).ok_or("the record's SEAL's type not in character.rdr")?,
+            None => ch.current_type().ok_or("no character type's model in this world")?,
+        };
         let base_name = ch.cast.chars.types[base].name.clone();
         // (lane pplayer8) DEPLOY's loadout for the player's entry (UiVehicles[0]: crew's UiCharType1) when the
         // run came through the front end; else the documented default
@@ -625,7 +642,11 @@ impl Scene {
             Some(l) => l.weapons.iter().map(|w| w.0).collect(),
             None => PLAY_LOADOUT.to_vec(),
         };
-        // (lane n21) PADREC_LOADOUT=ID,ID,..: the record's kit (a LAN record's player came through its own front end)
+        // (lane n21) PADREC_LOADOUT=ID,ID,..: the record's kit (a LAN record's player came through its own front end);
+        // (lane n28) by default a LAN record's own SEAL's items
+        if let Some((_, items)) = &own {
+            ids = items.clone();
+        }
         if let Ok(v) = std::env::var("PADREC_LOADOUT") {
             ids = v.split(',').filter_map(|x| x.parse().ok()).collect();
         }
@@ -649,6 +670,10 @@ impl Scene {
         let world = self.world.as_ref().unwrap();
         let kit_ids: Vec<i32> = made.items.iter().map(|&i| i as i32).collect();
         let mut setup = sim::play::Setup::load_created(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &parts, &kit_ids, &model)?;
+        // (lane n28) the body's anim set the type's first (as lan::seal::Remote's), not load_created's "Seal anim set": a
+        // terrorist type's set has other variants (the LAN joiner, mp2_terror1, refused its first tick on the SEALs')
+        let tset = self.chars.as_ref().and_then(|c| c.cast.chars.types[ty].anim_sets.first().cloned()).ok_or("the type's anim sets")?;
+        setup.set = setup.sets.find(&tset).ok_or("the type's anim set")?;
         setup.kit_weapons = kit_weapons(&self.ovl, &wl);
         let items: Vec<(sim::kit::KitWeapon, i32, i32)> = made
             .items
@@ -1088,7 +1113,11 @@ impl Scene {
         if self.collide.lan.is_some() {
             let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
             let o = match l.vlan.as_mut() {
-                Some(v) => v(p.ticks.saturating_sub(1) as usize).map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws: vec![], pose: None, lod: None }),
+                // (lane n28) its PickVariant draws the record's for the frame, as the player's are live (`rec_draws`)
+                Some(v) => {
+                    let draws = l.objs.get(k).and_then(|o| o.as_ref()).map(|o| o.draws.clone()).unwrap_or_default();
+                    v(p.ticks.saturating_sub(1) as usize).map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws, pose: None, lod: None })
+                }
                 None => l.objs.get_mut(k).and_then(|o| o.take()),
             };
             // (lane n27) the camera SEAL's UpdateLODFlags on it this frame (lod_frame ran in the player's PreTick)
@@ -3867,7 +3896,7 @@ fn main() {
                 });
                 let a = vec!["vlan_join".to_string(), dir.clone(), format!("{rec}/run.log"), "dme".to_string()];
                 let (rtx, rrx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>, u32)>();
-                vlan_remote = Some(VlanRemote { rx: rrx, last: None, done: false });
+                vlan_remote = Some(VlanRemote { rx: rrx, last: None, next: None, done: false });
                 // (lane n26) the remote SEAL's source by tick (`lanremote::Live`)
                 let sink: vlan_join::RemoteSink = Box::new(move |k: usize, obj: Option<Vec<u8>>, now: u32| {
                     let _ = rtx.send((k, obj, now));
@@ -4507,6 +4536,10 @@ fn main() {
                 && !l.off.is_empty()
             {
                 let (lan_off, lan_body) = (&mut l.off, &l.body);
+                // (lane n28) the first frame its place parts from the record's (over 0.01)
+                if let Some(k) = lan_off.iter().position(|&d| d > 0.01) {
+                    eprintln!("[n28] the remote SEAL's place first parts from the record's S line at frame {} ({:.3})", k + 1, lan_off[k]);
+                }
                 lan_off.sort_by(|a, b| a.total_cmp(b));
                 let n = lan_off.len();
                 eprintln!(
@@ -5623,27 +5656,32 @@ fn mstart_offset(entries: &[sim::mstart::Entry], maps: &sim::aimap::AiMaps, lcg:
 struct VlanRemote {
     rx: std::sync::mpsc::Receiver<(usize, Option<Vec<u8>>, u32)>,
     last: Option<(usize, Option<Vec<u8>>, u32)>,
+    /// (lane n28) a state already taken numbered past the frame asked
+    next: Option<(usize, Option<Vec<u8>>, u32)>,
     done: bool,
 }
 
 impl VlanRemote {
-    /// Frame `k`'s remote SEAL object and net time: waits until the harness asks for tick `k` (every update of frame k
-    /// run -- the update after it asks for tick k). None before the remote SEAL is made. (lane n25: its body is
-    /// `lanremote::Body`'s, no longer eased here)
+    /// Frame `k`'s remote SEAL object and net time: the harness's last state numbered k (`vlan_join::RemoteSink`: frame
+    /// k's own update, its reads taken), known once one numbered past k arrives -- which the harness sends at frame k + 1's
+    /// update before it waits for this side's tick k. None before the remote SEAL is made. (lane n28: n23-n27 took the
+    /// update AFTER frame k's, its reads included: the joiner's remote a tick ahead after each read.)
     fn obj(&mut self, k: usize) -> Option<(Vec<u8>, u32)> {
-        while !self.done && self.last.as_ref().is_none_or(|l| l.0 < k) {
-            match self.rx.recv() {
-                Ok(m) => self.last = Some(m),
-                Err(_) => self.done = true,
+        loop {
+            if let Some(n) = &self.next {
+                if n.0 > k {
+                    break;
+                }
+                self.last = self.next.take();
+                continue;
             }
-        }
-        while let Ok(m) = self.rx.try_recv() {
-            if m.0 <= k {
-                self.last = Some(m);
-            } else {
-                // a later tick's: the harness is ahead only by the updates that took this tick (none read yet)
-                self.last = Some(m);
+            if self.done {
                 break;
+            }
+            match self.rx.recv() {
+                Ok(m) if m.0 <= k => self.last = Some(m),
+                Ok(m) => self.next = Some(m),
+                Err(_) => self.done = true,
             }
         }
         let (_, obj, now) = self.last.as_ref()?;

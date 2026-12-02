@@ -60,9 +60,13 @@ const NAME_AT: usize = 14 + 0x4c;
 /// (lane n23) Where the play's own SEAL's object comes from, by index (a tick, or a `time net` of the record's trace).
 pub type SealSrc = Box<dyn FnMut(usize) -> Option<Vec<u8>> + Send>;
 
-/// (lane n23) Where the remote SEAL's object goes as this side's receiving half holds it: called before each update asks
-/// the play's own SEAL for tick `k` (so every update of the ticks before it has taken its datagrams in), with the remote
-/// SealState's bytes (None before the port's SEAL is made here) and DME's net time.
+/// (lane n23) Where the remote SEAL's object goes as this side's receiving half holds it, with the remote SealState's
+/// bytes (None before the port's SEAL is made here) and DME's net time. (lane n28) Called at each update's `time net` (its
+/// reads taken, its net time set) and numbered by the FRAME whose tick reads it: the record's S line of frame k comes
+/// before the update that ends frame k, so frame k sees the update that asked the play's own SEAL for tick k - 1 --
+/// numbered `k`; an update before the first tick 0 (called only once the remote SEAL exists). n23-n27 called it at the
+/// update's start numbered by tick: the reads of frame k's closing update with the net time before them -- the joiner's
+/// remote a tick ahead after every read.
 pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32) + Send>;
 
 fn hexs(b: &[u8]) -> String {
@@ -305,11 +309,6 @@ impl Harness {
                     // (lane n21) UpdateLocalSeal's object, before the update's DME pass reads it
                     let upd = matches!(ev, net::record::Event::FieldOut { .. } | net::record::Event::TimeNet { .. });
                     if upd && !l.seal_applied {
-                        if let (Some(Some(k)), Some(sink)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.remote.as_mut()) {
-                            let o = remote_seal(&l.rx.rx);
-                            l.rx_tally[if o.is_some() { 4 } else { 5 }] += 1;
-                            sink(k, o, l.rx.rx.now);
-                        }
                         if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.seal_src.as_mut())
                             && let Some(obj) = src(k)
                         {
@@ -321,6 +320,14 @@ impl Harness {
                     }
                     if let net::record::Event::TimeNet { time, .. } = ev {
                         l.rx.rx.now = time;
+                        // (lane n28) the remote SEAL as the next frame's tick sees it: this update's reads and net time
+                        if let (Some(front), Some(sink)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.remote.as_mut()) {
+                            let o = remote_seal(&l.rx.rx);
+                            if front.is_some() || o.is_some() {
+                                l.rx_tally[if o.is_some() { 4 } else { 5 }] += 1;
+                                sink(front.map_or(0, |k| k + 1), o, l.rx.rx.now);
+                            }
+                        }
                     }
                     if matches!(ev, net::record::Event::TimeNet { .. }) {
                         if let Some(q) = l.seal.as_mut() {
