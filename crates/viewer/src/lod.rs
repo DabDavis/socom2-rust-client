@@ -2,11 +2,13 @@
 //! player's -- before every other SEAL's: the records' `[sn] D` line comes before the frame's first `a` line) over
 //! the player's live target list (lane sense4's `tlist::Live`), `sim::tlist::update_lod_flags` (held by lane sense's
 //! `lod_record`, 1,598/1,598 calls). Its inputs, each from this side:
-//! - each target SEAL's `Rendered(2)`: whether the viewer's own last RenderWorld stamped its node (CPipe::RenderMesh
-//!   -> RenderVisual: active, its region seen, TestFOV not 2, a visual past its level of detail --
-//!   `pkt::frame`'s `rendered` list; the stamp is zVid.frameNumber's and the tick after a render reads the frame
-//!   before, so `Rendered(2)` at a tick is "drawn by the last render"). A last walk refused (its list partial), or
-//!   no render since the last tick: the flags refused (not guessed);
+//! - each target SEAL's `Rendered(2)`: whether either of the viewer's last TWO RenderWorlds stamped its node
+//!   (CPipe::RenderMesh -> RenderVisual: active, its region seen, TestFOV not 2, a visual past its level of detail --
+//!   `pkt::frame`'s `rendered` list). The stamp is zVid.frameNumber's, and CCoreState::Tick runs the scheduler, THEN
+//!   zVid_Swap (frameNumber++), THEN RenderWorld: a render stamps the number the next tick reads, the render before
+//!   it that number less 1 -- CNode::Rendered(2) takes both. (lane n27: read as "the last render" the LAN remote left
+//!   the view a frame early, ctc4's 382, the camera turning away.) A last walk refused (its list partial), or no
+//!   render since the last tick: the flags refused (not guessed);
 //! - the list's members in its order and their m_distSq (the live list this frame: UpdateTargetList at PreTickAll
 //!   is before the player's PreTick), AsSeal (the turrets left out);
 //! - LodAiDriven / LodAiAwake: an AI SEAL's controller neither asleep (bit 8) nor dozing (bit 9) -- the walk's
@@ -36,14 +38,43 @@ pub(crate) struct LodLive {
     pub ctl_differ: usize,
     /// (lane ai4) the player's own m_blink_eyes (set once its node was drawn)
     pub own_blink: bool,
+    /// (lane n27) a LAN round's remote SEAL (a target past the census: `lanremote`) -- its flags this call, None when the
+    /// call refused or the remote was not in the list
+    pub remote: Option<u8>,
+    /// (lane n27) the nodes the render before the last stamped (`Rendered(2)`'s `frameNumber - 1`), and the last's as
+    /// the last call (or paused frame) took it
+    pub before: std::collections::HashSet<Vec<u8>>,
+    pub last: std::collections::HashSet<Vec<u8>>,
+    /// the render count `last` is of
+    pub last_at: u64,
 }
 
 impl Scene {
+    /// (lane n27) The renders' stamps as `Rendered(2)` reads them: the last render's nodes and the one's before (a render
+    /// whole: a refused walk's list is partial and refused where read). Called at each tick and each paused frame.
+    pub(crate) fn lod_seen(&mut self) {
+        let renders = self.pipe.renders;
+        let l = &mut self.lod;
+        if renders == l.last_at {
+            return;
+        }
+        let now: std::collections::HashSet<Vec<u8>> = self.pipe.rendered.iter().cloned().collect();
+        l.before = if renders == l.last_at + 1 { std::mem::replace(&mut l.last, now) } else {
+            // more than one render since (not the ticks' rule: refused where read); the render before unknown
+            l.last = now;
+            Default::default()
+        };
+        l.last_at = renders;
+    }
+
     /// UpdateLODFlags for this frame (the player's PreTick), after the target lists' update (`collide_seen`).
     pub(crate) fn lod_frame(&mut self, p: &crate::play::Play) {
         let r = self.lod_compute(p);
         let l = &mut self.lod;
         l.renders = Some(self.pipe.renders);
+        if r.is_err() {
+            l.remote = None;
+        }
         match r {
             Ok(()) => {
                 if let Some(e) = l.refused.take() {
@@ -75,7 +106,10 @@ impl Scene {
         if renders > 0 && let Some(e) = &self.pipe.rendered_refused {
             return Err(format!("the last RenderWorld refused ({e}): its stamps partial"));
         }
-        let drawn: std::collections::HashSet<&[u8]> = if renders == 0 { Default::default() } else { self.pipe.rendered.iter().map(|v| v.as_slice()).collect() };
+        // Rendered(2): stamped by the last render or the one before (none before the first render)
+        self.lod_seen();
+        let drawn: std::collections::HashSet<&[u8]> =
+            if renders == 0 { Default::default() } else { self.lod.last.iter().chain(&self.lod.before).map(|v| v.as_slice()).collect() };
         let f = self.mz.as_ref().and_then(|m| m.free.as_ref()).ok_or("no free walk")?;
         let live = self.tlive.as_ref().ok_or("the target lists not set up")?;
         let me = f.seals.iter().position(|s| s.player).ok_or("no player in the census")?;
@@ -84,8 +118,18 @@ impl Scene {
         let node_drawn = |child: Option<usize>| -> bool { child.and_then(|c| w.tree.children.get(c)).is_some_and(|n| drawn.contains(n.name.as_slice())) };
         let mut seals = vec![];
         let mut census = vec![];
+        // (lane n27) a LAN round's remote SEAL: the target after the census (follow.rs's SealIn), its world child the
+        // remote body's (`lanremote::Body::child`; before it is made, none: not drawn)
+        let remote_child = self.lanr.as_ref().map(|l| l.body.child);
         for (id, d) in list {
             let Some(j) = live.census_of(id) else { continue };
+            if j == f.seals.len()
+                && let Some(c) = remote_child
+            {
+                seals.push(sim::tlist::LodSeal { id, dist_sq: d, ai: false, awake: true, rendered: node_drawn(c), flags: self.lod.flags.get(&j).copied().unwrap_or(0) });
+                census.push(j);
+                continue;
+            }
             let s = f.seals.get(j).ok_or("a list member past the census")?;
             let ai = !s.player;
             let awake = match f.ctls.get(j).and_then(|k| k.as_ref()) {
@@ -117,8 +161,12 @@ impl Scene {
         l.walked += seals.len();
         l.drawn += seals.iter().filter(|s| s.rendered).count();
         l.ctl_differ += (ctl.iter().map(|s| s.flags).ne(seals.iter().map(|s| s.flags))) as usize;
+        l.remote = None;
         for (s, j) in seals.iter().zip(census) {
             l.flags.insert(j, s.flags);
+            if remote_child.is_some() && j == f.seals.len() {
+                l.remote = Some(s.flags);
+            }
         }
         Ok(())
     }

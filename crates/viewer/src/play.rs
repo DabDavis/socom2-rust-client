@@ -790,26 +790,7 @@ impl Play {
     /// The SEAL in the world as the player's state stands: its node's matrix, each part's node
     /// turned and placed as OrientParts left it (by the part's name).
     pub fn pose(&self, seal: &mut gamez::chars::Seal) {
-        let parts = &self.player.ps.parts;
-        for gp in seal.parts.iter_mut().flatten() {
-            let (Some(name), Some(path)) = (gp.name.clone(), gp.node.clone()) else { continue };
-            let Some(sp) = sim::pose::named(parts, &String::from_utf8_lossy(&name)).and_then(|i| parts.parts[i].as_ref()) else { continue };
-            let pos = sp.node_t.unwrap_or(sp.pos);
-            let rot = sp.node_r.unwrap_or(sp.rot);
-            gp.pos = pos;
-            gp.rot = rot;
-            gp.known = true;
-            let mut n = &mut seal.node;
-            for &k in &path {
-                n = &mut n.children[k];
-            }
-            let mut m = n.matrix();
-            gamez::chars::quat_to_matrix(&rot, &mut m);
-            m[12..15].copy_from_slice(&pos);
-            n.set_matrix(&m);
-            n.unknown = false;
-        }
-        seal.node.set_matrix(&self.player.node_matrix());
+        pose_player(&self.player, seal)
     }
 
     /// The game's camera on the player (`sim::camera::Camera::tick`, as lane pworld's
@@ -972,4 +953,29 @@ pub struct DeadView {
     /// (lane pplayer16) UpdateDeathCamState's head turns of the killed player (func_00594600: TickAimPitch(dT, rate)),
     /// made inside the camera's tick -- after GetThirdPersonCamPos read the head, before the look reads it.
     pub head_turns: Vec<f32>,
+}
+
+/// The SEAL in the world as a player's state stands: its node's matrix, each part's node turned and placed as
+/// OrientParts left it (by the part's name). (lane n27) the LAN round's remote SEAL's body too.
+pub fn pose_player(player: &sim::play::Player, seal: &mut gamez::chars::Seal) {
+    let parts = &player.ps.parts;
+    for gp in seal.parts.iter_mut().flatten() {
+        let (Some(name), Some(path)) = (gp.name.clone(), gp.node.clone()) else { continue };
+        let Some(sp) = sim::pose::named(parts, &String::from_utf8_lossy(&name)).and_then(|i| parts.parts[i].as_ref()) else { continue };
+        let pos = sp.node_t.unwrap_or(sp.pos);
+        let rot = sp.node_r.unwrap_or(sp.rot);
+        gp.pos = pos;
+        gp.rot = rot;
+        gp.known = true;
+        let mut n = &mut seal.node;
+        for &k in &path {
+            n = &mut n.children[k];
+        }
+        let mut m = n.matrix();
+        gamez::chars::quat_to_matrix(&rot, &mut m);
+        m[12..15].copy_from_slice(&pos);
+        n.set_matrix(&m);
+        n.unknown = false;
+    }
+    seal.node.set_matrix(&player.node_matrix());
 }

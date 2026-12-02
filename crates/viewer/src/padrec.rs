@@ -224,15 +224,19 @@ impl PadRec {
                 }
             } else if l == "[sim] Vb" {
                 pr.pending.vb = Some(vec![]);
+            } else if l.starts_with("[rand] state ") {
+                // (lane n27) PLAT_RAND_STATE's line before each draw: not a draw
             } else if let Some(x) = l.strip_prefix("[rand] ")
                 && let Some(v) = pr.pending.vb.as_mut()
             {
-                if let Some(r) = x.split(' ').nth(1).and_then(|r| r.parse().ok()) {
+                // a draw's value is its LAST word: `<ra> <value>` (PLAT_RAND_TRACE=1) or `<ra0> <ra1> <ra2> w<who> <value>`
+                // (=2: lane n27 -- read as the second word, every Vb draw was lost and the player refused at tick 0)
+                if let Some(r) = x.rsplit(' ').next().and_then(|r| r.parse().ok()) {
                     v.push(r);
                 }
             } else if let Some(x) = l.strip_prefix("[rand] ")
                 && let Some(at) = pr.handle_landing
-                && let Some((ra, v)) = x.split_once(' ')
+                && let (Some(ra), Some(v)) = (x.split(' ').next(), x.rsplit(' ').next())
                 && let (Ok(ra), Ok(v)) = (u32::from_str_radix(ra, 16), v.parse::<i32>())
                 && ra.wrapping_sub(at) < 0x400
             {

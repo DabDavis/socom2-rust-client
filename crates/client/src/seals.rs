@@ -52,6 +52,13 @@ pub fn spawn(
             }
         }
     }
+    place(seal, assets, world, pipes)
+}
+
+/// A SEAL already made (and posed) entered into the world: its world child, its character set in each pipeline's
+/// texture manager (the first's, the others take its state), its palettes seeded -- `spawn`'s tail. (lane n27) The
+/// LAN round's remote SEAL is made by `lan::seal::Remote` and entered here, so the render stamps its node.
+pub fn place(seal: Seal, assets: &mut Assets, world: &mut World, pipes: &mut [&mut Pipeline]) -> Result<Placed, String> {
     let tex = seal.mesh_textures(world).ok_or("FindMeshTextures reads a null handle")?;
     let clib = assets.find_lib(b"clib").ok_or("no clib library")?;
     let child = seal.enter_world(world);

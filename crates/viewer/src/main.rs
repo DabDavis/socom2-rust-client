@@ -1088,15 +1088,43 @@ impl Scene {
         if self.collide.lan.is_some() {
             let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
             let o = match l.vlan.as_mut() {
-                Some(v) => v(p.ticks.saturating_sub(1) as usize).map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws: vec![], pose: None }),
+                Some(v) => v(p.ticks.saturating_sub(1) as usize).map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws: vec![], pose: None, lod: None }),
                 None => l.objs.get_mut(k).and_then(|o| o.take()),
             };
+            // (lane n27) the camera SEAL's UpdateLODFlags on it this frame (lod_frame ran in the player's PreTick)
+            l.body.lod = self.lod.remote.map(|f| (f & sim::tlist::LOD_INTERP != 0, f & sim::tlist::LOD_LEAN != 0, f & sim::tlist::LOD_RECOIL != 0));
             if let (Some(o), Some(w)) = (o, self.world.as_ref()) {
                 let db = self.hud.db.clone().unwrap_or_default();
                 let me = p.player.collide_other(false);
                 l.body.tick(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &o, dt, Some((l.pid, local_pos, me.state, me.weight)));
             }
             p.cast_chars = l.body.node(self.collide.person).into_iter().collect();
+            // (lane n27) its body in the world, posed from its parts: the render stamps it (Rendered(2))
+            if let (Some(r), Some(ch), Some(w)) = (l.body.remote.as_ref().filter(|_| l.body.refused.is_none()), self.chars.as_mut(), self.world.as_mut()) {
+                if l.body.child.is_none() {
+                    self.pipe.settle();
+                    match client::seals::place(r.made.clone(), &mut self.engine.assets, w, &mut [&mut self.pipe]) {
+                        Ok(pl) => {
+                            eprintln!("[n27] the remote SEAL entered the world (child {})", pl.child);
+                            l.body.child = Some(pl.child);
+                            ch.seals.push((pl, 0, 0.0));
+                        }
+                        Err(e) => {
+                            eprintln!("[n27] the remote SEAL not entered into the world: {e}");
+                            l.body.child = Some(usize::MAX);
+                        }
+                    }
+                }
+                if let Some(c) = l.body.child
+                    && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == c)
+                {
+                    play::pose_player(&r.player, &mut s.0.seal);
+                    w.tree.children[c] = s.0.seal.node.clone();
+                    for (k, m) in s.0.seal.palette().into_iter().enumerate() {
+                        self.pipe.chars.palettes.insert((c, k as u32), m);
+                    }
+                }
+            }
         }
         self.lanr = Some(l);
     }
@@ -1156,6 +1184,8 @@ impl Scene {
             if paused0 {
                 // the paused frames still render (the world behind the menu): the next tick reads the last of them
                 self.lod.renders = Some(self.pipe.renders);
+                // (lane n27) and the stamps' last two renders (Rendered(2))
+                self.lod_seen();
             } else {
                 self.lod_frame(p);
             }
@@ -4489,6 +4519,10 @@ fn main() {
                     lan_off[n / 2],
                     lan_off[n * 9 / 10],
                     lan_off[n - 1]
+                );
+                eprintln!(
+                    "[n27] the remote SEAL's UpdateLODFlags: {} frames given, {} not (refused or not listed); against the record's {} of {} equal, first {:?}",
+                    lan_body.lod_frames.0, lan_body.lod_frames.1, lan_body.lod_rec.1, lan_body.lod_rec.0, lan_body.lod_rec.2
                 );
                 if lan_body.pose.0 > 0 {
                     eprintln!(

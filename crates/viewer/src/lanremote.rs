@@ -24,6 +24,8 @@ pub(crate) struct RecObj {
     /// (lane n27) the remote's parts after its tick as the record poses them (`[ai] <index> Pd`: PLAT_POSE_TRACE=2), by
     /// part id: position, rotation, node translation (bits; None where the line prints `-`)
     pub pose: Option<std::collections::BTreeMap<i32, PartBits>>,
+    /// (lane n27) the camera SEAL's UpdateLODFlags on it this frame as the record's `[sn] D` line has it (the flags after)
+    pub lod: Option<u8>,
 }
 
 /// (lane n27) A part as a pose line prints it.
@@ -62,6 +64,8 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
     let who = format!("w{}", index as u32 + 1);
     let pd = format!("[ai] {index} Pd ");
     let mut pose = None;
+    let mut lod = None;
+    let id = index.to_string();
     let mut major = 0u8;
     let s_line = format!("[sim] S {index} ");
     for line in log.lines() {
@@ -76,6 +80,15 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
                     draws.push((st, v));
                 }
             }
+            continue;
+        }
+        // `[sn] D <me> ... | <id> <distSq> <ai> <awake> <rendered> <before> <after> ... own ..`
+        if let Some(r) = line.strip_prefix("[sn] D ") {
+            let t: Vec<&str> = r.split_whitespace().collect();
+            lod = t.iter().position(|x| *x == "|").and_then(|b| {
+                let k = b + 1 + t[b + 1..].iter().position(|x| *x == id)?;
+                t.get(k + 6)?.parse::<u8>().ok()
+            });
             continue;
         }
         if line.starts_with(&pd) {
@@ -104,7 +117,7 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
         } else if line.starts_with(&s_line)
             && let (Some(slot), Some(o)) = (out.last_mut(), feed.rx.objects.get(&index))
         {
-            *slot = Some(RecObj { fields: std::mem::take(&mut fields), blends: std::mem::take(&mut blends), obj: o.data.clone(), now: feed.rx.now, draws: std::mem::take(&mut draws), pose: pose.take() });
+            *slot = Some(RecObj { fields: std::mem::take(&mut fields), blends: std::mem::take(&mut blends), obj: o.data.clone(), now: feed.rx.now, draws: std::mem::take(&mut draws), pose: pose.take(), lod: lod.take() });
         }
     }
     out
@@ -136,6 +149,16 @@ pub(crate) struct Body {
     pub draws: (usize, usize, Option<String>),
     /// (lane n27) the parts against the record's pose lines: frames compared, frames whole, (part, what) counts, first
     pub pose: (usize, usize, std::collections::BTreeMap<(i32, &'static str), usize>, Option<String>),
+    /// (lane n27) its world child (`client::seals::place`: the render stamps its node -- the player's UpdateLODFlags
+    /// reads that), posed each frame from its parts; None before it is made
+    pub child: Option<usize>,
+    /// (lane n27) the flags the camera SEAL's UpdateLODFlags wrote on it this frame (interpolate, lean, recoil: the
+    /// player's PreTick, before this body's tick), taken at the tick; None: not computed this frame (its own stand)
+    pub lod: Option<(bool, bool, bool)>,
+    /// frames ticked with UpdateLODFlags' flags, frames with them refused or absent
+    pub lod_frames: (usize, usize),
+    /// the flags given against the record's: frames compared, equal, the first difference
+    pub lod_rec: (usize, usize, Option<String>),
 }
 
 impl Body {
@@ -189,6 +212,22 @@ impl Body {
                     meet: 0.65,
                 }
             });
+            if let Some(rf) = o.lod {
+                let ours = self.lod.map(|(i, l, rc)| (i as u8) << 1 | (l as u8) << 2 | (rc as u8) << 3);
+                let same = ours == Some(rf & 0xE);
+                self.lod_rec.0 += 1;
+                self.lod_rec.1 += same as usize;
+                if !same {
+                    self.lod_rec.2.get_or_insert(format!("frame {}: ours {ours:?} the record's {rf} (interp/lean/recoil {})", self.frames, rf & 0xE));
+                }
+            }
+            match self.lod.take() {
+                Some((interp, lean, recoil)) => {
+                    r.player.set_lod(interp, lean, recoil);
+                    self.lod_frames.0 += 1;
+                }
+                None => self.lod_frames.1 += 1,
+            }
             r.frame(world, assets, &o.obj, e, dt)?;
             if let Some(rp) = o.pose.as_ref() {
                 let mut whole = true;
@@ -199,7 +238,8 @@ impl Body {
                         if !same {
                             whole = false;
                             *self.pose.2.entry((*id, what)).or_default() += 1;
-                            self.pose.3.get_or_insert(format!("frame {}: part {id} {what}", self.frames));
+                            let top = r.player.body.stack.top().and_then(|t| t.anims.first()).map(|a| (a.frame, a.ffrac, a.tfrac));
+                            self.pose.3.get_or_insert(format!("frame {}: part {id} {what} (our top anim's frame, ffrac, tfrac {top:?})", self.frames));
                         }
                     }
                 }

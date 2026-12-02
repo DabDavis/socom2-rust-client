@@ -1364,13 +1364,17 @@ pub fn parse(log: &str) -> Record {
     for line in log.lines() {
         if let Some(rest) = line.strip_prefix("[rand] ") {
             r.rand_lines = true;
+            // a draw: `<ra> <value>` (PLAT_RAND_TRACE=1) or `<ra0> <ra1> <ra2> w<who> <value>` (=2, its `state` lines
+            // between: lane n27 -- read as the second word they gave every Vb draw none, and the player refused)
+            if rest.starts_with("seed ") || rest.starts_with("state ") {
+                continue;
+            }
+            let (ra, v) = (rest.split(' ').next().unwrap_or(""), rest.rsplit(' ').next().unwrap_or(""));
             if let Some(d) = vb.as_mut()
-                && let Some(v) = rest.split(' ').nth(1).and_then(|v| v.parse().ok())
-                && !rest.starts_with("seed ")
+                && let Ok(v) = v.parse()
             {
                 d.push(v);
             } else if let (Some(at), Some(f)) = (r.handle_landing, r.frames.last_mut())
-                && let Some((ra, v)) = rest.split_once(' ')
                 && let (Ok(ra), Ok(v)) = (u32::from_str_radix(ra, 16), v.parse::<i32>())
                 && ra.wrapping_sub(at) < 0x400
             {

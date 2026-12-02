@@ -427,6 +427,11 @@ that cannot fail will lie).
   - (lane n26) **IsRemote() arms**: a remote SEAL is not an AI, so it falls into the player's paths -- each `IsAi` test in
     the body needs its `IsRemote` sibling checked in the decomp (PitchAnim's aim-point arm: `!IsRemote()`). sim's `aipose`
     staged run on a traced remote (`PLAT_POSE_TRACE=2 PLAT_POSE_IDS=<id>`, `SOCOM_AIPOSE_RECS`/`IDS`) finds the stage.
+  - (lane n27) **A target SEAL off screen is posed from the RAW keyframes**: UpdateLODFlags clears `m_interpolate_animations`
+    on a target not `Rendered(2)` (1.15 quaternions, 8.8 positions: a w of 32767/32768 in a pose line is the tell). So a SEAL
+    another side draws must be a world child here (`client::seals::place`) for the render to stamp. And **`Rendered(2)` is
+    the last TWO renders** (CCoreState::Tick: scheduler, zVid_Swap's frameNumber++, then RenderWorld -- a render stamps the
+    number the next tick reads). PLAT_RAND_TRACE=2's draw lines end in the value (`ra0 ra1 ra2 w<n> value`): read the LAST word.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
