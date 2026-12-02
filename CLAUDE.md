@@ -420,6 +420,13 @@ that cannot fail will lie).
     by tests/seal.rs): the viewer's stand-ins (the player's pose as its neck, weight 0) cost 4 of the 5 m_targetSum changes
     and 776 weapon-state ticks. Look for the held model before standing a value in. ctc1/ctc2's "contact at 915" was never
     the SEALs' contact: the remote is 255 units away there (the record's own `[ai] C` targets).
+  - (lane n26) **A camera that parts by a few ten-thousandths is a missing effect, not drift**: ctc2's 914 was MP2's camera
+    sway (camera_jiggle on `camera_effects`, named directly on MP maps -- a node ref with no parent: the database), and
+    the player's wall step reads the camera's CheckDIShoot aim. Check the record's `Ac` matrix row by row before suspecting
+    the walk.
+  - (lane n26) **IsRemote() arms**: a remote SEAL is not an AI, so it falls into the player's paths -- each `IsAi` test in
+    the body needs its `IsRemote` sibling checked in the decomp (PitchAnim's aim-point arm: `!IsRemote()`). sim's `aipose`
+    staged run on a traced remote (`PLAT_POSE_TRACE=2 PLAT_POSE_IDS=<id>`, `SOCOM_AIPOSE_RECS`/`IDS`) finds the stage.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
