@@ -24,8 +24,14 @@ fn main() {
         let zdb = files.disc.entries().iter().map(|e| e.path.clone()).find(|p| p.to_ascii_lowercase().ends_with(&z.to_ascii_lowercase())).expect("zdb");
         files.mount(Some(&zdb)).expect("mount");
     }
-    let b = files.open(&a[1]).expect("zar");
+    // (lane n26) a host file (a save unscrambled: the in-memory ZAR CSaveManager writes) where one is named
+    let b = if std::path::Path::new(&a[1]).is_file() { std::fs::read(&a[1]).expect("zar") } else { files.open(&a[1]).expect("zar") };
     let z = gamez::zar::Zar::open(&b, std::env::var("ZAR_FLAG").map(|v| v.parse().unwrap()).unwrap_or(0), 1).expect("zar");
-    let r = gamez::rdr::create(z.fetch(z.root.find(a[2].as_bytes()).expect("name")).unwrap()).unwrap();
+    // (lane n26) NAME may be a key path (a save's `CSaveModuleList/CMission/MissionData.rdr`)
+    let mut k = &z.root;
+    for part in a[2].split('/') {
+        k = k.find(part.as_bytes()).expect("name");
+    }
+    let r = gamez::rdr::create(z.fetch(k).unwrap()).unwrap();
     show(&r, 0);
 }
