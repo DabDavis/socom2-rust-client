@@ -955,9 +955,20 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
     // the generated datagrams against the record's of the same kinds, field and bytes
     let flat = |m: &BTreeMap<u32, Vec<Dgram>>| -> Vec<(u32, Dgram)> { m.iter().flat_map(|(f, v)| v.iter().map(move |d| (*f, d.clone()))).collect() };
     let (mine, port) = (h.lobby.clone(), flat(&want_all));
+    // (lane n32) and as netcmp holds them: the bytes the sender never wrote masked (a lobby datagram is unsealed:
+    // decoded with no key). The port's game info carries its heap past the string pool's NUL.
+    let masked = |d: &Dgram| {
+        let src = format!("{}.{}.{}.{}:{}", d.src[0], d.src[1], d.src[2], d.src[3], d.sport);
+        let mut s = net::rt::Session::new(net::crypt::KeyPair { modulus: [0; 64], private: [0; 64] });
+        s.decode(&src, &d.data).ok().map(|x| x.masked())
+    };
+    let alike = |x: &(u32, Dgram), y: &(u32, Dgram)| {
+        x == y || (x.0 == y.0 && Dgram { data: vec![], ..x.1.clone() } == Dgram { data: vec![], ..y.1.clone() } && masked(&x.1).is_some() && masked(&x.1) == masked(&y.1))
+    };
     let same = mine.iter().zip(&port).take_while(|(x, y)| x == y).count();
-    eprintln!("vlan_join: generated {} lobby datagrams, the record's {}: {same} equal (field, addresses, bytes) in order", mine.len(), port.len());
-    for (x, y) in mine.iter().zip(&port).skip(same).take(1) {
+    let alike_n = mine.iter().zip(&port).take_while(|(x, y)| alike(x, y)).count();
+    eprintln!("vlan_join: generated {} lobby datagrams, the record's {}: {same} equal (field, addresses, bytes) in order, {alike_n} with the never-written bytes masked", mine.len(), port.len());
+    for (x, y) in mine.iter().zip(&port).skip(alike_n).take(1) {
         eprintln!("  first differs: made {} {:?} {}, record {} {:?} {}", x.0, generated_kind(&x.1), hexs(&x.1.data), y.0, generated_kind(&y.1), hexs(&y.1.data));
     }
 }

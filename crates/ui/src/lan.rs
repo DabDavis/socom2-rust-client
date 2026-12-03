@@ -310,8 +310,9 @@ pub enum NetAnswer {
     /// (lane n8) The session master's Game Signal handed to `GameSignalPacketHandler`.
     GameSignal(net::app::GameSignal),
     /// (lane n8) A console's info request (`cbLANInfoRequest`: the asker's address word, the value):
-    /// the host answers with its game's info ([`LanSend::GameInfo`]).
-    InfoRequest(i32, i32),
+    /// the host answers with its game's info ([`LanSend::GameInfo`]). (lane n32) With the session's datagrams,
+    /// DME's valid clients then (`zNetGetValidGameClientCount`, GetGameInfo's `m_players`).
+    InfoRequest(i32, i32, Option<u32>),
     /// (lane n9) DME's connect callback (`zRemoteClientConnectsCallback`): the client and its word
     /// (`ClientConnectArgs::m_10`: a spectator's bit 0, a clan game's side bit 1, a LAN game's password hash).
     ClientConnects { client: u8, flags: i32 },
@@ -1030,13 +1031,15 @@ impl crate::fe::Scene {
 
 impl crate::fe::Scene {
     /// (lane n8) `cbLANInfoRequest` on the hosting console: `CZLANLobby::GetGameInfo` (the players, the
-    /// mission, the lock and the rules brought up to date over what CreateGame kept) sent back.
-    pub(crate) fn lan_info_request(&mut self, z: &Zanim, request: (i32, i32)) {
+    /// mission, the lock and the rules brought up to date over what CreateGame kept) sent back. The players are
+    /// DME's valid clients (`zNetGetValidGameClientCount`: a joiner connected counts before its persona exists --
+    /// lane n32, ctc4's 9242); without the session's datagrams, the personas.
+    pub(crate) fn lan_info_request(&mut self, z: &Zanim, request: (i32, i32), valid: Option<u32>) {
         let Some(h) = self.lan.host.clone() else { return };
         let valve = |n: &[u8]| z.valve_by_name(n).map(|i| z.valves[i].value as i32);
         let var = |n: &[u8]| self.uivars.string(n).map(<[u8]>::to_vec);
         let x = InfoIn {
-            players: self.lan.personas.list.len().max(1) as u16,
+            players: valid.map_or(self.lan.personas.list.len().max(1) as u16, |v| v as u16),
             major_state: self.lan.net_game.major_state,
             side: self.lan.personas.sides[2] as u8,
             missions: self.lan.mission_seq.map(|m| m.0).unwrap_or([0; 32]),

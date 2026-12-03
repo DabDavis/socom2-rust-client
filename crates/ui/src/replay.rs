@@ -440,7 +440,7 @@ fn net_answers(upto: &[Frame], next: Option<&Frame>, from_lines: bool) -> Vec<cr
         }).last();
         if let Some(h) = req {
             let b: Vec<u8> = (0..h.len() / 2).filter_map(|k| u8::from_str_radix(&h[2 * k..2 * k + 2], 16).ok()).collect();
-            out.push(crate::lan::NetAnswer::InfoRequest(i32::from_le_bytes(b[14..18].try_into().unwrap()), i32::from_le_bytes(b[18..22].try_into().unwrap())));
+            out.push(crate::lan::NetAnswer::InfoRequest(i32::from_le_bytes(b[14..18].try_into().unwrap()), i32::from_le_bytes(b[18..22].try_into().unwrap()), None));
         }
     }
     // (lane n8) the master's Game Signal at its handler ([net] F msg in Game Signal .. HEX: the packet as
@@ -488,7 +488,7 @@ fn feed_answers(feed: &mut net::recv::Feed, f: &Frame) -> Vec<crate::lan::NetAns
         for e in events {
             match e {
                 E::Msg(net::app::Msg::LanGameInfo(i)) => out.push(A::GameInfo(i)),
-                E::Msg(net::app::Msg::LanInfoRequest(q)) => out.push(A::InfoRequest(q.m_0, q.m_4)),
+                E::Msg(net::app::Msg::LanInfoRequest(q)) => out.push(A::InfoRequest(q.m_0, q.m_4, Some(feed.rx.valid_clients()))),
                 E::Msg(net::app::Msg::GameSignal(p)) => out.push(A::GameSignal(p)),
                 E::ClientConnects { client } => out.push(A::ClientConnects { client, flags: 0 }),
                 E::ClientJoins { client, valid } => out.push(A::ClientJoins { client, valid }),

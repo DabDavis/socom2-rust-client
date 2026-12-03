@@ -458,6 +458,11 @@ that cannot fail will lie).
     by the next frame); a spin frame through its last update. Numbering starts at field 1, the port's first. **A harness
     leaves at its record's last field** (`end_field`): with no port to quit, two leaders exchanged empty fields forever
     and took 7 GB each -- run Rust against Rust with `crates/viewer/tools/rr.sh` (3 GB caps, no swap).
+  - (lane n32) **A game info's players are DME's valid clients, not the personas** (`CZLANLobby::GetGameInfo`:
+    `zNetGetValidGameClientCount`, `Receiver::valid_clients`): a joiner counts from its connect, before its persona
+    object reaches the host (ctc4's 9242: 2, the personas 1). And **a port's game info carries its heap past the string
+    pool's NUL**: compare lobby datagrams masked (`net::rt::Datagram::masked`, netcmp's), never by bytes -- vlan_join's
+    "2 of 5 lobby datagrams equal" was 5 of 5 all along but for 9242's player count.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

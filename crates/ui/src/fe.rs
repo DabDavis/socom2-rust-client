@@ -1046,7 +1046,7 @@ impl Frontend {
                 crate::lan::NetAnswer::Time(t) => self.s.lan.net_time = t,
                 crate::lan::NetAnswer::GameInfo(i) => self.s.lan_game_info(&mut self.z, &i),
                 crate::lan::NetAnswer::GameSignal(p) => self.s.lan_game_signal(&mut self.z, &p),
-                crate::lan::NetAnswer::InfoRequest(a, b) => self.s.lan_info_request(&self.z, (a, b)),
+                crate::lan::NetAnswer::InfoRequest(a, b, valid) => self.s.lan_info_request(&self.z, (a, b), valid),
                 crate::lan::NetAnswer::ClientConnects { client, flags } => self.s.lan_client_connects(&mut self.z, client, flags),
                 crate::lan::NetAnswer::ClientJoins { client, valid } => self.s.lan_client_joins(&mut self.z, client, valid),
                 crate::lan::NetAnswer::Object { class, client, index, field, data } => self.s.lan_object(&mut self.z, class, client, index, field, &data),

@@ -6,6 +6,7 @@
 #
 #   SOCOM_ISO=<the disc> REC=<a LAN record pair: ctc4> OUT=<dir> [HREF=host.feed JREF=join.feed] sh crates/viewer/tools/rr.sh
 #
+# Build `-p viewer`, `-p ui --example vlan_join` and `-p net --example netcmp` first.
 # Records are game-derived: keep them (and OUT) out of the repository. Each viewer is capped at 3 GB without swap:
 # a harness that never stops exchanging grows without bound (lane n31's rr03 took 7 GB each before the end field).
 [ -n "$REC" ] && [ -n "$OUT" ] && [ -f "$SOCOM_ISO" ] || { echo "SOCOM_ISO (the disc), REC and OUT must be set"; exit 1; }
@@ -32,7 +33,8 @@ for s in host join; do
   grep -a '^\[net\] [0-9]* in ' "$REC/$i/run.log" > "$OUT/$s.rec.in"
   grep -a '^\[net\] [0-9]* in ' "$OUT/$s.in" > "$OUT/$s.live.in"
   cmp -s "$OUT/$s.rec.in" "$OUT/$s.live.in" && echo "$s: every datagram received identical to the record's ($(wc -l < "$OUT/$s.live.in"))" \
-    || echo "$s: received datagrams differ from the record's (net's netcmp names them)"
+    || { echo "$s: received datagrams differ from the record's in bytes; netcmp (the never-written bytes masked):"
+         "$(dirname "$bin")/examples/netcmp" "$OUT/$s.rec.in" "$OUT/$s.live.in" | head -4; }
   i=1
 done
 [ -n "$HREF" ] && cmp "$HREF" "$OUT/host.feed" && echo "host ticks identical to $HREF"

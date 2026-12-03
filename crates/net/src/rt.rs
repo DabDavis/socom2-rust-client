@@ -65,6 +65,36 @@ pub struct Datagram {
 }
 
 impl Datagram {
+    /// (lane n15's netcmp; a library function since lane n32) The datagram's fields as text, the bytes the sender
+    /// never writes masked: every `Pad`, and every `Str`'s bytes past its NUL (a `strcpy` into an unzeroed buffer).
+    /// Two datagrams equal by this are the same message; the masked bytes are the sending host's stack and heap.
+    pub fn masked(&self) -> String {
+        let d = self;
+        let s = format!("{:?}", (d.flags, d.shared, d.id, d.seq, &d.seal, &d.body));
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        loop {
+            let p = rest.find("Pad([");
+            let t = rest.find("Str([");
+            let Some(at) = [p, t].into_iter().flatten().min() else { break };
+            out.push_str(&rest[..at + 5]);
+            let end = at + 5 + rest[at + 5..].find("])").expect("a closed array");
+            let body = &rest[at + 5..end];
+            if Some(at) == t {
+                // the text up to its NUL kept
+                let bytes: Vec<&str> = body.split(", ").collect();
+                let n = bytes.iter().position(|b| *b == "0").unwrap_or(bytes.len());
+                out.push_str(&bytes[..n].join(", "));
+                out.push_str(if n < bytes.len() { ", 0, ..])" } else { "])" });
+            } else {
+                out.push_str("..])");
+            }
+            rest = &rest[end + 2..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// The bytes no named field covers or the sender never wrote (padding, uninitialised members).
     pub fn opaque(&self) -> usize {
         match &self.body {
