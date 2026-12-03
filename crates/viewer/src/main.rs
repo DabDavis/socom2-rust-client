@@ -1161,10 +1161,12 @@ impl Scene {
         // death and objectives' seq 3 in one frame, 1163; in the remote's tick the script saw it a frame late)
         if let Some(l) = self.lanr.as_mut().filter(|l| l.body.gone.is_none())
             && let Some(v) = l.vlan.as_mut()
-            && let (Some((obj, _)), _) = v(tick, true)
+            && let (Some((obj, _, fields)), _) = v(tick, true)
             && let Some(r) = l.body.remote.as_mut()
         {
-            let _ = r.field(-1, &obj);
+            for f in fields {
+                let _ = r.field(f, &obj);
+            }
         }
         self.lan_death();
         // (lane n35) a client's RemoteGameUpdateCallback on each game object received in the updates numbered through
@@ -1255,21 +1257,23 @@ impl Scene {
                         if let Some(cb) = self.combat.as_mut() {
                             cb.player_respawned();
                         }
-                        self.lan_respawn_remote(frame);
                         let master = self.net_game.as_ref().is_some_and(|g| g.master);
                         let (mut replay, mut start) = (None, None);
+                        // ReplayMission's major 5 goes out before CMPExitState's case 5 respawns anyone: its team valves
+                        // are the round's end (the dead SEAL's team 08 still 0), not the respawn's recount
+                        if master && let (Some(g), Some(mz)) = (self.net_game.as_ref(), self.mz.as_ref()) {
+                            let mut r = g.state(&mz.z);
+                            r.major = 5;
+                            replay = Some(r);
+                        }
+                        self.lan_respawn_remote(frame);
                         if let (Some(g), Some(mz)) = (self.net_game.as_mut(), self.mz.as_mut()) {
                             // a client's round stays over until its game object's major state leaves 4 (`client_take`)
                             if master {
                                 g.over_at = None;
-                            }
-                            g.delay = -1.0;
-                            if master {
-                                let mut r = g.state(&mz.z);
-                                r.major = 5;
-                                replay = Some(r);
                                 g.major = netgame::MAJOR_PLAY;
                             }
+                            g.delay = -1.0;
                             // OnMissionStart's outcome valves shut, func_002A6C50's mp_winner 64 and scores
                             for v in [&b"mission_complete"[..], b"mission_failure", b"mission_abort", b"mission_timeout", b"mp_game_over"] {
                                 netgame::set_valve(&mut mz.z, v, 0);
@@ -1372,7 +1376,9 @@ impl Scene {
                         *held = later;
                         blends = now.into_iter().flat_map(|(_, b)| b).filter(|m| m.m_0 == l.idx).collect();
                     }
-                    v(n, true).0.map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends, obj, now, draws, pose: None, lod: None })
+                    // (lane n35) the update's fields were applied where RemoteSealUpdateCallback runs (`lan_hits`, before
+                    // the frame's scripts): any left are a later state's
+                    v(n, true).0.map(|(obj, now, fields)| lanremote::RecObj { fields, blends, obj, now, draws, pose: None, lod: None })
                 }
                 None => l.objs.get_mut(k).and_then(|o| o.take()),
             };
@@ -4209,11 +4215,11 @@ fn main() {
                     got.get(k).cloned()
                 });
                 let a = vec!["vlan_join".to_string(), dir.clone(), format!("{rec}/run.log"), "dme".to_string()];
-                let (rtx, rrx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>, u32)>();
-                vlan_remote = Some(VlanRemote { rx: rrx, last: None, next: None, done: false, seen: false, closed: 0 });
+                let (rtx, rrx) = std::sync::mpsc::channel::<VlanState>();
+                vlan_remote = Some(VlanRemote { rx: rrx, last: None, next: None, fields: vec![], done: false, seen: false, closed: 0 });
                 // (lane n26) the remote SEAL's source by tick (`lanremote::Live`)
-                let sink: vlan_join::RemoteSink = Box::new(move |k: usize, obj: Option<Vec<u8>>, now: u32| {
-                    let _ = rtx.send((k, obj, now));
+                let sink: vlan_join::RemoteSink = Box::new(move |k: usize, obj: Option<Vec<u8>>, now: u32, fields: Vec<i32>| {
+                    let _ = rtx.send((k, obj, now, fields));
                 });
                 // (lane n29) the play's mp_winner as each frame starts (`vlan_join::GameSrc`: the new session master's game object)
                 let (gtx, grx) = std::sync::mpsc::channel::<(usize, vlan_join::GameState)>();
@@ -4305,7 +4311,8 @@ fn main() {
             // (lane n26) the remote SEAL's object by tick from the live harness (`lanremote::Live::vlan`)
             if let (Some(mut v), Some(l)) = (vlan_remote.take(), s.lanr.as_mut()) {
                 l.vlan = Some(Box::new(move |k, past| {
-                    let o = v.obj(k, past);
+                    // (lane n35) the fields go to the caller that applies them (`past`): the frame's start only asks if gone
+                    let o = v.obj(k, past).map(|(obj, now)| (obj, now, if past { std::mem::take(&mut v.fields) } else { vec![] }));
                     (o, v.gone())
                 }));
             }
@@ -6109,11 +6116,15 @@ fn mstart_offset(entries: &[sim::mstart::Entry], maps: &sim::aimap::AiMaps, lcg:
 }
 
 /// (lane n23) `--vlan`'s remote SEAL: the harness's receiving half's SealState by tick, the body PreTick eases toward it.
+type VlanState = (usize, Option<Vec<u8>>, u32, Vec<i32>);
+
 struct VlanRemote {
-    rx: std::sync::mpsc::Receiver<(usize, Option<Vec<u8>>, u32)>,
-    last: Option<(usize, Option<Vec<u8>>, u32)>,
+    rx: std::sync::mpsc::Receiver<VlanState>,
+    last: Option<VlanState>,
     /// (lane n28) a state already taken numbered past the frame asked
-    next: Option<(usize, Option<Vec<u8>>, u32)>,
+    next: Option<VlanState>,
+    /// (lane n35) the field ids the states taken carried, not yet handed out (`obj`'s caller applies them once)
+    fields: Vec<i32>,
     done: bool,
     /// (lane n29) a state with the remote SEAL taken: None after it is the object freed (its client left)
     seen: bool,
@@ -6143,7 +6154,9 @@ impl VlanRemote {
                     break;
                 }
                 self.seen |= n.1.is_some();
-                self.last = self.next.take();
+                let mut n = self.next.take().unwrap();
+                self.fields.append(&mut n.3);
+                self.last = Some(n);
                 continue;
             }
             if self.done {
@@ -6157,15 +6170,16 @@ impl VlanRemote {
                         break;
                     }
                 }
-                Ok(m) if m.0 <= k => {
+                Ok(mut m) if m.0 <= k => {
                     self.seen |= m.1.is_some();
+                    self.fields.append(&mut m.3);
                     self.last = Some(m);
                 }
                 Ok(m) => self.next = Some(m),
                 Err(_) => self.done = true,
             }
         }
-        let (_, obj, now) = self.last.as_ref()?;
+        let (_, obj, now, _) = self.last.as_ref()?;
         Some((obj.clone()?, *now))
     }
 

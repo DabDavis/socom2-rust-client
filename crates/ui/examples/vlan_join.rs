@@ -67,7 +67,11 @@ pub type SealSrc = Box<dyn FnMut(usize) -> Option<Vec<u8>> + Send>;
 /// numbered `k`; an update before the first tick 0 (called only once the remote SEAL exists). n23-n27 called it at the
 /// update's start numbered by tick: the reads of frame k's closing update with the net time before them -- the joiner's
 /// remote a tick ahead after every read.
-pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32) + Send>;
+///
+/// (lane n35) With the ids of the fields the updates since the last call carried for it (`Event::Update`'s, -1 its
+/// create): RemoteSealUpdateCallback applies only those -- every field each update re-killed a respawned SEAL from the
+/// dead health bytes the object still held.
+pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32, Vec<i32>) + Send>;
 
 /// (lane n29) The play's `mp_winner` valve by tick index, as the frame of that tick STARTS (blocking until given):
 /// CMission::Tick's UpdateLocalGame writes it into the session master's game object (`m_1e`) before the frame's
@@ -198,6 +202,8 @@ struct Live {
     /// them, this side's sends for the session's keys and its own client index.
     rx: net::recv::Feed,
     remote: Option<RemoteSink>,
+    /// (lane n35) the objects' field updates read since the last state handed (index, field id)
+    fields_in: Vec<(u16, i32)>,
     /// the receiving half's tally: datagrams in taken / not decoded, out taken / not decoded, the first failures,
     /// the sink's calls with and without the remote SEAL
     rx_tally: [usize; 6],
@@ -215,6 +221,7 @@ impl Live {
                     match e {
                         net::recv::Event::Msg(net::app::Msg::Hit(h)) => self.hits_in.push(h),
                         net::recv::Event::Msg(net::app::Msg::PushBlend(m)) => self.blends_in.push(m),
+                        net::recv::Event::Update { index, field, .. } => self.fields_in.push((index, field)),
                         _ => {}
                     }
                 }
@@ -230,9 +237,9 @@ impl Live {
 }
 
 /// (lane n23) The remote SealState (class 0, another client's) as the receiving half holds it.
-fn remote_seal(rx: &net::recv::Receiver) -> Option<Vec<u8>> {
+fn remote_seal(rx: &net::recv::Receiver) -> Option<(u16, Vec<u8>)> {
     let me = rx.my_client? as i32;
-    rx.objects.values().find(|o| o.class == 0 && o.owner != me).map(|o| o.data.clone())
+    rx.objects.iter().find(|(_, o)| o.class == 0 && o.owner != me).map(|(&i, o)| (i, o.data.clone()))
 }
 
 struct Harness {
@@ -425,7 +432,7 @@ impl Harness {
                         // -- before anything here waits on the play's tick k: its frame k waits on this close at its start
                         // (the Hits of every update numbered k taken then) and before its rounds land
                         if let (Some(Some(k)), Some(sink), true) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.remote.as_mut(), l.hit_src.is_some()) {
-                            sink(k + 1, None, u32::MAX);
+                            sink(k + 1, None, u32::MAX, vec![]);
                         }
                         // (lane n35) inside a pause between rounds: the play's Pause after the tick before it (asked once)
                         let phase = l.phases.front().copied().unwrap_or(0);
@@ -517,7 +524,8 @@ impl Harness {
                                 if let Some(bs) = l.blend_sink.as_mut() {
                                     bs(front.map_or(0, |k| k + 1), std::mem::take(&mut l.blends_in));
                                 }
-                                sink(front.map_or(0, |k| k + 1), o, l.rx.rx.now);
+                                let fields = std::mem::take(&mut l.fields_in).into_iter().filter(|(i, _)| o.as_ref().is_some_and(|(at, _)| at == i)).map(|(_, f)| f).collect();
+                                sink(front.map_or(0, |k| k + 1), o.map(|(_, d)| d), l.rx.rx.now, fields);
                             }
                         }
                     }
@@ -947,7 +955,7 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         // closes the connection: NetClientLeaves there)
         let mut rx = net::recv::Feed::new(key.clone().expect("the software key"));
         rx.leaves = ui::netclock::silence(&log, key.as_ref()).map(|s| s.leaves()).unwrap_or_default();
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_sink, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, blends_in: vec![], blend_sink, phases, pause_src, pause: None, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_sink, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, blends_in: vec![], blend_sink, phases, pause_src, pause: None, game_obj: None, takeover: None, rx, remote, fields_in: vec![], rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
     // (lane n31) the record's last field (its run's `[pad] quit`): a leader leaves there, as the port's run did -- with no

@@ -146,7 +146,7 @@ pub(crate) struct Live {
     /// (lane n29) the frame the record's object is gone at (`record_objects`: its client left, the object freed)
     pub gone: Option<usize>,
     /// (lane n29) by tick: the object and net time, and whether it is gone (the harness's receiving half freed it)
-    pub vlan: Option<Box<dyn FnMut(usize, bool) -> (Option<(Vec<u8>, u32)>, bool)>>,
+    pub vlan: Option<Box<dyn FnMut(usize, bool) -> (Option<(Vec<u8>, u32, Vec<i32>)>, bool)>>,
     pub idx: u16,
     pub pid: u32,
     pub off: Vec<f32>,
