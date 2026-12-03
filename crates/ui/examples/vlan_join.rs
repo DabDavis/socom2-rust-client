@@ -174,7 +174,8 @@ struct Harness {
     /// comparison; the front end's likewise.
     sread_at: usize,
     reads: [Vec<(u32, usize)>; 4],
-    /// The next field to receive; the field received whose answer is held until the frame ran.
+    /// The next field to move (`lead_one`: this side's list out, then the peer's in); `held` the field whose list
+    /// goes out next.
     next: u32,
     held: Option<u32>,
     sent_upto: u32,
@@ -235,7 +236,12 @@ impl Harness {
     }
 
     fn recv_one(&mut self) {
-        match self.peer.recv().expect("the port's list") {
+        // (lane n31) a peer that quit: the end of the stream, or (a leader writes first) the connection reset
+        let got = match self.peer.recv() {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe) => None,
+            r => r.expect("the port's list"),
+        };
+        match got {
             None => self.port_done = true,
             Some((field, ds)) => {
                 for d in &ds {
@@ -441,12 +447,28 @@ impl Harness {
     /// Exchange every field through `upto`, the last one's answer held.
     fn exchange_to(&mut self, upto: u32) {
         while !self.port_done && self.next <= upto {
-            self.send_held();
-            if self.port_done {
-                break;
-            }
-            self.recv_one();
+            self.lead_one();
         }
+    }
+
+    /// (lane n31) One field as the port moves it: an answer still held first, then this field's list out, then the
+    /// peer's for the same field in.
+    fn lead_one(&mut self) {
+        self.send_held();
+        if self.port_done {
+            return;
+        }
+        let f = self.next;
+        self.held = Some(f);
+        self.send_held();
+        if self.port_done {
+            return;
+        }
+        self.recv_one();
+        if !self.port_done && self.held != Some(f) {
+            panic!("vlan_join: the peer is at field {:?}, this side at {f}", self.held);
+        }
+        self.held = None;
     }
 
     fn make(&mut self, field: u32, data: Vec<u8>, dst: [u8; 4], what: &str) {
@@ -478,7 +500,14 @@ impl ui::replay::Live for Harness {
         let b = frames[i].field;
         let mine: Vec<u32> = self.ups.iter().copied().filter(|u| (a..b).contains(u)).collect();
         let upto = mine.last().map_or(a + 1, |x| (*x).max(a + 1));
-        self.exchange_to(upto);
+        // (lane n31) the frame that starts at `a` reads the arrivals through `a`; its sends reach the wire at `a + 1`,
+        // exchanged by the next frame. A frame that spins fields inside one call (DME's blocking connect) reads each
+        // spin update's arrivals: every field through the last is exchanged now, each list out before the peer's in, as
+        // the port moves them (a field's list never waits on that field's arrivals; the menus send nothing inside a
+        // spin). `upto` becomes what is received so far: a later arrival is owed to the next frame, never "never came".
+        let spin = !mine.is_empty() && upto > a + 1;
+        self.exchange_to(if spin { upto } else { a });
+        let upto = self.next.saturating_sub(1).min(upto);
         let mut f = frames[i].clone();
         self.frame_field = f.field;
         let mut reads = vec![];
@@ -750,6 +779,14 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
+    // (lane n31) the record's last field (its run's `[pad] quit`): a leader leaves there, as the port's run did -- with no
+    // port on the other side nothing else ends the exchange (two leaders went on past field 100,000,000)
+    let end_field: u32 = log
+        .lines()
+        .filter_map(|l| l.strip_prefix("[clock] ").or_else(|| l.strip_prefix("[net] ")))
+        .filter_map(|l| l.split(' ').next()?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(u32::MAX);
     let me = if host { [10, 0, 0, 1] } else { [10, 0, 0, 2] };
     let pool: VecDeque<Vec<u8>> = want
         .values()
@@ -786,7 +823,7 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         lobby: vec![],
         live: BTreeMap::new(),
         queue: VecDeque::new(),
-        next: 0,
+        next: 1,
         held: None,
         sent_upto: 0,
         port_done: false,
@@ -831,12 +868,15 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
     eprintln!("vlan_join: the front end {} of {} frames held, refused {:?}", r.frames_same, r.frames, r.refused);
     h.own_until = frames.last().map_or(0, |f| f.field);
     // past the front end's record: the record's datagrams (and anything made but not yet sent)
+    // (lane n31) to the record's last field, then leave as the record's run did
     loop {
-        h.send_held();
-        if h.port_done {
+        if h.next > end_field {
+            eprintln!("vlan_join: the record's run ends at field {end_field}: this side leaves the virtual LAN");
+            let _ = h.peer.sock.shutdown(std::net::Shutdown::Both);
+            h.port_done = true;
             break;
         }
-        h.recv_one();
+        h.lead_one();
         if h.port_done {
             break;
         }

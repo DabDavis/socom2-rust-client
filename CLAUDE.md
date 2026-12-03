@@ -452,6 +452,12 @@ that cannot fail will lie).
     (the host's 11396/11397 DIVERGED of n23-n29). Set `Player::node_m` from the spawn; the next PrePostTick clears it.
     And **a live run that dies without a word may be the DISK**: jvn8's log stopped at 16,384 bytes with /home at 100%
     (`df -h /home` first; every live run's port log is ~800 MB).
+  - (lane n31) **vlan_join moves a field as the port does: its list out, then the peer's in** (`Harness::lead_one`;
+    platform/net.c's `lan_exchange`). Answering instead (read F, run the frame, send F) deadlocks two harnesses at their
+    first field. A frame exchanges through its START field before it runs (its sends reach the wire at start + 1, taken
+    by the next frame); a spin frame through its last update. Numbering starts at field 1, the port's first. **A harness
+    leaves at its record's last field** (`end_field`): with no port to quit, two leaders exchanged empty fields forever
+    and took 7 GB each -- run Rust against Rust with `crates/viewer/tools/rr.sh` (3 GB caps, no swap).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
