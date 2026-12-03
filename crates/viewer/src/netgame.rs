@@ -41,7 +41,7 @@ pub fn valve(z: &ui::exec::Zanim, name: &[u8]) -> Option<u16> {
     z.valves.iter().find(|v| v.name == name).map(|v| v.value)
 }
 
-fn set_valve(z: &mut ui::exec::Zanim, name: &[u8], value: i32) {
+pub fn set_valve(z: &mut ui::exec::Zanim, name: &[u8], value: i32) {
     let v = z.valve_create(name, 2);
     z.set_valve(v, value);
 }
@@ -92,6 +92,7 @@ impl NetGame {
             round_count: self.round_count,
             winner: valve(z, b"mp_winner").unwrap_or(0) as u8,
             scores: self.scores,
+            launch: false,
         }
     }
 
@@ -113,6 +114,10 @@ impl NetGame {
             if state != self.major {
                 eprintln!("[n35] frame {k}: the game object's major state {} -> {state} (MPMajorGameState)", self.major);
                 self.major = state;
+                // (lane n35) the master's ReplayMission (5) or the next round (3): this side's round no longer over
+                if state != MAJOR_ROUNDOVER && state != MAJOR_GAMEOVER {
+                    self.over_at = None;
+                }
             }
             set_valve(z, b"aiteam_00", (f >> 17 & 0xf) as i32);
             set_valve(z, b"aiteam_08", (f >> 21 & 0xf) as i32);

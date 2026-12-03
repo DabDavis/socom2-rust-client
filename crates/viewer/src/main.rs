@@ -166,6 +166,8 @@ struct Scene {
     lan_client: bool,
     /// (lane n35) the LAN round's CZNetGame (`netgame`), and on a client the game objects the harness received by frame
     net_game: Option<netgame::NetGame>,
+    /// (lane n35) the player as made at the round's start and the spawn's matrix: what RemoteRespawn makes again
+    respawn_c: Option<(sim::play::Created, Option<[f32; 16]>)>,
     lan_game: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
     /// (lane loop2) CCoreState::Tick's `hide`: the camera's entity (the player) taken out of RenderWorld while the
     /// camera is in first person (`m_camera_mode == 3`) -- the world child to hide, set by each play frame.
@@ -345,6 +347,7 @@ impl Scene {
             lanr: None,
             lan_hits: None,
             lan_blends: None,
+            respawn_c: None,
             lan_valves: vec![],
             lan_client: false,
             net_game: None,
@@ -725,6 +728,7 @@ impl Scene {
             }
             _ => None,
         };
+        self.respawn_c = Some((c.clone(), spawn_m));
         let mut p = play::Play::created(setup, c, child, vu0, cam)?;
         if spawn_m.is_some() {
             p.player.node_m = spawn_m;
@@ -1229,6 +1233,100 @@ impl Scene {
                 "[n29] frame {k}: the team valves after the Destroy: {}",
                 m.z.valves.iter().filter(|v| v.name.starts_with(b"aiteam") && v.value != 0).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" ")
             );
+        }
+    }
+
+    /// (lane n35) After a frame: the round over in it (OnMissionComplete's CMPExitState pushed: `NetGame::over_at`), the
+    /// pause between rounds, which the play's ticks never see -- the master's ReplayMission (`MPMajorGameState(5)`), then
+    /// CMPExitState::Tick's case 5: every SEAL's RemoteRespawn(false), OnMissionStart (func_002A6C50: mp_winner 64, the
+    /// launch time, the major state 3 on the master). The harness is handed both game objects and the respawned SEAL's
+    /// (`vlan_join::Pause`), numbered by the frame's last tick; every other frame hands None.
+    /// Not modelled: the scripts' restart (the mission's anim sets' UnInit and Start), the stats kept, the pickups, the HUD.
+    fn round_pause(&mut self, p: &mut play::Play) {
+        let k = p.ticks.saturating_sub(1) as usize;
+        let frame = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let ended = self.net_game.as_ref().is_some_and(|g| g.over_at == Some(frame) && g.major == netgame::MAJOR_ROUNDOVER);
+        let mut pause = None;
+        if ended {
+            match self.respawn_c.clone() {
+                Some((c, m)) => match p.respawn(c, m) {
+                    Ok(()) => {
+                        eprintln!("[n35] frame {frame}: RemoteRespawn(false): the player made again at {:?} (tick {k})", p.player.pos);
+                        if let Some(cb) = self.combat.as_mut() {
+                            cb.player_respawned();
+                        }
+                        self.lan_respawn_remote(frame);
+                        let master = self.net_game.as_ref().is_some_and(|g| g.master);
+                        let (mut replay, mut start) = (None, None);
+                        if let (Some(g), Some(mz)) = (self.net_game.as_mut(), self.mz.as_mut()) {
+                            // a client's round stays over until its game object's major state leaves 4 (`client_take`)
+                            if master {
+                                g.over_at = None;
+                            }
+                            g.delay = -1.0;
+                            if master {
+                                let mut r = g.state(&mz.z);
+                                r.major = 5;
+                                replay = Some(r);
+                                g.major = netgame::MAJOR_PLAY;
+                            }
+                            // OnMissionStart's outcome valves shut, func_002A6C50's mp_winner 64 and scores
+                            for v in [&b"mission_complete"[..], b"mission_failure", b"mission_abort", b"mission_timeout", b"mp_game_over"] {
+                                netgame::set_valve(&mut mz.z, v, 0);
+                            }
+                            netgame::set_valve(&mut mz.z, b"mp_winner", 64);
+                            if master {
+                                let mut st = g.state(&mz.z);
+                                st.launch = true;
+                                start = Some(st);
+                            }
+                        }
+                        pause = Some(vlan_join::Pause { replay, start, seal: Some(p.respawn_obj()) });
+                    }
+                    Err(e) => eprintln!("[n35] frame {frame}: the respawn refused: {e}"),
+                },
+                None => eprintln!("[n35] frame {frame}: the round ended, no start to respawn the player from"),
+            }
+        }
+        if let Some(tx) = play::VLAN_PAUSE.get() {
+            let _ = tx.lock().unwrap().send((k, pause));
+        }
+    }
+
+    /// (lane n35) RemoteRespawn(false) on the LAN round's remote SEAL (`lan::seal::Remote::respawn`: ReCreate from its
+    /// object, `func_002B8100`'s spawn for its client -- kind 0: not a respawning game type --, the controller's kept
+    /// place), then the player and it counted again (RefreshTeamValves). Two consoles: the remote's client is the one
+    /// this side (PADREC_SPAWN's) is not.
+    fn lan_respawn_remote(&mut self, frame: usize) {
+        let my_team = self.collide.lan.as_ref().map(|s| s.my_team);
+        let mut its_team = None;
+        if let Some(l) = self.lanr.as_mut()
+            && l.body.gone.is_none()
+            && let (Some(r), Some(data), Some(w)) = (l.body.remote.as_mut(), l.body.last_obj.clone(), self.world.as_ref())
+        {
+            let db = self.hud.db.clone().unwrap_or_default();
+            let its = self.collide.lan.as_ref().map(|s| s.its_team);
+            let mine = std::env::var("PADREC_SPAWN").ok().and_then(|v| v.split_once(',').and_then(|(_, c)| c.parse::<u32>().ok())).unwrap_or(0);
+            let res = sim::aimap::AiMaps::load(&mut self.files, &db, &self.ovl.zsealetc).map_err(|e| e.to_string()).and_then(|maps| {
+                // RemoteRespawn(false)'s kind: func_002C30B0 ? 2 : 0 -- func_002C30B0 has no source in the decomp; on ckl1 the
+                // SEALs' side (TEAM_SEALS 0x80000100, the joiner) spawns at kind 2 and the terrorists' (the host) at 0:
+                // read here as the SEALs' bit, a prediction one record's two sides agree with
+                let kind = if its.is_some_and(|t| t & 0x8000_0000 != 0) { 2 } else { 0 };
+                let m = lan::seal::spawn_matrix(&maps, kind, 1 - mine.min(1)).ok_or("no such spore")?;
+                r.respawn(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &data, &m).map_err(|e| e.to_string())?;
+                Ok(m)
+            });
+            match res {
+                Ok(m) => {
+                    l.died = None;
+                    its_team = self.collide.lan.as_ref().map(|s| s.its_team);
+                    eprintln!("[n35] frame {frame}: the remote SEAL {} respawned at {:?}", l.idx, [m[12], m[13], m[14]]);
+                }
+                Err(e) => eprintln!("[n35] frame {frame}: the remote SEAL's respawn refused: {e}"),
+            }
+        }
+        if let (Some(m), Some(t)) = (self.mz.as_mut(), my_team) {
+            m.lan_respawn(t, its_team);
         }
     }
 
@@ -4135,6 +4233,24 @@ fn main() {
                     }
                     won.get(k).copied()
                 });
+                // (lane n35) the play's pause between rounds by its tick (`vlan_join::PauseSrc`)
+                let (ptx, prx) = std::sync::mpsc::channel::<(usize, Option<vlan_join::Pause>)>();
+                let _ = play::VLAN_PAUSE.set(std::sync::Mutex::new(ptx));
+                let mut pauses: std::collections::BTreeMap<usize, Option<vlan_join::Pause>> = Default::default();
+                let mut pause_upto: Option<usize> = None;
+                let mut pause_over = false;
+                let pause_src: vlan_join::PauseSrc = Box::new(move |k: usize| {
+                    while !pause_over && pause_upto.is_none_or(|u| u < k) {
+                        match prx.recv() {
+                            Ok((t, x)) if t != usize::MAX => {
+                                pause_upto = Some(pause_upto.map_or(t, |u| u.max(t)));
+                                pauses.insert(t, x);
+                            }
+                            _ => pause_over = true,
+                        }
+                    }
+                    pauses.get(&k).cloned().flatten()
+                });
                 // (lane n35) the game object the harness received, by the frame that reads it (`vlan_join::GameSink`)
                 let (otx, orx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
                 s.lan_game = Some(orx);
@@ -4184,7 +4300,7 @@ fn main() {
                     Some(now.into_iter().flat_map(|(_, h)| h).collect())
                 });
                 eprintln!("[vlan] the live harness on {dir} (the record {rec}), its play feed this process's player, the remote SEAL the network's");
-                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game), Some(hit_src), Some(hit_sink), Some(game_sink), Some(blend_sink)))
+                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game), Some(hit_src), Some(hit_sink), Some(game_sink), Some(blend_sink), Some(pause_src)))
             });
             // (lane n26) the remote SEAL's object by tick from the live harness (`lanremote::Live::vlan`)
             if let (Some(mut v), Some(l)) = (vlan_remote.take(), s.lanr.as_mut()) {
@@ -4753,6 +4869,9 @@ fn main() {
                         }
                     }
                 }
+                // (lane n35) the pause between rounds after the frame the round ended in (CMPExitState: no tick runs it), after
+                // the frame's comparisons with the record
+                s.round_pause(&mut p);
                 // (lane pplayer11) EndMission: as the full pad's
                 if let Some(e) = p.exit.take() {
                     eprintln!("[play] EndMission at frame {k}: the exit screen");
@@ -4857,6 +4976,9 @@ fn main() {
                 }
                 if let Some(tx) = play::VLAN_GAME.get() {
                     let _ = tx.lock().unwrap().send((usize::MAX, Default::default()));
+                }
+                if let Some(tx) = play::VLAN_PAUSE.get() {
+                    let _ = tx.lock().unwrap().send((usize::MAX, None));
                 }
                 if let Some(l) = s.lanr.as_mut() {
                     l.vlan = None;

@@ -4061,6 +4061,17 @@ impl crate::mzanim::Mission {
         }
     }
 
+    /// (lane n35) CMPExitState's RemoteRespawn on every SEAL (a LAN round's restart): the player alive again (ReCreate; its
+    /// alive valve is the census's, none for the player), the remote SEAL counted again (`remote`), RefreshTeamValves.
+    pub fn lan_respawn(&mut self, player_team: u32, remote: Option<u32>) {
+        if let Some(f) = self.free.as_mut() {
+            for s in f.seals.iter_mut().filter(|s| s.player) {
+                s.alive = true;
+            }
+        }
+        self.set_lan_teams(player_team, remote);
+    }
+
     /// (lane combat2) a draw from the mission's one stream (`rand()`, continued from the start): the death anim's pick.
     pub fn draw(&mut self) -> i32 {
         self.ps.rand.next()

@@ -181,6 +181,8 @@ pub(crate) struct Body {
     /// (lane n29) the frame its object was found gone at (NetClientLeaves -> RemoteSealDeletionCallback): the body is
     /// ticked no more. CZSealBody::Destroy on it is step 3's: until then it stands as its last tick left it.
     pub gone: Option<usize>,
+    /// (lane n35) the object as the last frame took it (RemoteRespawn's ReCreate makes the SEAL over from it)
+    pub last_obj: Option<Vec<u8>>,
 }
 
 impl Body {
@@ -204,6 +206,7 @@ impl Body {
         if self.refused.is_some() {
             return;
         }
+        self.last_obj = Some(o.obj.clone());
         let r = (|| -> Result<(), String> {
             if self.remote.is_none() {
                 self.remote = Some(lan::seal::Remote::make(files, ovl, assets, world, db, index, &o.obj).map_err(|e| format!("CreateRemoteSeal: {e}"))?);

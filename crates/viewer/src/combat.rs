@@ -786,6 +786,26 @@ impl Combat {
 
     /// (lane n33) The player's health as UpdateLocalSeal sends it (`m_ffc`, `m_1014`), its last killer and its death's
     /// weapon (255 and -1 until killed); None: no player victim.
+    /// (lane n35) RemoteRespawn's ReCreate on the player: full health (each part's value its maximum, `m_health` 1, alive),
+    /// no death, no killer, no death camera.
+    pub fn player_respawned(&mut self) {
+        if let Some(mut h) = self.player_health() {
+            h.ffc = h.max;
+            h.health = 1.0;
+            h.alive = true;
+            self.set_player_health(h);
+        }
+        self.player_dead = false;
+        self.player_death = None;
+        self.player_flinches.clear();
+        self.fell_kind = None;
+        self.killer = None;
+        self.killer_idx = None;
+        self.dc_follow = None;
+        self.death_cam = None;
+        self.net_killer = None;
+    }
+
     pub fn player_net(&self) -> Option<([f32; 6], [f32; 6], u32, i32)> {
         let h = self.player_health()?;
         Some(match self.net_killer {

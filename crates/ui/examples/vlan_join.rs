@@ -90,14 +90,38 @@ pub struct GameState {
     pub round_count: u8,
     pub winner: u8,
     pub scores: [u8; 2],
+    /// (lane n35) `m_launch_time` set (func_002A6C50: `zNetGetTime()`): the object's `m_10` (field 3) the harness's DME
+    /// net time at that update
+    pub launch: bool,
 }
 
+/// (lane n35) What the play's round end leaves for the updates inside the pause between two rounds (CMPExitState's
+/// frames, played by no tick here): the game object after the master's ReplayMission (`MPMajorGameState(5)`, then
+/// UpdateLocalGame) and after CMPExitState::Tick's OnMissionStart (func_002A6C50's UpdateLocalGame), and the SEAL
+/// RemoteRespawn made (UpdateLocalSeal's object). When inside the pause each applies is the record's (its
+/// `ReplayMission` / `state major 5` line, then its first `[sim] Wk` line -- ResetAmmo's): the countdown's frames ride the
+/// port's wall-clock dT, as the play's frames take the record's.
+#[derive(Clone, Debug, Default)]
+pub struct Pause {
+    pub replay: Option<GameState>,
+    pub start: Option<GameState>,
+    pub seal: Option<Vec<u8>>,
+}
+
+/// (lane n35) The play's [`Pause`] after tick k (blocking until the play has ticked k): None when no round ended there.
+pub type PauseSrc = Box<dyn FnMut(usize) -> Option<Pause> + Send>;
+
 impl GameState {
-    /// The object's fields as (id, bytes), its flags word `flags` (the object's) with the round's bits laid in.
-    pub fn fields(&self, flags: u32) -> Vec<(u8, Vec<u8>)> {
+    /// The object's fields as (id, bytes), its flags word `flags` (the object's) with the round's bits laid in; `now` DME's
+    /// net time (the launch's, when [`GameState::launch`]).
+    pub fn fields(&self, flags: u32, now: u32) -> Vec<(u8, Vec<u8>)> {
         let mut f = flags & !(3 << 1) & !(0xf << 3) & !(0xf << 17) & !(0xf << 21);
         f |= (self.start as u32 & 3) << 1 | (self.major as u32 & 0xf) << 3 | (self.teams[0] as u32 & 0xf) << 17 | (self.teams[1] as u32 & 0xf) << 21;
-        vec![(4, f.to_le_bytes().to_vec()), (7, vec![self.round_count]), (9, vec![self.winner]), (10, vec![self.scores[0]]), (11, vec![self.scores[1]])]
+        let mut v = vec![(4, f.to_le_bytes().to_vec()), (7, vec![self.round_count]), (9, vec![self.winner]), (10, vec![self.scores[0]]), (11, vec![self.scores[1]])];
+        if self.launch {
+            v.push((3, now.to_le_bytes().to_vec()));
+        }
+        v
     }
 }
 
@@ -144,6 +168,11 @@ struct Live {
     /// (lane n21) The play's own SEAL: its SealState object as each update finds it (one entry a `time net`, in order;
     /// `None` before the SEAL is up), laid over the object (`Sender::set_field`) at the update's first event.
     seal: Option<VecDeque<Option<usize>>>,
+    /// (lane n35) each update's place in a pause between rounds (0 none, 1 after the master's ReplayMission, 2 after the
+    /// respawn), popped with `seal`; the play's [`Pause`] and where it comes from
+    phases: VecDeque<u8>,
+    pause_src: Option<PauseSrc>,
+    pause: Option<(usize, Option<Pause>)>,
     /// (lane n23) The feed's source: the object for an entry of `seal` (a tick of the SEAL, or an update of the record's
     /// trace) -- a file read whole, or the SEAL ticked in this process (`run`'s stream: blocks until that tick is made).
     seal_src: Option<SealSrc>,
@@ -398,8 +427,22 @@ impl Harness {
                         if let (Some(Some(k)), Some(sink), true) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.remote.as_mut(), l.hit_src.is_some()) {
                             sink(k + 1, None, u32::MAX);
                         }
+                        // (lane n35) inside a pause between rounds: the play's Pause after the tick before it (asked once)
+                        let phase = l.phases.front().copied().unwrap_or(0);
+                        let mut pause = None;
+                        if let (Some(Some(k)), true) = (l.seal.as_ref().and_then(|q| q.front().copied()), phase > 0) {
+                            if l.pause.as_ref().is_none_or(|(at, _)| *at != k) {
+                                let p = l.pause_src.as_mut().and_then(|src| src(k));
+                                if p.is_none() {
+                                    eprintln!("vlan_join: field {}: the record pauses between rounds after tick {k}, the play's round did not end there", ev.field());
+                                }
+                                l.pause = Some((k, p));
+                            }
+                            pause = l.pause.as_ref().and_then(|(_, p)| p.clone());
+                        }
+                        let respawned = pause.as_ref().filter(|_| phase == 2).and_then(|p| p.seal.clone());
                         if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.seal_src.as_mut())
-                            && let Some(obj) = src(k)
+                            && let Some(obj) = respawned.or_else(|| src(k))
                         {
                             for f in lan::local::COMPUTED {
                                 l.sender.set_field(0, f.id, &obj[f.offset..f.offset + f.size]);
@@ -410,14 +453,18 @@ impl Harness {
                         // update: the record's sends before it kept in its copy)
                         if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.game_src.as_mut())
                             && (l.game_obj.is_some() || l.host)
-                            && let Some(g) = src(k)
+                            && let Some(g) = match (phase, pause.as_ref()) {
+                                (1, Some(p)) if p.replay.is_some() => p.replay,
+                                (2, Some(p)) if p.start.is_some() => p.start,
+                                _ => src(k),
+                            }
                         {
                             if l.game_obj.is_some() {
                                 l.sender.set_field(4, 9, &[g.winner]);
                             } else {
                                 l.sender.own_also(4);
                                 let flags = l.sender.own_field(4, 4).map_or(0, |b| u32::from_le_bytes(b[..4].try_into().unwrap()));
-                                for (id, b) in g.fields(flags) {
+                                for (id, b) in g.fields(flags, l.rx.rx.now) {
                                     l.sender.set_field(4, id, &b);
                                 }
                             }
@@ -477,6 +524,7 @@ impl Harness {
                     if matches!(ev, net::record::Event::TimeNet { .. }) {
                         if let Some(q) = l.seal.as_mut() {
                             q.pop_front();
+                            l.phases.pop_front();
                         }
                         l.seal_applied = false;
                     }
@@ -789,12 +837,12 @@ fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
 }
 
 fn main() {
-    run(std::env::args().collect(), None, None, None, None, None, None, None);
+    run(std::env::args().collect(), None, None, None, None, None, None, None, None);
 }
 
 /// (lane n23) The harness: `a` its arguments (`DIR RECORD [lobby|dme] [CENSUS]`), `stream` the play's own SEAL ticked by
 /// the caller (the object after each tick, by tick index; blocking until made) -- else VLAN_SEAL's.
-pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>, hit_src: Option<HitSrc>, hit_sink: Option<HitSink>, game_sink: Option<GameSink>, blend_sink: Option<BlendSink>) {
+pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>, hit_src: Option<HitSrc>, hit_sink: Option<HitSink>, game_sink: Option<GameSink>, blend_sink: Option<BlendSink>, pause_src: Option<PauseSrc>) {
     let (dir, rec) = (&a[1], &a[2]);
     let dme = a.get(3).is_some_and(|m| m == "dme");
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
@@ -846,18 +894,29 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         // came last before it; `trace` the record's own object at each update
         let how = std::env::var("VLAN_SEAL").ok();
         let mut seal_src: Option<SealSrc> = None;
+        let mut phases = VecDeque::new();
         let seal = (stream.is_some() || how.is_some()).then(|| {
             let mut feed = lan::local::TraceFeed::new(log.contains("\n[sim] Wf "));
             let mut ticks = 0usize;
+            let mut phase = 0u8;
             let mut q = VecDeque::new();
             let mut traced: Vec<Option<Vec<u8>>> = vec![];
             let trace = stream.is_none() && how.as_deref() == Some("trace");
             for line in log.lines() {
                 if line.starts_with("[sim] b pos ") {
                     ticks += 1;
+                    phase = 0;
+                }
+                // (lane n35) the pause between rounds: the master's ReplayMission, or the client's major state 5 received;
+                // then CMPExitState::Tick's respawn (ResetAmmo's first `Wk` line)
+                if line.contains(" UI ReplayMission(") || (line.starts_with("[net] ") && line.contains(" state major 5 ")) {
+                    phase = phase.max(1);
+                } else if phase == 1 && line.starts_with("[sim] Wk ") {
+                    phase = 2;
                 }
                 feed.line(line);
                 if matches!(net::record::event(line), Some(net::record::Event::TimeNet { .. })) {
+                    phases.push_back(phase);
                     if trace {
                         q.push_back(Some(traced.len()));
                         traced.push(feed.ready().then(|| feed.obj.clone()));
@@ -888,7 +947,7 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         // closes the connection: NetClientLeaves there)
         let mut rx = net::recv::Feed::new(key.clone().expect("the software key"));
         rx.leaves = ui::netclock::silence(&log, key.as_ref()).map(|s| s.leaves()).unwrap_or_default();
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_sink, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, blends_in: vec![], blend_sink, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_sink, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, blends_in: vec![], blend_sink, phases, pause_src, pause: None, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
     // (lane n31) the record's last field (its run's `[pad] quit`): a leader leaves there, as the port's run did -- with no

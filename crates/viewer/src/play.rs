@@ -43,6 +43,10 @@ pub static VLAN_FEED: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Send
 pub static VLAN_HITS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, Vec<Vec<u8>>)>>> = std::sync::OnceLock::new();
 pub static VLAN_GAME: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, crate::vlan_join::GameState)>>> = std::sync::OnceLock::new();
 
+/// (lane n35) `--vlan`: after each frame, the play's pause between rounds numbered by its last tick (`vlan_join::PauseSrc`:
+/// Some only after the frame its round ended)
+pub static VLAN_PAUSE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, Option<crate::vlan_join::Pause>)>>> = std::sync::OnceLock::new();
+
 pub static PADREC_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 pub struct Play {
@@ -304,6 +308,66 @@ impl Play {
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
+    }
+
+    /// (lane n35) CMPExitState::Tick's `RemoteRespawn(false)` on the player (OVL2 0x598B90, between two rounds): ReCreate
+    /// with the stats kept (not modelled: fields 4-9), the place `func_002B8100`'s for the respawn's kind (`c.place` and
+    /// `c.quat`, the spawn's matrix `node_m` left on the node as the teleport leaves it -- lane n30), then the controller's
+    /// OnMissionStart. The run's state that belongs to the old body goes with it: the network's health, the shots, the
+    /// last shot's direction, the death's view, the parked ticks. The camera, the pause menu and the tick count stay.
+    pub fn respawn(&mut self, c: sim::play::Created, node_m: Option<[f32; 16]>) -> Result<(), String> {
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut player = Player::created(&st, c)?;
+        drop(st);
+        drop(cx);
+        // ReCreate leaves the body as the creation's first tick finds it; the LOD flags are UpdateLODFlags' (its
+        // first tick already done on this console)
+        player.first_tick_done();
+        player.node_m = node_m;
+        // ReCreate is the destructor then the constructor on the same memory: the quadrant hold's words the constructor
+        // never writes (m_f60..m_f6c) stay as the old body left them (lan::seal::Remote::respawn's lane n6 note); the
+        // mission's rand stream is the run's
+        let old = &self.player.body;
+        (player.body.f60, player.body.f64, player.body.f68, player.body.f6c) = (old.f60, old.f64, old.f68, old.f6c);
+        player.rand = self.player.rand;
+        player.stream = self.player.stream.take();
+        self.player = player;
+        self.net_health = None;
+        self.shots_at_b = 0;
+        self.fire_y = 0.0;
+        self.dead_view = None;
+        self.parked = None;
+        self.parked_pre = None;
+        self.foot = [None, None];
+        Ok(())
+    }
+
+    /// (lane n35) The SealState object UpdateLocalSeal writes for the player as [`Play::respawn`] left it (no tick yet:
+    /// the place as made, the throttles 0, the matrix's heading).
+    pub fn respawn_obj(&self) -> Vec<u8> {
+        let p = &self.player;
+        let mut l = lan::local::Local { pos: p.pos, quat: p.quat.0, node_z_held: p.node_m.map(|m| [m[8], m[9], m[10]]), ..Default::default() };
+        l.desired_state = p.body.desired_state;
+        l.desired_stance = p.body.desired_stance;
+        l.weapon_state = p.weapon_state().unwrap_or(0) as u8;
+        l.aim_goal_y = p.aim.goal[1];
+        (l.health, l.health_max, l.last_killer, l.death_kind) = ([1.0; 6], [1.0; 6], 255, -1);
+        let k = &p.body.kit;
+        let items: Vec<lan::local::KitItem> = (0..k.weapons.len())
+            .map(|i| lan::local::KitItem {
+                id: k.weapons[i].map_or(-1, |w| w.id as i32),
+                fire_mode: k.fire_modes.get(i).copied().unwrap_or(0),
+                reloads: k.reloads.get(i).copied().unwrap_or([0; 10]),
+            })
+            .collect();
+        if let Some((item, mode)) = lan::local::kit_current(&items, k.selected) {
+            l.cur_item = item;
+            l.fire_mode = mode;
+        }
+        let mut obj = vec![0u8; 0x90];
+        l.write(&mut obj);
+        obj
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
