@@ -116,6 +116,10 @@ pub type HitSrc = Box<dyn FnMut(usize) -> Option<Vec<Vec<u8>>> + Send>;
 /// that update (the frame whose tick sees them) -- sent before that call.
 pub type HitSink = Box<dyn FnMut(usize, Vec<net::app::Hit>) + Send>;
 
+/// (lane n35) The Push Blends the receiving half took in an update (`PushBlendPacketHandler`'s input: the other side's SEAL's
+/// damage and death anims, WeaponHitAnim's message), numbered as [`HitSink`]'s -- the frame whose tick sees them.
+pub type BlendSink = Box<dyn FnMut(usize, Vec<net::app::PushBlend>) + Send>;
+
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -156,6 +160,9 @@ struct Live {
     hits_in: Vec<net::app::Hit>,
     hit_sink: Option<HitSink>,
     hits_handed: usize,
+    /// (lane n35) the Push Blends taken in since the last `time net`, and where they go
+    blends_in: Vec<net::app::PushBlend>,
+    blend_sink: Option<BlendSink>,
     game_obj: Option<u16>,
     takeover: Option<Vec<u8>>,
     /// (lane n23) The receiving half (`net::recv::Feed`'s session and DME object table): the port's datagrams as RT reads
@@ -176,8 +183,10 @@ impl Live {
             Ok(g) => {
                 self.rx_tally[0] += 1;
                 for e in self.rx.rx.datagram(d.peer(), &g) {
-                    if let net::recv::Event::Msg(net::app::Msg::Hit(h)) = e {
-                        self.hits_in.push(h);
+                    match e {
+                        net::recv::Event::Msg(net::app::Msg::Hit(h)) => self.hits_in.push(h),
+                        net::recv::Event::Msg(net::app::Msg::PushBlend(m)) => self.blends_in.push(m),
+                        _ => {}
                     }
                 }
             }
@@ -457,6 +466,9 @@ impl Harness {
                                     let hits = std::mem::take(&mut l.hits_in);
                                     l.hits_handed += hits.len();
                                     hs(front.map_or(0, |k| k + 1), hits);
+                                }
+                                if let Some(bs) = l.blend_sink.as_mut() {
+                                    bs(front.map_or(0, |k| k + 1), std::mem::take(&mut l.blends_in));
                                 }
                                 sink(front.map_or(0, |k| k + 1), o, l.rx.rx.now);
                             }
@@ -777,12 +789,12 @@ fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
 }
 
 fn main() {
-    run(std::env::args().collect(), None, None, None, None, None, None);
+    run(std::env::args().collect(), None, None, None, None, None, None, None);
 }
 
 /// (lane n23) The harness: `a` its arguments (`DIR RECORD [lobby|dme] [CENSUS]`), `stream` the play's own SEAL ticked by
 /// the caller (the object after each tick, by tick index; blocking until made) -- else VLAN_SEAL's.
-pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>, hit_src: Option<HitSrc>, hit_sink: Option<HitSink>, game_sink: Option<GameSink>) {
+pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>, hit_src: Option<HitSrc>, hit_sink: Option<HitSink>, game_sink: Option<GameSink>, blend_sink: Option<BlendSink>) {
     let (dir, rec) = (&a[1], &a[2]);
     let dme = a.get(3).is_some_and(|m| m == "dme");
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
@@ -876,7 +888,7 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         // closes the connection: NetClientLeaves there)
         let mut rx = net::recv::Feed::new(key.clone().expect("the software key"));
         rx.leaves = ui::netclock::silence(&log, key.as_ref()).map(|s| s.leaves()).unwrap_or_default();
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_sink, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_sink, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, blends_in: vec![], blend_sink, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
     // (lane n31) the record's last field (its run's `[pad] quit`): a leader leaves there, as the port's run did -- with no

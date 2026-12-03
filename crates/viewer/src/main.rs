@@ -207,6 +207,9 @@ struct Scene {
     /// (lane n33) the Hits the live harness's receiving half handed HitPacketHandler, by the frame that sees them
     /// (`vlan_join::HitSink`), and those numbered past the frame taken so far
     lan_hits: Option<(std::sync::mpsc::Receiver<(usize, Vec<net::app::Hit>)>, Vec<(usize, Vec<net::app::Hit>)>)>,
+    /// (lane n35) the Push Blends the live harness's receiving half took in (`vlan_join::BlendSink`), numbered as the Hits,
+    /// and those numbered past the state the remote's frame took so far
+    lan_blends: Option<(std::sync::mpsc::Receiver<(usize, Vec<net::app::PushBlend>)>, Vec<(usize, Vec<net::app::PushBlend>)>)>,
     /// (lane ai18) each placed AI's SEAL_AI_PARAMS trigger by name (`sim::mstart::made` over its making's draws)
     ai_trig: std::collections::HashMap<Vec<u8>, Result<sim::airand::Trigger, String>>,
     /// (lane aifirst) each placed SEAL's TeleportTo quaternion (LoadVehicle's GetDirQuat: the turn, then turned half
@@ -341,6 +344,7 @@ impl Scene {
             tlive: None,
             lanr: None,
             lan_hits: None,
+            lan_blends: None,
             lan_valves: vec![],
             lan_client: false,
             net_game: None,
@@ -1208,6 +1212,16 @@ impl Scene {
             s.destroyed = true;
             s.my_team
         });
+        // (lane n35) a client whose master left is the session master now (zDoClientLeavesCallback, in the update that
+        // freed the object -- before this frame's Destroy): its RefreshTeamValves counts again. Two consoles: the one
+        // left is the master (ctc4/1's 16856: Master { client: 1 }); with more, the record's Master event would decide
+        if let Some(g) = self.net_game.as_mut().filter(|g| !g.master) {
+            g.master = true;
+            if let Some(m) = self.mz.as_mut() {
+                m.set_lan_master();
+            }
+            eprintln!("[n35] frame {k}: the master left -- this side the session master (RefreshTeamValves counts again)");
+        }
         // Destroy's theMission.RefreshTeamValves(): its team mask 0 -- counted on none
         if let (Some(m), Some(t)) = (self.mz.as_mut(), my_team) {
             m.set_lan_teams(t, None);
@@ -1250,7 +1264,17 @@ impl Scene {
                 // (lane n28) its PickVariant draws the record's for the frame, as the player's are live (`rec_draws`)
                 Some(v) => {
                     let draws = l.objs.get(k).and_then(|o| o.as_ref()).map(|o| o.draws.clone()).unwrap_or_default();
-                    v(p.ticks.saturating_sub(1) as usize, true).0.map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws, pose: None, lod: None })
+                    let n = p.ticks.saturating_sub(1) as usize;
+                    // (lane n35) the Push Blends of the updates through this state: PushBlendPacketHandler on the other
+                    // side's SEAL (its flinch, WeaponHitAnim's message), as the record's path takes them
+                    let mut blends = vec![];
+                    if let Some((rx, held)) = self.lan_blends.as_mut() {
+                        held.extend(rx.try_iter());
+                        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(held).into_iter().partition(|(t, _)| *t <= n);
+                        *held = later;
+                        blends = now.into_iter().flat_map(|(_, b)| b).filter(|m| m.m_0 == l.idx).collect();
+                    }
+                    v(n, true).0.map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends, obj, now, draws, pose: None, lod: None })
                 }
                 None => l.objs.get_mut(k).and_then(|o| o.take()),
             };
@@ -4125,6 +4149,14 @@ fn main() {
                         let _ = itx.send((k, h));
                     }
                 });
+                // (lane n35) the other side's Push Blends by the frame that sees them (`vlan_join::BlendSink`)
+                let (btx, brx) = std::sync::mpsc::channel::<(usize, Vec<net::app::PushBlend>)>();
+                s.lan_blends = Some((brx, vec![]));
+                let blend_sink: vlan_join::BlendSink = Box::new(move |k: usize, b: Vec<net::app::PushBlend>| {
+                    if !b.is_empty() {
+                        let _ = btx.send((k, b));
+                    }
+                });
                 // (lane n33) the play's Hits by tick (`vlan_join::HitSrc`): every frame's, up to the tick asked for
                 let (htx, hrx) = std::sync::mpsc::channel::<(usize, Vec<Vec<u8>>)>();
                 let _ = play::VLAN_HITS.set(std::sync::Mutex::new(htx));
@@ -4152,7 +4184,7 @@ fn main() {
                     Some(now.into_iter().flat_map(|(_, h)| h).collect())
                 });
                 eprintln!("[vlan] the live harness on {dir} (the record {rec}), its play feed this process's player, the remote SEAL the network's");
-                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game), Some(hit_src), Some(hit_sink), Some(game_sink)))
+                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game), Some(hit_src), Some(hit_sink), Some(game_sink), Some(blend_sink)))
             });
             // (lane n26) the remote SEAL's object by tick from the live harness (`lanremote::Live::vlan`)
             if let (Some(mut v), Some(l)) = (vlan_remote.take(), s.lanr.as_mut()) {

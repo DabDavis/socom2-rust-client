@@ -4035,6 +4035,14 @@ impl crate::mzanim::Mission {
         }
     }
 
+    /// (lane n35) This side the session master after all (zDoClientLeavesCallback: the master left, this client the new
+    /// one): RefreshTeamValves counts again.
+    pub fn set_lan_master(&mut self) {
+        if let Some(f) = self.free.as_mut() {
+            f.lan_client = false;
+        }
+    }
+
     /// (lane n29) A LAN round's teams as RefreshTeamValves reads them: the player's SEAL on its persona's team
     /// (`player_team`: CZNetPersona's first word -- not the campaign mask the census loads), the remote SEAL another live
     /// entity on its own (`remote`: CreateRemoteSeal's Create ends in RefreshTeamValves; None once CZSealBody::Destroy
