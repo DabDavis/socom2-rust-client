@@ -150,6 +150,8 @@ pub(crate) struct Live {
     pub idx: u16,
     pub pid: u32,
     pub off: Vec<f32>,
+    /// (lane n33) the frame its health bytes killed it (SetHealth's OnDeath: RefreshTeamValves counts it no more)
+    pub died: Option<usize>,
 }
 
 /// The remote SEAL's body in the viewer.

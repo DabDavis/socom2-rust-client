@@ -463,6 +463,18 @@ that cannot fail will lie).
     object reaches the host (ctc4's 9242: 2, the personas 1). And **a port's game info carries its heap past the string
     pool's NUL**: compare lobby datagrams masked (`net::rt::Datagram::masked`, netcmp's), never by bytes -- vlan_join's
     "2 of 5 lobby datagrams equal" was 5 of 5 all along but for 9242's player count.
+  - (lane n33) **Hits are the shooter's; a round goes THROUGH a SEAL** (HandleImpact's person material keeps the range):
+    each part a round meets is an impact, and only HandleDamage's `m_lastprojectile` (set by a head or body location)
+    and the parts with no location (`lscap`, the hands) stop a second report -- the projectile's first-hit bit is cleared
+    only by func_005A5A80, not by a part with no location (rk round 1: `lscap` first, `spinehi`'s Hit with the bit set).
+    **Every play source the harness waits on must stay ended once ended** (their senders are statics, never dropped:
+    a second wait after the end marker hangs both sides -- rk03), **a refused play under `--vlan` must stop its frames**
+    (rk01 hung an hour), and **the harness closes a number before it waits on that tick** (the sink's `now` u32::MAX):
+    a frame cannot know an update numbered k is the last one otherwise (rk04 took Hit 2 a frame late, run to run).
+    **No wait on the harness once the remote SEAL is gone**: no state or close comes after the one that freed it
+    (rrg: the joiner hung at the host's leave, frame 3638, until rr.sh's hour).
+    **rr.sh seeds each viewer from its record** (`SOCOM_SEED`, as recsuite.py): the wall clock's seed moved the shots'
+    PerturbAimVector draws and the death anim's pick between runs.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

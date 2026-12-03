@@ -198,6 +198,9 @@ struct Scene {
     tlive: Option<tlist::Live>,
     /// (lane n26) a LAN round's remote SEAL (`--pad-rec` with PADREC_REMOTE)
     lanr: Option<lanremote::Live>,
+    /// (lane n33) the Hits the live harness's receiving half handed HitPacketHandler, by the frame that sees them
+    /// (`vlan_join::HitSink`), and those numbered past the frame taken so far
+    lan_hits: Option<(std::sync::mpsc::Receiver<(usize, Vec<net::app::Hit>)>, Vec<(usize, Vec<net::app::Hit>)>)>,
     /// (lane ai18) each placed AI's SEAL_AI_PARAMS trigger by name (`sim::mstart::made` over its making's draws)
     ai_trig: std::collections::HashMap<Vec<u8>, Result<sim::airand::Trigger, String>>,
     /// (lane aifirst) each placed SEAL's TeleportTo quaternion (LoadVehicle's GetDirQuat: the turn, then turned half
@@ -331,6 +334,7 @@ impl Scene {
             collide: Default::default(),
             tlive: None,
             lanr: None,
+            lan_hits: None,
             lan_valves: vec![],
             ai_trig: Default::default(),
             census_quat: Default::default(),
@@ -1119,6 +1123,34 @@ impl Scene {
     /// before (its client left: NetClientLeaves) -> RemoteSealDeletionCallback -> CZSealBody::Destroy -- dead, team 0, id
     /// invalid, state 8, ticked no more -- before the frame's target lists and sensing read it (ctc4/1: 16856's update,
     /// frame 3638).
+    /// (lane n33) Frame `tick`'s start (after `lan_gone`): the Hits HitPacketHandler took in the updates before it (every
+    /// update numbered `tick`: waited for), on this console's player (`Combat::net_hit`) -- only in play
+    /// (major state 3; the abort valve is not modelled: 0); the player's health then as UpdateLocalSeal sends it.
+    fn lan_hits(&mut self, p: &mut play::Play, tick: usize) {
+        // every update numbered `tick` done: the harness's close of the states below tick + 1 (sent before it waits on
+        // this frame's tick), so every Hit numbered `tick` has been handed (sent before its update's state). Not once the
+        // remote SEAL is gone: its client left, no Hit comes after the state that freed it, and the harness sends no
+        // more states or closes for it (rrg: the joiner waited at frame 3638, the host's leave, until rr.sh's timeout)
+        if let Some(v) = self.lanr.as_mut().filter(|l| l.body.gone.is_none()).and_then(|l| l.vlan.as_mut()) {
+            let _ = v(tick, true);
+        }
+        let Some((rx, held)) = self.lan_hits.as_mut() else { return };
+        held.extend(rx.try_iter());
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(held).into_iter().partition(|(t, _)| *t <= tick);
+        *held = later;
+        let me = self.lanr.as_ref().map(|l| l.pid as u16);
+        // the --play round is in play from its first frame (major state 3: the records' play starts there)
+        let major = 3;
+        if let (Some(cb), Some(mz), Some(me)) = (self.combat.as_mut(), self.mz.as_mut(), me) {
+            for h in now.into_iter().flat_map(|(_, h)| h) {
+                if lan::hit::handled(0, major) {
+                    cb.net_hit(&h, me, mz);
+                }
+            }
+            p.net_health = cb.player_net();
+        }
+    }
+
     fn lan_gone(&mut self, k: usize, tick: usize) {
         let Some(l) = self.lanr.as_mut() else { return };
         if l.body.remote.is_none() || l.body.gone.is_some() {
@@ -1174,7 +1206,24 @@ impl Scene {
                 let me = p.player.collide_other(false);
                 l.body.tick(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &o, dt, Some((l.pid, local_pos, me.state, me.weight)));
             }
+            // (lane n33) its health bytes killed it (func_005A5790's UpdateHealth -> SetHealth's OnDeath): the mission's
+            // RefreshTeamValves counts it no more (its team mask cleared, as Destroy's)
+            if l.died.is_none() && l.body.gone.is_none() && l.body.remote.as_ref().is_some_and(|r| !r.health.alive) {
+                let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                l.died = Some(k);
+                let my_team = self.collide.lan.as_ref().map(|s| s.my_team);
+                if let (Some(m), Some(t)) = (self.mz.as_mut(), my_team) {
+                    m.set_lan_teams(t, None);
+                }
+                eprintln!(
+                    "[n33] frame {k}: the remote SEAL {} died (its health bytes); the team valves: {}",
+                    l.idx,
+                    self.mz.as_ref().map_or(String::new(), |m| m.z.valves.iter().filter(|v| v.name.starts_with(b"aiteam") && v.value != 0).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" "))
+                );
+            }
             p.cast_chars = l.body.node(self.collide.person).into_iter().collect();
+            // (lane n33) and a round's target: func_005A5A80's online arm reports a hit on it (the Hit message)
+            p.cast_remote = (!p.cast_chars.is_empty()).then(|| l.body.remote.as_ref().map(|r| (l.idx, l.pid as u16, r.player.pos, r.health.alive))).flatten();
             // (lane n27) its body in the world, posed from its parts: the render stamps it (Rendered(2))
             if let (Some(r), Some(ch), Some(w)) = (l.body.remote.as_ref().filter(|_| l.body.refused.is_none()), self.chars.as_mut(), self.world.as_mut()) {
                 if l.body.child.is_none() {
@@ -1671,6 +1720,13 @@ impl Scene {
         // casts its reticle (CAppCamera's CheckDIShoot meets its body)
         self.lan_frame(p, local_pos, dt);
         self.combat_land(p);
+        // (lane n33) the Hits this frame's rounds reported on the remote SEAL: to the live harness (sent in the update
+        // after the frame's last tick), else dropped
+        let hits = self.combat.as_mut().map(|c| std::mem::take(&mut c.net_hits)).unwrap_or_default();
+        if let Some(tx) = play::VLAN_HITS.get() {
+            let bytes = hits.iter().map(|h| { let mut b = vec![]; net::wire::Wire::put(h, &mut b); b }).collect();
+            let _ = tx.lock().unwrap().send((p.ticks.saturating_sub(1) as usize, bytes));
+        }
         self.death_cam_step(p, dt);
         // (lane pworld9) the frame's last camera tick, deferred past the walk (`Play::defer_camera`)
         {
@@ -3927,7 +3983,7 @@ fn main() {
                     let (objs, gone) = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx, &callers);
                     eprintln!("[n25] the remote SEAL {idx}'s object on {} of {} frames of the record", objs.iter().filter(|o| o.is_some()).count(), objs.len());
                     let pid = std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-                    s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, gone, vlan: None, idx, pid, off: vec![] });
+                    s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, gone, vlan: None, idx, pid, off: vec![], died: None });
                 }
                 match r {
                     Ok((my_team, its_team)) => {
@@ -3956,8 +4012,13 @@ fn main() {
                 let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
                 let _ = play::VLAN_FEED.set(std::sync::Mutex::new(tx));
                 let mut got: Vec<Vec<u8>> = vec![];
+                // (lane n33) once over, over: the sender (a static) is never dropped, so a second wait would never end
+                let mut over = false;
                 let src: vlan_join::SealSrc = Box::new(move |k: usize| {
                     while got.len() <= k {
+                        if over {
+                            return None;
+                        }
                         match rx.recv() {
                             Ok((t, obj)) if t != usize::MAX => {
                                 if t == got.len() {
@@ -3965,14 +4026,17 @@ fn main() {
                                 }
                             }
                             // the player's ticks over (the end marker) or the sender gone: none past them
-                            _ => return None,
+                            _ => {
+                                over = true;
+                                return None;
+                            }
                         }
                     }
                     got.get(k).cloned()
                 });
                 let a = vec!["vlan_join".to_string(), dir.clone(), format!("{rec}/run.log"), "dme".to_string()];
                 let (rtx, rrx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>, u32)>();
-                vlan_remote = Some(VlanRemote { rx: rrx, last: None, next: None, done: false, seen: false });
+                vlan_remote = Some(VlanRemote { rx: rrx, last: None, next: None, done: false, seen: false, closed: 0 });
                 // (lane n26) the remote SEAL's source by tick (`lanremote::Live`)
                 let sink: vlan_join::RemoteSink = Box::new(move |k: usize, obj: Option<Vec<u8>>, now: u32| {
                     let _ = rtx.send((k, obj, now));
@@ -3981,18 +4045,56 @@ fn main() {
                 let (gtx, grx) = std::sync::mpsc::channel::<(usize, u8)>();
                 let _ = play::VLAN_GAME.set(std::sync::Mutex::new(gtx));
                 let mut won: Vec<u8> = vec![];
+                let mut game_over = false;
                 let game: vlan_join::GameSrc = Box::new(move |k: usize| {
                     while won.len() <= k {
+                        if game_over {
+                            return None;
+                        }
                         match grx.recv() {
+                            Ok((usize::MAX, _)) | Err(_) => game_over = true,
                             Ok((t, w)) if t == won.len() => won.push(w),
                             Ok(_) => {}
-                            Err(_) => return None,
                         }
                     }
                     won.get(k).copied()
                 });
+                // (lane n33) the port's Hits by the frame that sees them (`vlan_join::HitSink`)
+                let (itx, irx) = std::sync::mpsc::channel::<(usize, Vec<net::app::Hit>)>();
+                s.lan_hits = Some((irx, vec![]));
+                let hit_sink: vlan_join::HitSink = Box::new(move |k: usize, h: Vec<net::app::Hit>| {
+                    if !h.is_empty() {
+                        let _ = itx.send((k, h));
+                    }
+                });
+                // (lane n33) the play's Hits by tick (`vlan_join::HitSrc`): every frame's, up to the tick asked for
+                let (htx, hrx) = std::sync::mpsc::channel::<(usize, Vec<Vec<u8>>)>();
+                let _ = play::VLAN_HITS.set(std::sync::Mutex::new(htx));
+                let mut hits_upto: Option<usize> = None;
+                let mut hits_held: Vec<(usize, Vec<Vec<u8>>)> = vec![];
+                let mut hits_over = false;
+                let hit_src: vlan_join::HitSrc = Box::new(move |k: usize| {
+                    while hits_upto.is_none_or(|u| u < k) {
+                        if hits_over {
+                            return None;
+                        }
+                        match hrx.recv() {
+                            Ok((t, h)) if t != usize::MAX => {
+                                hits_upto = Some(hits_upto.map_or(t, |u| u.max(t)));
+                                hits_held.push((t, h));
+                            }
+                            _ => {
+                                hits_over = true;
+                                return None;
+                            }
+                        }
+                    }
+                    let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut hits_held).into_iter().partition(|(t, _)| *t <= k);
+                    hits_held = later;
+                    Some(now.into_iter().flat_map(|(_, h)| h).collect())
+                });
                 eprintln!("[vlan] the live harness on {dir} (the record {rec}), its play feed this process's player, the remote SEAL the network's");
-                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game)))
+                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game), Some(hit_src), Some(hit_sink)))
             });
             // (lane n26) the remote SEAL's object by tick from the live harness (`lanremote::Live::vlan`)
             if let (Some(mut v), Some(l)) = (vlan_remote.take(), s.lanr.as_mut()) {
@@ -4020,6 +4122,12 @@ fn main() {
                 eprintln!("[padrec] {} frames, zVid.frameNumber {} at the first; {} hits in the record", r.frames.len(), r.frame0, r.hits.len());
             }
             for k in 0..n {
+                // (lane n33) a refused play under the live harness ends here: its ticks stop, and the next frame would
+                // wait on the harness for a state that needs them (rk01 hung an hour after the host's refusal)
+                if vlan.is_some() && p.refused.is_some() {
+                    eprintln!("[vlan] the play refused at frame {k}: its ticks over");
+                    break;
+                }
                 let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
                 if skip_cam {
                     cam_frames = if s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) { cam_frames + 1 } else { 0 };
@@ -4341,6 +4449,8 @@ fn main() {
                     // the record's S line before it is made or once refused (said there)
                     // (lane n29) its object freed by the update before this frame: destroyed before the frame reads it
                     s.lan_gone(k as usize, p.ticks as usize);
+                    let t = p.ticks as usize;
+                    s.lan_hits(&mut p, t);
                     // (lane n29) the live harness's game object: mp_winner as this frame begins (CMission::Tick's
                     // UpdateLocalGame runs before the frame's objectives)
                     if let Some(tx) = play::VLAN_GAME.get() {
@@ -4625,6 +4735,12 @@ fn main() {
             if let Some(h) = vlan {
                 if let Some(tx) = play::VLAN_FEED.get() {
                     let _ = tx.lock().unwrap().send((usize::MAX, vec![]));
+                }
+                if let Some(tx) = play::VLAN_HITS.get() {
+                    let _ = tx.lock().unwrap().send((usize::MAX, vec![]));
+                }
+                if let Some(tx) = play::VLAN_GAME.get() {
+                    let _ = tx.lock().unwrap().send((usize::MAX, 0));
                 }
                 if let Some(l) = s.lanr.as_mut() {
                     l.vlan = None;
@@ -5763,6 +5879,8 @@ struct VlanRemote {
     done: bool,
     /// (lane n29) a state with the remote SEAL taken: None after it is the object freed (its client left)
     seen: bool,
+    /// (lane n33) the harness's close: no state numbered below it comes any more
+    closed: usize,
 }
 
 impl VlanRemote {
@@ -5779,6 +5897,9 @@ impl VlanRemote {
             if !past && self.last.as_ref().is_some_and(|m| m.0 == k) {
                 break;
             }
+            if self.closed > k && self.next.is_none() {
+                break;
+            }
             if let Some(n) = &self.next {
                 if n.0 > k {
                     break;
@@ -5791,6 +5912,13 @@ impl VlanRemote {
                 break;
             }
             match self.rx.recv() {
+                // (lane n33) the harness closed the states numbered below m.0 (`vlan_join::HitSrc`): not a state
+                Ok(m) if m.2 == u32::MAX && m.1.is_none() => {
+                    if m.0 > k {
+                        self.closed = self.closed.max(m.0);
+                        break;
+                    }
+                }
                 Ok(m) if m.0 <= k => {
                     self.seen |= m.1.is_some();
                     self.last = Some(m);

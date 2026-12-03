@@ -38,6 +38,9 @@ const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim:
 pub static VLAN_FEED: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, Vec<u8>)>>> = std::sync::OnceLock::new();
 
 /// (lane n29) `--vlan`: the play's mp_winner as each frame starts, by tick index (the harness's `GameSrc`).
+/// (lane n33) The live harness's Hits (`vlan_join::HitSrc`): each frame's reported Hits (8 bytes each) by its last
+/// tick's index, sent after the frame's rounds land (every frame, none or some); `usize::MAX` the end.
+pub static VLAN_HITS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, Vec<Vec<u8>>)>>> = std::sync::OnceLock::new();
 pub static VLAN_GAME: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, u8)>>> = std::sync::OnceLock::new();
 
 pub static PADREC_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -52,6 +55,12 @@ pub struct Play {
     /// (lane n26) the characters the camera's CheckDIShoot ray meets besides the world (a LAN round's remote SEAL's body
     /// as its tick left it this frame: `lanremote`)
     pub cast_chars: Vec<gamez::node::Node>,
+    /// (lane n33) the remote SEAL among the rounds' targets (`combat::Combat::cast`): its id (the SealState object's),
+    /// the local SEAL's id (the shooter's), its place (`m_posW`, GetDamage's), whether it lives -- None: no remote SEAL
+    pub cast_remote: Option<(u16, u16, [f32; 3], bool)>,
+    /// (lane n33) the player's health as the network's Hits left it (`Combat::player_net`: `m_ffc`, `m_1014`, the last
+    /// killer, the death's weapon) for UpdateLocalSeal's fields; None: full, no killer
+    pub net_health: Option<([f32; 6], [f32; 6], u32, i32)>,
     pub setup: Setup,
     pub player: Player,
     /// The SEAL's world child.
@@ -274,7 +283,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -288,7 +297,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -615,10 +624,7 @@ impl Play {
         l.weapon_state = p.weapon_state().unwrap_or(0) as u8;
         l.aim_goal_y = p.aim.goal[1];
         l.fire_count = (p.body.kit.shots % 201) as u8;
-        l.health = [1.0; 6];
-        l.health_max = [1.0; 6];
-        l.last_killer = 255;
-        l.death_kind = -1;
+        (l.health, l.health_max, l.last_killer, l.death_kind) = self.net_health.unwrap_or(([1.0; 6], [1.0; 6], 255, -1));
         let k = &p.body.kit;
         let items: Vec<lan::local::KitItem> = (0..k.weapons.len())
             .map(|i| lan::local::KitItem {

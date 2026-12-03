@@ -74,6 +74,17 @@ pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32) + Send>;
 /// objectives run, so the update after tick k carries the value frame k began with.
 pub type GameSrc = Box<dyn FnMut(usize) -> Option<u8> + Send>;
 
+/// (lane n33) (With a [`HitSrc`] the [`RemoteSink`] is also called with `now` u32::MAX and no object, numbered k + 1,
+/// at the start of the update after tick k: no more states numbered k come -- not a state.)
+/// (lane n33) The play's Hit messages by tick index: those its rounds reported in the frames up to and including that
+/// tick's (ReportWeaponHitDamage -> SendHitMessage, each the 8 bytes), not given before -- blocking until the frame is
+/// done; None once the play's ticks are over. Queued in the update after the tick, in place of the record's.
+pub type HitSrc = Box<dyn FnMut(usize) -> Option<Vec<Vec<u8>>> + Send>;
+
+/// (lane n33) The Hits the receiving half handed HitPacketHandler in an update, numbered as [`RemoteSink`]'s call of
+/// that update (the frame whose tick sees them) -- sent before that call.
+pub type HitSink = Box<dyn FnMut(usize, Vec<net::app::Hit>) + Send>;
+
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -105,6 +116,13 @@ struct Live {
     /// (lane n29) The play's `mp_winner` by tick ([`GameSrc`]); the session master's game object once this side became
     /// master (its index), and the bytes it is made from (pending until the update that closed the connection is done)
     game_src: Option<GameSrc>,
+    /// (lane n33) the play's Hits ([`HitSrc`]): the record's own `msg out Hit` lines dropped when given
+    hit_src: Option<HitSrc>,
+    hits_sent: usize,
+    /// (lane n33) the Hits taken in since the last `time net`, and where they go
+    hits_in: Vec<net::app::Hit>,
+    hit_sink: Option<HitSink>,
+    hits_handed: usize,
     game_obj: Option<u16>,
     takeover: Option<Vec<u8>>,
     /// (lane n23) The receiving half (`net::recv::Feed`'s session and DME object table): the port's datagrams as RT reads
@@ -124,7 +142,11 @@ impl Live {
         match self.rx.session.decode(d.peer(), &d.bytes) {
             Ok(g) => {
                 self.rx_tally[0] += 1;
-                self.rx.rx.datagram(d.peer(), &g);
+                for e in self.rx.rx.datagram(d.peer(), &g) {
+                    if let net::recv::Event::Msg(net::app::Msg::Hit(h)) = e {
+                        self.hits_in.push(h);
+                    }
+                }
             }
             Err(e) => {
                 self.rx_tally[1] += 1;
@@ -325,6 +347,12 @@ impl Harness {
                     // (lane n21) UpdateLocalSeal's object, before the update's DME pass reads it
                     let upd = matches!(ev, net::record::Event::FieldOut { .. } | net::record::Event::TimeNet { .. });
                     if upd && !l.seal_applied {
+                        // (lane n33) the states numbered k closed first (the sink's `now` u32::MAX: this update makes k + 1)
+                        // -- before anything here waits on the play's tick k: its frame k waits on this close at its start
+                        // (the Hits of every update numbered k taken then) and before its rounds land
+                        if let (Some(Some(k)), Some(sink), true) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.remote.as_mut(), l.hit_src.is_some()) {
+                            sink(k + 1, None, u32::MAX);
+                        }
                         if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.seal_src.as_mut())
                             && let Some(obj) = src(k)
                         {
@@ -337,6 +365,16 @@ impl Harness {
                             && let Some(w) = src(k)
                         {
                             l.sender.set_field(4, 9, &[w]);
+                        }
+                        // (lane n33) the Hits the play's rounds reported up to this tick: SendHitMessage's
+                        // zNetSendApplicationMessage(64, GameConnectionIndex, -1, PacketTypeHit, 8, &p, false), queued
+                        if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.hit_src.as_mut())
+                            && let Some(hits) = src(k)
+                        {
+                            for data in hits {
+                                l.hits_sent += 1;
+                                l.sender.event(&net::record::Event::MsgOut { field: ev.field(), ty: 0, class: 64, to: -1, now: false, data }, &mut l.outs, &mut l.ins, t);
+                            }
                         }
                         l.seal_applied = true;
                     }
@@ -362,6 +400,12 @@ impl Harness {
                             let o = remote_seal(&l.rx.rx);
                             if front.is_some() || o.is_some() {
                                 l.rx_tally[if o.is_some() { 4 } else { 5 }] += 1;
+                                // (lane n33) the update's Hits first: the frame that sees this state takes them
+                                if let Some(hs) = l.hit_sink.as_mut() {
+                                    let hits = std::mem::take(&mut l.hits_in);
+                                    l.hits_handed += hits.len();
+                                    hs(front.map_or(0, |k| k + 1), hits);
+                                }
                                 sink(front.map_or(0, |k| k + 1), o, l.rx.rx.now);
                             }
                         }
@@ -376,7 +420,11 @@ impl Harness {
                     if matches!(ev, net::record::Event::Recv { n, .. } if n > 0) {
                         l.take_in();
                     }
-                    l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
+                    // (lane n33) the record's Hits: the play's are sent instead (above)
+                    let theirs = l.hit_src.is_some() && matches!(ev, net::record::Event::MsgOut { ty: 0, .. });
+                    if !theirs {
+                        l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
+                    }
                     // (lane n29) the update that closed the connection done: the new master's game object made, its winner
                     // the value the next frame begins with (the seal queue's front: that frame's tick)
                     if matches!(ev, net::record::Event::TimeNet { .. })
@@ -677,12 +725,12 @@ fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
 }
 
 fn main() {
-    run(std::env::args().collect(), None, None, None);
+    run(std::env::args().collect(), None, None, None, None, None);
 }
 
 /// (lane n23) The harness: `a` its arguments (`DIR RECORD [lobby|dme] [CENSUS]`), `stream` the play's own SEAL ticked by
 /// the caller (the object after each tick, by tick index; blocking until made) -- else VLAN_SEAL's.
-pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>) {
+pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>, hit_src: Option<HitSrc>, hit_sink: Option<HitSink>) {
     let (dir, rec) = (&a[1], &a[2]);
     let dme = a.get(3).is_some_and(|m| m == "dme");
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
@@ -776,7 +824,7 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         // closes the connection: NetClientLeaves there)
         let mut rx = net::recv::Feed::new(key.clone().expect("the software key"));
         rx.leaves = ui::netclock::silence(&log, key.as_ref()).map(|s| s.leaves()).unwrap_or_default();
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
     // (lane n31) the record's last field (its run's `[pad] quit`): a leader leaves there, as the port's run did -- with no
@@ -916,6 +964,9 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
             "vlan_join: the receiving half: in {} taken / {} not, out {} / {}; my client {:?}; objects {objs:?}; the remote SEAL handed {} times, absent {}; {:?}",
             l.rx_tally[0], l.rx_tally[1], l.rx_tally[2], l.rx_tally[3], l.rx.rx.my_client, l.rx_tally[4], l.rx_tally[5], l.rx_fail
         );
+        if l.hit_src.is_some() {
+            eprintln!("vlan_join: the play's Hits sent {} (the record's own dropped); the port's handed to the play {}", l.hits_sent, l.hits_handed);
+        }
         for p in &l.rx.problems {
             eprintln!("  the receiving half: {p}");
         }

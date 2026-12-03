@@ -14,12 +14,16 @@ export SOCOM_ISO
 bin=${BIN:-$(dirname "$0")/../../../target/release/viewer}
 rm -rf "$OUT"; mkdir -p "$OUT"
 cap="systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0"
-PADREC_REMOTE=102 PADREC_PLAYER_ID=3 PADREC_FEED="$OUT/host.feed" PADREC_SPAWN=0,0 \
+# (lane n33) each side's RTC seed its record's first `[rand] seed` (recsuite.py's SOCOM_SEED): unset, the viewer seeds
+# the mission's stream from the wall clock -- the shots' PerturbAimVector and the death anim's pick drew differently
+# run to run (rk05 / rk06: death anim 142 against 141)
+seed() { grep -am1 '^\[rand\] seed ' "$1/run.log" | awk '{print $3}'; }
+SOCOM_SEED=$(seed "$REC/0") PADREC_REMOTE=102 PADREC_PLAYER_ID=3 PADREC_FEED="$OUT/host.feed" PADREC_SPAWN=0,0 \
   timeout 3600 $cap "$bin" --mission mp2 --play --bench ${HBENCH:-2451} --pad-rec "$REC/0" --vlan "$OUT" \
   > "$OUT/host.in" 2> "$OUT/host.err" &
 ph=$!
 sleep 4
-PADREC_REMOTE=3 PADREC_PLAYER_ID=102 PADREC_FEED="$OUT/join.feed" PADREC_SPAWN=2,1 \
+SOCOM_SEED=$(seed "$REC/1") PADREC_REMOTE=3 PADREC_PLAYER_ID=102 PADREC_FEED="$OUT/join.feed" PADREC_SPAWN=2,1 \
   timeout 3600 $cap "$bin" --mission mp2 --play --bench ${JBENCH:-3872} --pad-rec "$REC/1" --vlan "$OUT" \
   > "$OUT/join.in" 2> "$OUT/join.err"
 wait $ph

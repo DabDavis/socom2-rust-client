@@ -154,7 +154,19 @@ pub struct Combat {
     /// (lane ai31) The SEALs' mission counters (`CSealStats`), in the free walk's order: each fire's Shot, each round's
     /// first hit on a SEAL, each death's credit (HandleKiller) -- the exit screen's numbers (`sim::sealstats`).
     pub stats: sim::sealstats::Stats,
+    /// (lane n33) The Hits this console reported on a LAN round's remote SEAL (func_005A5A80's online arm:
+    /// ReportWeaponHitDamage -> SendHitMessage), in order -- taken by the caller (the live harness sends them).
+    pub net_hits: Vec<net::app::Hit>,
+    /// (lane n33) the remote SEAL's id, the shooter's and its place for this frame's casts (`Play::cast_remote`)
+    remote: Option<(u16, u16, [f32; 3], bool)>,
+    /// (lane n33) the remote SEAL's `m_lastprojectile` on this console (the round's key: a head or body hit sets it)
+    remote_last: Option<u64>,
+    /// (lane n33) the network's kill of the player: the killer's id and the weapon's item
+    net_killer: Option<(u32, i32)>,
 }
+
+/// (lane n33) A cast's hit on the LAN round's remote SEAL (`Play::cast_chars`), past the free walk's indices.
+const REMOTE: usize = usize::MAX;
 
 impl Combat {
     /// `types`: each free SEAL's character type's HEALTH_PARAMS (`None`: none known -- that SEAL takes no hit).
@@ -270,6 +282,10 @@ impl Combat {
                 player: seals.iter().position(|s| s.player),
                 kill_valve_steps: 0,
             },
+            net_hits: vec![],
+            remote: None,
+            remote_last: None,
+            net_killer: None,
         }
     }
 
@@ -438,12 +454,20 @@ impl Combat {
         }
         // the AI SEALs' bodies as the world holds them (aibody's pose), the living and the dead alike
         let mut col = sim::collide::Collide::new(world, assets);
-        let (idx, nodes): (Vec<usize>, Vec<gamez::node::Node>) = self
+        let (mut idx, mut nodes): (Vec<usize>, Vec<gamez::node::Node>) = self
             .victims
             .iter()
             .enumerate()
             .filter_map(|(i, v)| v.as_ref().and_then(|(_, c)| world.tree.children.get(*c)).map(|n| (i, n.clone())))
             .unzip();
+        // (lane n33) a LAN round's remote SEAL's body as its tick left it (the reticle cast's): a target too
+        self.remote = p.cast_remote;
+        if self.remote.is_some() {
+            for n in &p.cast_chars {
+                idx.push(REMOTE);
+                nodes.push(n.clone());
+            }
+        }
         col.set_chars(nodes);
         for q in pending {
             let (round, own) = (&q.round, q.owner);
@@ -531,6 +555,10 @@ impl Combat {
                     );
                     continue;
                 };
+                if i == REMOTE {
+                    self.remote_hit(&round, item, id_type, &k, shooter, &h.0, &mut first, p.ticks);
+                    continue;
+                }
                 self.hit.insert(i);
                 let (v, _) = self.victims[i].as_mut().unwrap();
                 let shot = damage::Shot {
@@ -656,6 +684,111 @@ impl Combat {
                 }
             }
         }
+    }
+
+    /// (lane n33) A round's impact on the LAN round's remote SEAL, the shooter this console's player: func_005A5A80's
+    /// online arm (seal_env.cpp) -- the part's location (HandleDamageNonExplosive: a part with none takes nothing,
+    /// reports nothing), ReportWeaponHitDamage(GetDamage at the victim's m_posW, the ammunition's armour pierce, the
+    /// projectile's first-hit bit, cleared by the report) -> SendHitMessage's 8 bytes; no damage here (the victim's
+    /// console takes it: its health comes back in its SealState). OnWeaponHit's guards as for any SEAL: a dead or the
+    /// same projectile's second head or body hit (HandleDamage's m_lastprojectile) reports nothing. The stats' Hit /
+    /// WasHit / HeadShot are not kept for it.
+    #[allow(clippy::too_many_arguments)]
+    fn remote_hit(&mut self, round: &sim::round::Round, item: u8, id_type: u8, k: &WeaponK, shooter: u32, part: &[u8], first: &mut bool, tick: u64) {
+        let Some((victim, me, pos, alive)) = self.remote else { return };
+        if shooter != 2 {
+            return self.refuse("a remote SEAL hit by an AI's round");
+        }
+        if !alive || self.remote_last == Some(self.key) {
+            return;
+        }
+        let Some(loc) = damage::part_location(part) else {
+            return;
+        };
+        if loc == damage::HEAD || loc == damage::BODY {
+            self.remote_last = Some(self.key);
+        }
+        let first = std::mem::take(first);
+        let shot = damage::Shot {
+            shooter,
+            item,
+            id_type,
+            first_hit: first,
+            inst: round.tail,
+            impact: k.impact,
+            explosion: k.explosion,
+            radius: k.radius,
+            pierce: k.pierce,
+            bonus: k.bonus,
+            effective: k.effective,
+            max_range: k.max_range,
+            detonated: false,
+        };
+        let d = match damage::get_damage(&shot, pos, 0.0) {
+            Ok(d) => d,
+            Err(e) => return self.refuse(e),
+        };
+        // SendHitMessage: each number saturated into its byte (the damage truncated, the pierce times 20)
+        let sat = |x: f32| (x as i32).clamp(0, 255) as u8;
+        let hit = net::app::Hit { shooter: me, victim, item, damage: sat(d), pierce: sat(k.pierce * 20.0), part: loc.min(15) as u8, hit: first, junk: 0 };
+        eprintln!(
+            "[n33] tick {tick} round {}: the remote SEAL {victim}'s {} -> loc {loc} damage {d}: Hit {:?}",
+            self.rounds,
+            String::from_utf8_lossy(part),
+            hit
+        );
+        self.hits += 1;
+        self.net_hits.push(hit);
+    }
+
+    /// (lane n33) A Hit the network handed HitPacketHandler (`lan::hit`): on this console's player (`me` its id) its
+    /// RemoteWeaponDamageVictim -- the damage at the part, UpdateHealth's flinch or death, the killer and the weapon kept
+    /// (`net_killer`, UpdateLocalSeal's `m_76` / `m_89`); a hit on another SEAL (RemoteWeaponDamageNonVictim: the hit's
+    /// effects only) is not drawn. HitPacketHandler's guard (the abort valve, major state 3) is the caller's.
+    pub fn net_hit(&mut self, hit: &net::app::Hit, me: u16, mz: &mut client::mzanim::Mission) {
+        if hit.victim != me {
+            return self.refuse("a Hit on a SEAL not this console's (RemoteWeaponDamageNonVictim's effects)");
+        }
+        let Some(i) = self.player else {
+            return self.refuse("a Hit on the player with no player victim");
+        };
+        let Some((v, _)) = self.victims[i].as_mut() else { return };
+        let t = match lan::hit::victim(&mut v.health, hit, hit.shooter) {
+            Ok(t) => t,
+            Err(e) => return self.refuse(e),
+        };
+        self.hits += 1;
+        self.stats.seals[i].health = v.health.health;
+        self.stats.seals[i].alive = v.health.alive;
+        eprintln!("[n33] the network's Hit {hit:?}: the player's health {} alive {} ({:?})", v.health.health, v.health.alive, t.update);
+        if let Some((killer, item)) = t.death {
+            eprintln!("[combat] the player killed by {killer} (the network's Hit, item {item})");
+            self.net_killer = Some((killer as u32, item as i32));
+            self.player_dead = true;
+            mz.kill(i);
+            match t.update.anim {
+                Some(damage::Anim::Death(w)) => self.player_death = Some(w),
+                a => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
+            }
+            let mut dc = sim::deathcam::DeathCam::reset();
+            dc.start();
+            self.death_cam = Some(dc);
+            self.killer = Some(killer as u32);
+        } else if let Some(damage::Anim::Damage(w)) = t.update.anim
+            && v.health.alive
+        {
+            self.player_flinches.push(w);
+        }
+    }
+
+    /// (lane n33) The player's health as UpdateLocalSeal sends it (`m_ffc`, `m_1014`), its last killer and its death's
+    /// weapon (255 and -1 until killed); None: no player victim.
+    pub fn player_net(&self) -> Option<([f32; 6], [f32; 6], u32, i32)> {
+        let h = self.player_health()?;
+        Some(match self.net_killer {
+            Some((k, w)) => (h.ffc, h.max, k, w),
+            None => (h.ffc, h.max, 255, -1),
+        })
     }
 
     /// (lane pplayer12) The player killed by a landing (`Body::fall_death`, HandleFallingDamage's death): func_00547AA0's
