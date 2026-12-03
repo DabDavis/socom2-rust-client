@@ -4538,6 +4538,9 @@ fn main() {
                         };
                         let _ = tx.lock().unwrap().send((p.ticks as usize, st));
                     }
+                    if let Some(g) = s.net_game.as_mut() {
+                        g.ticked();
+                    }
                     let rec_remote = k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote);
                     let body_now = s.lanr.as_ref().and_then(|l| l.body.now());
                     if let (Some((np, ..)), Some((rp, ..)), Some(l)) = (body_now, rec_remote, s.lanr.as_mut()) {

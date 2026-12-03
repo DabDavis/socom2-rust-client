@@ -17,6 +17,9 @@ pub const MAJOR_GAMEOVER: u8 = 6;
 pub struct NetGame {
     /// `theNetwork.m_bSessionMaster`
     pub master: bool,
+    /// `m_net_start_flag` (`m_112`): the front end's load leaves 2 (st_load: 1 -> 2, then UpdateLocalGame); CMission::Tick
+    /// sets 1 right AFTER its UpdateLocalGame, so the play's first update still sends 2 ([`NetGame::ticked`])
+    pub start: u8,
     /// `m_mp_major_game_state`
     pub major: u8,
     /// `m_e3_round_count` (the object's `m_1c`)
@@ -45,7 +48,7 @@ fn set_valve(z: &mut ui::exec::Zanim, name: &[u8], value: i32) {
 
 impl NetGame {
     pub fn new(master: bool, round_count: u8, scores: [u8; 2]) -> Self {
-        NetGame { master, major: MAJOR_PLAY, round_count, scores, delay: -1.0, ..Default::default() }
+        NetGame { master, start: 2, major: MAJOR_PLAY, round_count, scores, delay: -1.0, ..Default::default() }
     }
 
     /// `CMission::Tick` on the session master at frame `k` (dT `dt`): its timer, then the outcome valves as the last
@@ -83,12 +86,18 @@ impl NetGame {
     /// `UpdateLocalGame`'s round fields as they stand.
     pub fn state(&self, z: &ui::exec::Zanim) -> crate::vlan_join::GameState {
         crate::vlan_join::GameState {
+            start: self.start,
             major: self.major,
             teams: [valve(z, b"aiteam_00").unwrap_or(0) as u8, valve(z, b"aiteam_08").unwrap_or(0) as u8],
             round_count: self.round_count,
             winner: valve(z, b"mp_winner").unwrap_or(0) as u8,
             scores: self.scores,
         }
+    }
+
+    /// CMission::Tick past its UpdateLocalGame: `if (m_112 != 1) m_112 = 1`.
+    pub fn ticked(&mut self) {
+        self.start = 1;
     }
 
     /// A client's `RemoteGameUpdateCallback` on the object `data` (the fields that changed since the last taken), then

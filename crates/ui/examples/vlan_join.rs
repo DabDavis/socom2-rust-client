@@ -79,10 +79,12 @@ pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32) + Send>;
 pub type GameSrc = Box<dyn FnMut(usize) -> Option<GameState> + Send>;
 
 /// (lane n35) What the play's UpdateLocalGame writes into the game object (fts_net_game.cpp), the rest of it the front
-/// end's: the flags' `m_b3` (the major game state), `m_b17` / `m_b21` (aiteam_00 / aiteam_08, four bits each); `m_1c` the
+/// end's: the flags' `m_b1` (`m_net_start_flag`: st_load's 2, then CMission::Tick's 1 AFTER its first UpdateLocalGame -- the
+/// record's 11394 sends 2, 11397 1), `m_b3` (the major game state), `m_b17` / `m_b21` (aiteam_00 / aiteam_08, four bits each); `m_1c` the
 /// round count (`m_11c`), `m_1e` mp_winner, `m_1f` / `m_20` the scores (`m_120` / `m_124`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GameState {
+    pub start: u8,
     pub major: u8,
     pub teams: [u8; 2],
     pub round_count: u8,
@@ -93,8 +95,8 @@ pub struct GameState {
 impl GameState {
     /// The object's fields as (id, bytes), its flags word `flags` (the object's) with the round's bits laid in.
     pub fn fields(&self, flags: u32) -> Vec<(u8, Vec<u8>)> {
-        let mut f = flags & !(0xf << 3) & !(0xf << 17) & !(0xf << 21);
-        f |= (self.major as u32 & 0xf) << 3 | (self.teams[0] as u32 & 0xf) << 17 | (self.teams[1] as u32 & 0xf) << 21;
+        let mut f = flags & !(3 << 1) & !(0xf << 3) & !(0xf << 17) & !(0xf << 21);
+        f |= (self.start as u32 & 3) << 1 | (self.major as u32 & 0xf) << 3 | (self.teams[0] as u32 & 0xf) << 17 | (self.teams[1] as u32 & 0xf) << 21;
         vec![(4, f.to_le_bytes().to_vec()), (7, vec![self.round_count]), (9, vec![self.winner]), (10, vec![self.scores[0]]), (11, vec![self.scores[1]])]
     }
 }
