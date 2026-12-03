@@ -451,7 +451,7 @@ impl Harness {
                         if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.seal_src.as_mut())
                             && let Some(obj) = respawned.or_else(|| src(k))
                         {
-                            for f in lan::local::COMPUTED {
+                            for f in lan::local::COMPUTED.iter().chain(&lan::local::LIFE) {
                                 l.sender.set_field(0, f.id, &obj[f.offset..f.offset + f.size]);
                             }
                         }

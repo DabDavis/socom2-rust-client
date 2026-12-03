@@ -127,7 +127,23 @@ pub struct Local {
     pub fire_mode: u8,
     /// (lane n20) m_220 (`m_fire_count`): the local shots counted by `SaveFireMessage`, 0 at creation.
     pub fire_count: u8,
+    /// (lane n36) The SEAL's own stats UpdateLocalSeal sends ([`LIFE`]): `m_59e` deaths (CSealStats +0x12), `m_598` kills
+    /// (+0xC), `m_5c8` the MVP score (+0x3C), and `m_netlife` (NET_LIFE: 1 up, 2 down, 3 dead). All 0 by Default: the
+    /// caller gives the constructor's net life 1.
+    pub deaths: u16,
+    pub kills: u16,
+    pub score: i16,
+    pub net_life: u8,
 }
+
+/// (lane n36) The fields [`Local::write`] fills from the SEAL's stats and network life: 4 (`m_68`), 5 (`m_6a`), 6
+/// (`m_6c`), 23 (`m_88`). Fields 7-9 (`m_556`, `m_550`, `m_580`: body members before the stats) and 16 (`m_81`) are not.
+pub const LIFE: [Field; 4] = [
+    Field { id: 4, offset: 0x68, size: 2 },
+    Field { id: 5, offset: 0x6a, size: 2 },
+    Field { id: 6, offset: 0x6c, size: 2 },
+    Field { id: 23, offset: 0x88, size: 1 },
+];
 
 /// `_saturate(&v, lo, hi)`.
 fn saturate(v: f32, lo: f32, hi: f32) -> f32 {
@@ -212,6 +228,10 @@ impl Local {
         obj[0x89] = self.death_kind.clamp(0, 255) as u8;
         obj[0x66..0x68].copy_from_slice(&(self.cur_item as u16).to_le_bytes());
         obj[0x8a] = self.fire_mode;
+        obj[0x68..0x6a].copy_from_slice(&self.deaths.to_le_bytes());
+        obj[0x6a..0x6c].copy_from_slice(&self.kills.to_le_bytes());
+        obj[0x6c..0x6e].copy_from_slice(&self.score.to_le_bytes());
+        obj[0x88] = self.net_life;
     }
 }
 

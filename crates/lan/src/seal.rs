@@ -116,6 +116,12 @@ pub struct Remote {
     pub made: gamez::chars::Seal,
     /// (lane n29) Unmade by [`Remote::destroy`] (its client left): `m_id` `CEntity::invalidId`, no team, dead, state 8.
     pub destroyed: bool,
+    /// (lane n36) `m_fc4`: the killer HandleKiller last credited (the constructor's 255).
+    pub fc4: u32,
+    /// (lane n36) A kill HandleKiller credited on this console since the caller last took it: the killer's id (field 24's
+    /// `func_00547AA0(body, m_76, 0)`). The killer's stats are the caller's (`CSealStats::Kill` counts on the killer's
+    /// own console only: StatCounts, `seal == ftsGetPlayer()` online).
+    pub credited: Option<u32>,
 }
 
 /// (lane n29) `CEntity::invalidId`: the id a destroyed SEAL keeps (the records' 4294967295).
@@ -203,7 +209,7 @@ impl Remote {
         let vu0 = sim::body::Vu0::new(&ovl.ftscore).ok_or("the VU0 microcode")?;
         let p = cast.chars.types[ty].health;
         let health = sim::damage::Health { ffc: p[0], armor: p[1], max: p[2], health: 1.0, alive: true };
-        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made, destroyed: false })
+        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made, destroyed: false, fc4: 255, credited: None })
     }
 
     /// (lane n5) `IncrementalUpdateRemoteSeal(field)` for the fields the body keeps apart from the object (`field` -1:
@@ -223,6 +229,16 @@ impl Remote {
         for (k, &loc) in HEALTH_LOCS.iter().enumerate() {
             if field == 17 + k as i32 || field == -1 {
                 self.health_at(loc, data[0x82 + k]);
+            }
+        }
+        // (lane n36) field 24, the last killer (`m_76`): func_00547AA0 -> HandleKiller(killer, false), once per killer
+        // (`m_fc4`) and never for 255 -- the credit handed to the caller; the victim's own Death is not counted here
+        // (StatCounts: a remote SEAL is not this console's player). func_00547860 (the victim struck down): not written.
+        if field == 24 || field == -1 {
+            let killer = u16::from_le_bytes([data[0x76], data[0x77]]) as u32;
+            if killer != 255 && killer != self.fc4 {
+                self.fc4 = killer;
+                self.credited = Some(killer);
             }
         }
         // SetHealth's OnDeath: m_isAlive cleared

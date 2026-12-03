@@ -911,6 +911,13 @@ impl Scene {
             // (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared)
             if cb.player_dead && p.player.body.alive {
                 p.on_death();
+                // (lane n36) OnDeath's local arm: m_netlife NETLIFE_DOWN; the network's kill (func_00547AA0 ->
+                // HandleKiller) counts the victim's Death on its own console (StatCounts: the player)
+                p.net_life.life = 2;
+                p.net_life.pending = true;
+                if cb.net_killer.is_some() {
+                    p.net_life.deaths += 1;
+                }
                 eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1) (its lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
             }
             if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
@@ -1168,6 +1175,7 @@ impl Scene {
                 let _ = r.field(f, &obj);
             }
         }
+        self.lan_credit(p);
         self.lan_death();
         // (lane n35) a client's RemoteGameUpdateCallback on each game object received in the updates numbered through
         // `tick` (sent before their numbers' closes), then CMission::Tick's client arm
@@ -1334,6 +1342,26 @@ impl Scene {
         }
     }
 
+    /// (lane n36) HandleKiller's credit on the remote SEAL (its field 24, `lan::seal::Remote::credited`) when the killer is
+    /// this console's player: CSealStats::Kill (an enemy: the kills, the score up 2) or func_00545C10 (a team-mate: the
+    /// score down 2) on the player's stats -- StatCounts takes the killer's own console only. The kill valve and
+    /// func_00544D60's are not modelled here.
+    fn lan_credit(&mut self, p: &mut play::Play) {
+        let Some(l) = self.lanr.as_mut() else { return };
+        let Some(k) = l.body.remote.as_mut().and_then(|r| r.credited.take()) else { return };
+        if k != l.pid {
+            return;
+        }
+        let mate = self.collide.lan.as_ref().is_some_and(|s| s.my_team & s.its_team != 0);
+        if mate {
+            p.net_life.score -= 2;
+        } else {
+            p.net_life.kills += 1;
+            p.net_life.score += 2;
+        }
+        eprintln!("[n36] the remote SEAL {}'s kill credited to the player {k}: kills {} score {}", l.idx, p.net_life.kills, p.net_life.score);
+    }
+
     /// (lane n33) The remote SEAL's health bytes killed it (func_005A5790's UpdateHealth -> SetHealth's OnDeath): the
     /// mission's RefreshTeamValves counts it no more (its team mask cleared, as Destroy's). (lane n35) Run where its fields
     /// are applied: the update before the frame on `--vlan` (`lan_hits`), the remote's tick on a record.
@@ -1392,6 +1420,7 @@ impl Scene {
                 l.body.tick(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &o, dt, Some((l.pid, local_pos, me.state, me.weight)));
             }
             self.lanr = Some(l);
+            self.lan_credit(p);
             self.lan_death();
             l = self.lanr.take().unwrap();
             p.cast_chars = l.body.node(self.collide.person).into_iter().collect();

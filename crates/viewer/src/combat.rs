@@ -162,7 +162,7 @@ pub struct Combat {
     /// (lane n33) the remote SEAL's `m_lastprojectile` on this console (the round's key: a head or body hit sets it)
     remote_last: Option<u64>,
     /// (lane n33) the network's kill of the player: the killer's id and the weapon's item
-    net_killer: Option<(u32, i32)>,
+    pub net_killer: Option<(u32, i32)>,
 }
 
 /// (lane n33) A cast's hit on the LAN round's remote SEAL (`Play::cast_chars`), past the free walk's indices.
