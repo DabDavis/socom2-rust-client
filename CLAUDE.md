@@ -485,6 +485,17 @@ that cannot fail will lie).
     **HitPacketHandler acts in the update before the frame's tick** -- its flinch and fall play in that tick
     (`player_hit_effects` from `lan_hits`; after the tick the joiner moved a frame late and the death anim was 141, the
     record's 142 once the mission's draws came in the game's order).
+  - (lane n35) **A remote object takes only the fields its update CARRIED** (`Event::Update`'s ids: the record path's
+    `record_objects`, the live path's `RemoteSink` field list): applying the whole object as field -1 re-ran UpdateHealth on
+    stale bytes -- after RemoteRespawn the dead health bytes killed the remade SEAL again (rp2's host 2121). Apply them ONCE, at
+    RemoteSealUpdateCallback's place (`lan_hits`, before the frame's scripts), not again in the remote's tick.
+  - (lane n35) **The pause between rounds runs in the game's order**: ReplayMission's major 5 goes out with the round's
+    team valves, BEFORE CMPExitState's case 5 respawns anyone (taken after, 14881 carried team 08 = 1); a respawn is
+    ReCreate on the same memory (`~CZSealBody` + placement new): what the constructor never writes -- the hold words
+    f60..f6c -- stays the dead body's (with 0 the player drifted 0.05 after the respawn). The game object's START bits
+    (`m_net_start_flag`) are 2 until CMission::Tick's first pass, then 1. netcmp is POSITIONAL: one missing datagram
+    shifts every later line -- align (difflib) before reading its counts as a regression (n35's 489/685 against n34's
+    558 was one missing ack; aligned, n35 matched 649 to n34's 601).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

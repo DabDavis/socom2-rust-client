@@ -4666,18 +4666,6 @@ fn main() {
                     s.lan_hits(&mut p, t);
                     // (lane n29) the live harness's game object: mp_winner as this frame begins (CMission::Tick's
                     // UpdateLocalGame runs before the frame's objectives)
-                    if std::env::var("N35_VALVES").is_ok() && let Some(m) = s.mz.as_ref() {
-                        thread_local!(static LAST: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, u16>> = Default::default());
-                        LAST.with(|l| {
-                            let mut l = l.borrow_mut();
-                            for v in &m.z.valves {
-                                if l.get(&v.name) != Some(&v.value) {
-                                    eprintln!("[n35v] frame {k}: {} {:?} -> {}", String::from_utf8_lossy(&v.name), l.get(&v.name), v.value);
-                                    l.insert(v.name.clone(), v.value);
-                                }
-                            }
-                        });
-                    }
                     // (lane n35) the session master's CMission::Tick: its timer and the outcome valves (OnMissionComplete's
                     // network arm), then UpdateLocalGame's round fields
                     if let (Some(g), Some(m)) = (s.net_game.as_mut(), s.mz.as_ref())
