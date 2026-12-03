@@ -475,6 +475,16 @@ that cannot fail will lie).
     (rrg: the joiner hung at the host's leave, frame 3638, until rr.sh's hour).
     **rr.sh seeds each viewer from its record** (`SOCOM_SEED`, as recsuite.py): the wall clock's seed moved the shots'
     PerturbAimVector draws and the death anim's pick between runs.
+  - (lane n34) **A Rust state that changes one update early takes the record's send slot**: the Sender sends on the
+    record's schedule, so an extra or early own field update displaces what the record sent there (ckl1's 13080: the
+    shot counter sent with the position took the reliable sequence the first Hit used; the Hit went 6 fields late). Three
+    places the game's order matters: **UpdateLocalSeal runs at the `b` line, before the kit's fire** (the record's `Wf`
+    is between `c` and `d`: the shots it sends are the last tick's, the shot's direction y -- `m_228` -- the next update's);
+    **zNetUpdate hands DME the queued messages at the update's START**, its first receive, send, flush or field update
+    (`Sender::starts_update`), not its first `field out` (13082's receive came first: the Hit waited a whole update); and
+    **HitPacketHandler acts in the update before the frame's tick** -- its flinch and fall play in that tick
+    (`player_hit_effects` from `lan_hits`; after the tick the joiner moved a frame late and the death anim was 141, the
+    record's 142 once the mission's draws came in the game's order).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

@@ -498,6 +498,19 @@ impl Sender {
         }
     }
 
+    /// (lane n34) Whether `e` would start an update (zNetUpdate's start, where the application messages queued since the
+    /// last one are handed to DME): the first receive, connected send, model flush or field update after a `time net`.
+    /// A caller putting its own queued messages in (`MsgOut` with `now` false) must do it before this event, or they
+    /// wait a whole update (ckl1's 13082: the receive started it, the Hit went out at 13089, not 13083).
+    pub fn starts_update(&self, e: &Event, outs: &VecDeque<Line>) -> bool {
+        !self.in_update
+            && match e {
+                Event::Recv { .. } | Event::Flush { .. } | Event::FieldOut { .. } => true,
+                Event::Send { .. } => outs.front().is_some_and(|l| l.bytes.len() >= 8 && l.bytes[4..8] != [0, 0, 0, 0]),
+                _ => false,
+            }
+    }
+
     /// One event of the record, in order; `next_time` is the `time net` this update ends with (a ping request's time).
     pub fn event(&mut self, e: &Event, outs: &mut VecDeque<Line>, ins: &mut VecDeque<Line>, next_time: Option<u32>) {
         let next_time = next_time.unwrap_or(self.last_time);

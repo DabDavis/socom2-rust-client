@@ -834,6 +834,34 @@ impl Scene {
             }
             self.combat = Some(cb);
         }
+        self.player_hit_effects(p);
+        // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
+        // stream); the body ticks on dead from the next frame
+        if let Some(cb) = self.combat.as_mut() {
+            let new: Vec<(usize, Result<i32, String>)> = cb.deaths[cb.fallen..].iter().map(|d| (d.seal, d.anim.clone())).collect();
+            cb.fallen = cb.deaths.len();
+            for (i, anim) in new {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let r = anim.and_then(|a| {
+                    let mut mz = self.mz.take().unwrap();
+                    let r = self.ai_body_die(&name, a, &mut || mz.draw());
+                    self.mz = Some(mz);
+                    r
+                });
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(()) => eprintln!("[combat] {n}: falls"),
+                    Err(e) => eprintln!("[combat] {n}: the fall refused: {e}"),
+                }
+            }
+        }
+    }
+
+    /// The player's part of a frame's hits: each flinch (FindRandomDamageAnim, WeaponHitAnim's push), SetHealth's OnDeath,
+    /// the fall. (lane n34) Also run as the network's Hits are taken (`lan_hits`): HitPacketHandler acts in the update
+    /// BEFORE the frame's tick, so its flinch plays in that tick (ckl1's joiner: the Hit taken at 13084, frame 1123's `b`
+    /// line already moving -- run after the tick, the position went out a frame late, 13088).
+    fn player_hit_effects(&mut self, p: &mut play::Play) {
         // (lane combat4) the player's flinches: FindRandomDamageAnim and WeaponHitAnim's push on its own machine (the
         // picks on the mission's stream, as the AI bodies'); its death refused past the valve
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
@@ -887,26 +915,6 @@ impl Scene {
                 match r {
                     Ok(a) => eprintln!("[combat] the player falls: death anim {a} (where {w})"),
                     Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
-                }
-            }
-        }
-        // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
-        // stream); the body ticks on dead from the next frame
-        if let Some(cb) = self.combat.as_mut() {
-            let new: Vec<(usize, Result<i32, String>)> = cb.deaths[cb.fallen..].iter().map(|d| (d.seal, d.anim.clone())).collect();
-            cb.fallen = cb.deaths.len();
-            for (i, anim) in new {
-                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
-                let r = anim.and_then(|a| {
-                    let mut mz = self.mz.take().unwrap();
-                    let r = self.ai_body_die(&name, a, &mut || mz.draw());
-                    self.mz = Some(mz);
-                    r
-                });
-                let n = String::from_utf8_lossy(&name);
-                match r {
-                    Ok(()) => eprintln!("[combat] {n}: falls"),
-                    Err(e) => eprintln!("[combat] {n}: the fall refused: {e}"),
                 }
             }
         }
@@ -1149,6 +1157,7 @@ impl Scene {
             }
             p.net_health = cb.player_net();
         }
+        self.player_hit_effects(p);
     }
 
     fn lan_gone(&mut self, k: usize, tick: usize) {
@@ -1725,6 +1734,9 @@ impl Scene {
         let hits = self.combat.as_mut().map(|c| std::mem::take(&mut c.net_hits)).unwrap_or_default();
         if let Some(tx) = play::VLAN_HITS.get() {
             let bytes = hits.iter().map(|h| { let mut b = vec![]; net::wire::Wire::put(h, &mut b); b }).collect();
+            if !hits.is_empty() {
+                eprintln!("[n34] frame {}: {} Hit(s) to the harness numbered {}", play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed), hits.len(), p.ticks.saturating_sub(1));
+            }
             let _ = tx.lock().unwrap().send((p.ticks.saturating_sub(1) as usize, bytes));
         }
         self.death_cam_step(p, dt);

@@ -345,7 +345,10 @@ impl Harness {
                     }
                     l.sender.gate_model = self.clock.as_ref().is_some_and(|d| d.flushes.contains_key(&ev.field()));
                     // (lane n21) UpdateLocalSeal's object, before the update's DME pass reads it
-                    let upd = matches!(ev, net::record::Event::FieldOut { .. } | net::record::Event::TimeNet { .. });
+                    // (lane n34) the update's START (`Sender::starts_update`: its first receive, send, flush or field
+                    // update), where zNetUpdate hands DME the messages queued since the last -- the play's Hits with them
+                    let upd = matches!(ev, net::record::Event::FieldOut { .. } | net::record::Event::TimeNet { .. })
+                        || l.sender.starts_update(&ev, &l.outs);
                     if upd && !l.seal_applied {
                         // (lane n33) the states numbered k closed first (the sink's `now` u32::MAX: this update makes k + 1)
                         // -- before anything here waits on the play's tick k: its frame k waits on this close at its start
@@ -373,6 +376,7 @@ impl Harness {
                         {
                             for data in hits {
                                 l.hits_sent += 1;
+                                eprintln!("vlan_join: field {}: the play's Hit of the ticks through {k} handed to DME (the update numbered {})", ev.field(), k + 1);
                                 l.sender.event(&net::record::Event::MsgOut { field: ev.field(), ty: 0, class: 64, to: -1, now: false, data }, &mut l.outs, &mut l.ins, t);
                             }
                         }
@@ -970,7 +974,8 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         for p in &l.rx.problems {
             eprintln!("  the receiving half: {p}");
         }
-        for d in l.sender.report.divergences.iter().take(3) {
+        // VLAN_ALL_DIVERGED=1: every one (a report's length, not a behaviour)
+        for d in l.sender.report.divergences.iter().take(if std::env::var("VLAN_ALL_DIVERGED").is_ok() { usize::MAX } else { 3 }) {
             eprintln!("  send side DIVERGED: {d}");
         }
     }

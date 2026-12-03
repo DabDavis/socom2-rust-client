@@ -395,6 +395,9 @@ impl Combat {
                     [d[0] / len, d[1] / len, d[2] / len]
                 }
             };
+            // (lane n34) SaveFireMessage (a local SEAL's shot online): the direction's y kept in m_228 for the next
+            // UpdateLocalSeal (ckl1's field 31 after each shot)
+            p.fire_y = dir[1];
             if let Some(pi) = self.stats.player {
                 self.stats.seals[pi].stats.round_fired(ui::equip::is_primary(w.id), ui::equip::is_secondary(w.id), w.id_type);
             }
