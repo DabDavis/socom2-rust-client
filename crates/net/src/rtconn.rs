@@ -60,12 +60,78 @@ pub struct RtConn {
     /// (lane n19) `nState` as far as the clock sees it: 12 connected; 9 the accepting end before its key is acked
     /// (`func_00640EA0`) -- `func_0063F3A8`'s keep-alive check (state 12) does not run and `func_0063F4C8` reads
     /// `tLastRecv` once; 11 when the key's ack is read (`func_00641308`), which the tick's switch makes 12 with no read.
+    /// (lane n29) 2 silent past [`SILENCE_MS`] (closed at the next tick: event 6, rt_p2p's leave), 4 closed (freed
+    /// [`FREE_MS`] after its last input), 0 freed (no reads at all).
     pub state: u8,
+    /// (lane n29) `tLastRecv`'s stamp: a connection's data (`func_00641490`) and an ack that finds its datagram.
+    pub last_recv: (u32, u32),
+}
+
+/// (lane n29) rt_udp's silence (`func_0063F4C8`, rt_udp.c:1150): a state-12 (or 5, 8, 9) connection whose `tLastRecv`
+/// is more than this old is made state 2, which the NEXT tick's switch closes (event 6). The joiner of ctc4/1 last
+/// hears the host at 15061 (the 22-byte datagram at 15067 is unconnected: its id word 0): 30,021 ms at 16855's switch
+/// (29,988 at 16853's), the leave in 16856's update.
+pub const SILENCE_MS: u32 = 30_000;
+/// (lane n29) A closed connection (state 4) is freed (zeroed, state 0) once its `tLastRecv` is more than this old.
+pub const FREE_MS: u32 = 10_000;
+
+/// (lane n29) What rt_udp's switch did to the connection in one tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// Nothing (or 11 made 12).
+    Kept,
+    /// Silent past [`SILENCE_MS`]: state 2.
+    Silent,
+    /// Event 6 (state 2's tick): rt_p2p closes it (`func_0063B0B8` -> `func_0063C170`: `pfnLeave(index, 1)`, then
+    /// `func_0063E830`, which makes a connection not in 12 or 3 state 4) -- DME's `func_0061D7A8` event 1: the peer left.
+    Closed,
+    /// State 4 past [`FREE_MS`]: zeroed.
+    Freed,
+}
+
+impl RtConn {
+    /// (lane n29) `func_0063F3A8`'s keep-alive check reads the clock (state 12 only).
+    pub fn keepalive_reads(&self) -> bool {
+        self.state == 12
+    }
+
+    /// (lane n29) `func_0063F4C8`'s switch reads `tLastRecv`'s age in this state (4, 5, 8, 9, 12).
+    pub fn switch_reads(&self) -> bool {
+        matches!(self.state, 4 | 5 | 8 | 9 | 12)
+    }
+
+    /// (lane n29) `func_0063F4C8`'s switch for the connection; `now` its read's stamp where [`RtConn::switch_reads`].
+    pub fn switch(&mut self, now: Option<(u32, u32)>) -> Switch {
+        let silent = |c: &RtConn, ms: u32| now.is_some_and(|t| elapsed_ms(c.last_recv, t) > ms);
+        match self.state {
+            5 | 8 | 9 | 12 if silent(self, SILENCE_MS) => {
+                self.state = 2;
+                Switch::Silent
+            }
+            11 => {
+                self.state = 12;
+                Switch::Kept
+            }
+            2 => {
+                // case 2: the send buffer emptied (`func_006314C0`), event 6
+                self.ring.clear();
+                self.reliable = 0;
+                self.await_seq = 0;
+                self.state = 4;
+                Switch::Closed
+            }
+            4 if silent(self, FREE_MS) => {
+                *self = RtConn { state: 0, rto: 0, ..RtConn::default() };
+                Switch::Freed
+            }
+            _ => Switch::Kept,
+        }
+    }
 }
 
 impl Default for RtConn {
     fn default() -> Self {
-        RtConn { ring: Vec::new(), last_send: (0, 0), sent_at: (0, 0), await_seq: 0, srtt: 0, rttvar: 0, rto: 1000, reliable: 0, next_seq: 0, state: 12 }
+        RtConn { ring: Vec::new(), last_send: (0, 0), sent_at: (0, 0), await_seq: 0, srtt: 0, rttvar: 0, rto: 1000, reliable: 0, next_seq: 0, state: 12, last_recv: (0, 0) }
     }
 }
 
@@ -133,6 +199,10 @@ pub struct Sent {
 impl Census {
     /// `func_006400A8` on the connection: answers the datagrams sent.
     pub fn flush(&mut self, pre: bool, out: &mut Vec<Sent>) {
+        // (lane n29) a freed connection (state 0) returns before the gate's read
+        if self.conn_rt.as_ref().is_some_and(|c| c.state == 0) {
+            return;
+        }
         let now = self.rt_read();
         let Some(c) = self.conn_rt.as_ref() else { return };
         if FLUSH_MS >= elapsed_ms(c.last_send, now) && c.reliable == 0 {
@@ -236,7 +306,10 @@ impl Census {
             Rd::Data { flags, len } => {
                 // the key exchange's (80 bytes) goes to `func_00640940`, which stamps nothing; the rest `func_00641490`
                 if len != 80 {
-                    self.rt_read(); // tLastRecv
+                    let t = self.rt_read(); // tLastRecv
+                    if let Some(c) = self.conn_rt.as_mut() {
+                        c.last_recv = t;
+                    }
                 }
                 if flags & 0x40 != 0 && flags & 4 != 0
                     && let Some(c) = self.conn_rt.as_mut()
@@ -268,7 +341,8 @@ impl Census {
                         c.state = 11;
                     }
                     c.ring.remove(i);
-                    self.rt_read(); // tLastRecv
+                    let t = self.rt_read(); // tLastRecv
+                    self.conn_rt.as_mut().unwrap().last_recv = t;
                 }
             }
             _ => {}
@@ -332,18 +406,24 @@ impl Census {
         self.flush(true, &mut out);
         // (lane n19) the state's reads: 12 the keep-alive check and the switch's tLastRecv, 8/9 the switch's alone, 11
         // none (made 12)
-        let skip = match self.conn_rt.as_ref().map_or(12, |c| c.state) {
-            8 | 9 => 1,
-            11 => 2,
-            _ => 0,
-        };
-        for _ in (1 + skip)..self.conn {
-            self.rt_read();
-        }
-        if let Some(c) = self.conn_rt.as_mut()
-            && c.state == 11
-        {
-            c.state = 12;
+        // (lane n29) the keep-alive check (12), the switch's read (4, 5, 8, 9, 12) and what the switch does (12 silent past
+        // 30 s -> 2; 2 -> closed, event 6; 4 -> freed; 11 -> 12 with no read), then rt_p2p's read
+        if let Some(c) = self.conn_rt.clone() {
+            if c.keepalive_reads() {
+                self.rt_read();
+            }
+            let t = c.switch_reads().then(|| self.rt_read());
+            let sw = self.conn_rt.as_mut().unwrap().switch(t);
+            if sw == Switch::Closed {
+                self.left += 1;
+            }
+            for _ in 3..self.conn {
+                self.rt_read();
+            }
+        } else {
+            for _ in 1..self.conn {
+                self.rt_read();
+            }
         }
         // rt_p2p's poll hands DME the messages in read order: a ping request answered at once, (lane n18) DME's own
         // records after the read that made them
@@ -443,10 +523,14 @@ impl RtConn {
                 if flags & 0x40 != 0 && flags & 4 != 0 && len != 80 {
                     self.ring.push(RtMsg { ty: 0x20, seq: 0, len: 5, sends: 0, stamp: (0, 0) });
                 }
+                if len != 80 {
+                    self.last_recv = stamp;
+                }
             }
             Rd::Ack => {
                 let Some(i) = self.ring.iter().position(|m| m.sends != 0) else { return };
                 let m = self.ring.remove(i);
+                self.last_recv = stamp;
                 if m.len == 64 && m.ty == 0x44 && self.state != 12 {
                     self.state = 11;
                 }
@@ -472,6 +556,57 @@ impl RtConn {
 mod tests {
     use super::*;
     use crate::census::Census;
+
+    /// A stamp `ms` milliseconds after (0, 0) (RT's (seconds, microseconds)).
+    fn ms(ms: u32) -> (u32, u32) {
+        (ms / 1000, (ms % 1000) * 1000)
+    }
+
+    #[test]
+    fn silence() {
+        // (lane n29) rt_udp.c:1150: more than 30,000 ms since tLastRecv makes state 2 -- exactly 30,000 does not; the
+        // next tick's case 2 closes it (event 6), and a closed one is freed once its tLastRecv is more than 10 s old
+        let mut c = RtConn { last_recv: ms(5_000), ..RtConn::default() };
+        assert_eq!(c.switch(Some(ms(35_000))), Switch::Kept);
+        assert_eq!(c.state, 12);
+        assert_eq!(c.switch(Some(ms(35_001))), Switch::Silent);
+        assert_eq!(c.state, 2);
+        assert!(!c.keepalive_reads() && !c.switch_reads(), "state 2 reads neither");
+        assert_eq!(c.switch(None), Switch::Closed);
+        assert_eq!(c.state, 4);
+        assert_eq!(c.switch(Some(ms(35_100))), Switch::Freed, "silent 30 s already: freed at the first state-4 read");
+        assert_eq!(c.state, 0);
+        // a datagram read restarts the silence (taken path)
+        let mut c = RtConn { last_recv: ms(0), ..RtConn::default() };
+        c.record_read(ms(20_000), Rd::Data { flags: 0xC1, len: 26 });
+        assert_eq!(c.switch(Some(ms(40_000))), Switch::Kept);
+        // the key exchange's datagram (80 bytes) stamps nothing
+        c.record_read(ms(45_000), Rd::Data { flags: 0x40, len: 80 });
+        assert_eq!(c.switch(Some(ms(50_001))), Switch::Silent);
+    }
+
+    #[test]
+    fn silence_reads() {
+        // (lane n29) RT's reads past the flush gate in a quiet connected update (`conn` 4), by state -- the record ctc4/1's
+        // `rt_time_elapsed_msecs` counts less the metric's one: 12 four (the gate, the keep-alive, the switch, rt_p2p's),
+        // 2 two (16856), 4 three (16858), 0 one (16859 on: the flush returns before its gate)
+        let reads = |state: u8, last_recv: (u32, u32)| {
+            let mut c = Census::new(0, 2000);
+            c.conn = 4;
+            c.conn_rt = Some(RtConn { state, last_recv, ..RtConn::default() });
+            c.conn_rt.as_mut().unwrap().last_send = c.rt_read();
+            let ns = c.ns;
+            let (_, out) = c.update_conn(&crate::census::Between::default(), &ConnUpdate::default(), &mut |_| 0);
+            assert!(out.is_empty());
+            // L1, then the connection's reads, then tNow and L3, L4, NetGetTime's
+            ((c.ns - ns) / crate::clock::READ_NS - 1 - 4, c.conn_rt.as_ref().unwrap().state, c.left)
+        };
+        let now = Census::new(0, 2000).stamp_at(2000);
+        assert_eq!(reads(12, now), (4, 12, 0));
+        assert_eq!(reads(2, now), (2, 4, 1), "event 6: the peer left");
+        assert_eq!(reads(4, now), (3, 4, 0), "the switch reads; not yet 10 s (the free: `silence`)");
+        assert_eq!(reads(0, now), (1, 0, 0));
+    }
 
     #[test]
     fn flush_gate() {

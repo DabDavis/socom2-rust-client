@@ -69,6 +69,11 @@ pub type SealSrc = Box<dyn FnMut(usize) -> Option<Vec<u8>> + Send>;
 /// remote a tick ahead after every read.
 pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32) + Send>;
 
+/// (lane n29) The play's `mp_winner` valve by tick index, as the frame of that tick STARTS (blocking until given):
+/// CMission::Tick's UpdateLocalGame writes it into the session master's game object (`m_1e`) before the frame's
+/// objectives run, so the update after tick k carries the value frame k began with.
+pub type GameSrc = Box<dyn FnMut(usize) -> Option<u8> + Send>;
+
 fn hexs(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -97,6 +102,11 @@ struct Live {
     /// trace) -- a file read whole, or the SEAL ticked in this process (`run`'s stream: blocks until that tick is made).
     seal_src: Option<SealSrc>,
     seal_applied: bool,
+    /// (lane n29) The play's `mp_winner` by tick ([`GameSrc`]); the session master's game object once this side became
+    /// master (its index), and the bytes it is made from (pending until the update that closed the connection is done)
+    game_src: Option<GameSrc>,
+    game_obj: Option<u16>,
+    takeover: Option<Vec<u8>>,
     /// (lane n23) The receiving half (`net::recv::Feed`'s session and DME object table): the port's datagrams as RT reads
     /// them, this side's sends for the session's keys and its own client index.
     rx: net::recv::Feed,
@@ -316,9 +326,30 @@ impl Harness {
                                 l.sender.set_field(0, f.id, &obj[f.offset..f.offset + f.size]);
                             }
                         }
+                        // (lane n29) CMission::Tick's UpdateLocalGame: the game object's winner as the frame began
+                        if let (Some(_), Some(Some(k)), Some(src)) = (l.game_obj, l.seal.as_ref().and_then(|q| q.front().copied()), l.game_src.as_mut())
+                            && let Some(w) = src(k)
+                        {
+                            l.sender.set_field(4, 9, &[w]);
+                        }
                         l.seal_applied = true;
                     }
-                    if let net::record::Event::TimeNet { time, .. } = ev {
+                    if let net::record::Event::TimeNet { field, time } = ev {
+                        // (lane n29) the connection closed in this update: its client leaves before the `time net`
+                        if l.rx.leaves.contains(&field) {
+                            let host_game = l.rx.rx.objects.get(&0).filter(|o| o.class == 4).map(|o| o.data.clone());
+                            let evs = l.rx.leave();
+                            // (lane n29) zDoClientLeavesCallback: the master left and this side is the new one --
+                            // ftsNetworkGameInit makes its game object (CreateLocalGame, then UpdateLocalGame) in the
+                            // next frame, after this update. Its bytes besides the winner are STAND-INS: the host's last
+                            // game object (the CZNetGame this side mirrored); the record checks only the winner's field
+                            // update (no connection: no datagram shows the rest)
+                            let me = l.rx.rx.my_client;
+                            if evs.iter().any(|e| matches!(e, net::recv::Event::Master { client } if Some(*client) == me)) {
+                                l.takeover = host_game;
+                            }
+                            eprintln!("vlan_join: field {field}: the connection closed (rt_udp's 30 s silence): {evs:?}");
+                        }
                         l.rx.rx.now = time;
                         // (lane n28) the remote SEAL as the next frame's tick sees it: this update's reads and net time
                         if let (Some(front), Some(sink)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.remote.as_mut()) {
@@ -340,6 +371,20 @@ impl Harness {
                         l.take_in();
                     }
                     l.sender.event(&ev, &mut l.outs, &mut l.ins, t);
+                    // (lane n29) the update that closed the connection done: the new master's game object made, its winner
+                    // the value the next frame begins with (the seal queue's front: that frame's tick)
+                    if matches!(ev, net::record::Event::TimeNet { .. })
+                        && let Some(mut data) = l.takeover.take()
+                    {
+                        let k = l.seal.as_ref().and_then(|q| q.front().copied()).flatten();
+                        if let (Some(k), Some(src), Some(r)) = (k, l.game_src.as_mut(), net::recv::field_range(4, 9))
+                            && let Some(w) = src(k)
+                        {
+                            data[r.start] = w;
+                        }
+                        l.game_obj = l.sender.create_unconnected(4, b"GameObject", data);
+                        eprintln!("vlan_join: field {}: the new session master's game object made: {:?}", ev.field(), l.game_obj);
+                    }
                 }
                 l.at += 1;
             }
@@ -603,12 +648,12 @@ fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
 }
 
 fn main() {
-    run(std::env::args().collect(), None, None);
+    run(std::env::args().collect(), None, None, None);
 }
 
 /// (lane n23) The harness: `a` its arguments (`DIR RECORD [lobby|dme] [CENSUS]`), `stream` the play's own SEAL ticked by
 /// the caller (the object after each tick, by tick index; blocking until made) -- else VLAN_SEAL's.
-pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>) {
+pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>) {
     let (dir, rec) = (&a[1], &a[2]);
     let dme = a.get(3).is_some_and(|m| m == "dme");
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
@@ -698,7 +743,11 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
             sender.play = true;
             q
         });
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, rx: net::recv::Feed::new(key.clone().expect("the software key")), remote, rx_tally: [0; 6], rx_fail: vec![] }
+        // (lane n29) the receiving half's leaves: rt_udp's silence over the record's own clock (the update whose tick
+        // closes the connection: NetClientLeaves there)
+        let mut rx = net::recv::Feed::new(key.clone().expect("the software key"));
+        rx.leaves = ui::netclock::silence(&log, key.as_ref()).map(|s| s.leaves()).unwrap_or_default();
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
     let me = if host { [10, 0, 0, 1] } else { [10, 0, 0, 2] };
@@ -792,6 +841,14 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
             break;
         }
     }
+    // (lane n29) the port gone (its run over: the peer left) and a remote SEAL handed to the viewer: the record's
+    // updates run on with nothing coming in -- the silence rt_udp hears, the leave at its update (`Feed::leaves`), the
+    // sink told the object is gone
+    if h.send.as_ref().is_some_and(|l| l.remote.is_some()) {
+        let at = h.next;
+        h.run_sender(u32::MAX);
+        eprintln!("vlan_join: the port gone at field {at}: the record's updates run on to its end, nothing in");
+    }
     let _ = &h.want;
     let left: usize = h.replayed.values().map(Vec::len).sum::<usize>() + h.made.values().map(Vec::len).sum::<usize>();
     eprintln!(
@@ -819,6 +876,9 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
             "vlan_join: the receiving half: in {} taken / {} not, out {} / {}; my client {:?}; objects {objs:?}; the remote SEAL handed {} times, absent {}; {:?}",
             l.rx_tally[0], l.rx_tally[1], l.rx_tally[2], l.rx_tally[3], l.rx.rx.my_client, l.rx_tally[4], l.rx_tally[5], l.rx_fail
         );
+        for p in &l.rx.problems {
+            eprintln!("  the receiving half: {p}");
+        }
         for d in l.sender.report.divergences.iter().take(3) {
             eprintln!("  send side DIVERGED: {d}");
         }

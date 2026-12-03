@@ -125,6 +125,9 @@ pub struct Census {
     pub(crate) after: u32,
     /// (lane n16) rt_udp's connection as the clock sees it ([`crate::rtconn`]), once one is up.
     pub conn_rt: Option<crate::rtconn::RtConn>,
+    /// (lane n29) Peers the connection's close has made leave (rt_udp's event 6 -> rt_p2p's `pfnLeave`): the caller
+    /// takes them (DME's `func_0061D7A8` event 1 -> `func_006164E0`, NetClientLeaves).
+    pub left: u32,
     /// (lane n16) DME's ping requests sent and not yet answered.
     pub ping_out: u32,
     /// Reads taken from a record, by source (counts of reads).
@@ -148,7 +151,7 @@ impl Census {
     pub fn new(first: i64, base: i64) -> Self {
         let mut rt = Rt::new(cop0_count(first));
         rt.set_base(cop0_count(base));
-        Census { ns: base, rt, metric_start: None, metric_on: false, metric_ns: 0, voice: 0, conn: 0, after: 3, conn_rt: None, ping_out: 0, last_made: false, taken: BTreeMap::new(), made: 0, taken_updates: 0 }
+        Census { ns: base, rt, metric_start: None, metric_on: false, metric_ns: 0, voice: 0, conn: 0, after: 3, conn_rt: None, left: 0, ping_out: 0, last_made: false, taken: BTreeMap::new(), made: 0, taken_updates: 0 }
     }
 
     /// A main-thread read of a timer (no RT stamp).
@@ -160,6 +163,12 @@ impl Census {
     pub fn rt_read(&mut self) -> (u32, u32) {
         self.ns += READ_NS;
         self.rt.update(cop0_count(self.ns))
+    }
+
+    /// (lane n29) RT's stamp at the clock's present instant, the model's own state untouched (a read the caller places
+    /// there: `rt_time_start(tLastRecv)` at a connection's making, a taken update's switch read at its tNow).
+    pub fn stamp_at(&self, ns: i64) -> (u32, u32) {
+        self.rt.clone().update(cop0_count(ns))
     }
 
     /// RT's stamp at a read placed outside the model (a record's), the clock moved to it.

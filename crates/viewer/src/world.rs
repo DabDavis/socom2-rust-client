@@ -35,7 +35,8 @@ impl Scene {
         };
         let Some(world) = self.world.as_mut() else { return false };
         // (lane loop2) a replay's valves (CMission::ReOpen_Load's: `Scene::replay_state`), else none
-        let carried = self.replay.as_ref().map_or(vec![], |r| r.valves.clone());
+        // (lane n29) a LAN round's: the online game's (`lanremote::online_valves`)
+        let carried = self.replay.as_ref().map_or_else(|| self.lan_valves.clone(), |r| r.valves.clone());
         let mut m = client::mzanim::Mission::new_typed(&mz, &cz, &carried, &mut world.tree, &mut self.engine.assets);
         m.set_image(&self.ovl.ftscore);
         m.set_aimaps(maps.clone());

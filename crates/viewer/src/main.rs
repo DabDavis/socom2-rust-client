@@ -159,6 +159,8 @@ struct Scene {
     /// (lane loop2) The mission played again (the exit screen's ReplayMission, the pause menu's restart): the stream
     /// and the valves the next start takes (`Scene::replay_state`).
     replay: Option<Replay>,
+    /// (lane n29) a LAN record's online game valves (`lanremote::online_valves`): the mission's ZAnim starts with them
+    lan_valves: Vec<ui::exec::Valve>,
     /// (lane loop2) CCoreState::Tick's `hide`: the camera's entity (the player) taken out of RenderWorld while the
     /// camera is in first person (`m_camera_mode == 3`) -- the world child to hide, set by each play frame.
     hide_child: Option<usize>,
@@ -329,6 +331,7 @@ impl Scene {
             collide: Default::default(),
             tlive: None,
             lanr: None,
+            lan_valves: vec![],
             ai_trig: Default::default(),
             census_quat: Default::default(),
             blink_made: Default::default(),
@@ -1105,6 +1108,41 @@ impl Scene {
         }
     }
 
+    /// (lane n29) Frame `k`'s start (its tick `tick`): the remote SEAL's object freed by the update that ended the frame
+    /// before (its client left: NetClientLeaves) -> RemoteSealDeletionCallback -> CZSealBody::Destroy -- dead, team 0, id
+    /// invalid, state 8, ticked no more -- before the frame's target lists and sensing read it (ctc4/1: 16856's update,
+    /// frame 3638).
+    fn lan_gone(&mut self, k: usize, tick: usize) {
+        let Some(l) = self.lanr.as_mut() else { return };
+        if l.body.remote.is_none() || l.body.gone.is_some() {
+            return;
+        }
+        let gone = match l.vlan.as_mut() {
+            Some(v) => v(tick, false).1,
+            None => l.gone.is_some_and(|g| k >= g),
+        };
+        if !gone {
+            return;
+        }
+        eprintln!("[n29] the remote SEAL {} deleted at frame {k} (its client left: NetClientLeaves freed the object; CZSealBody::Destroy)", l.idx);
+        l.body.gone = Some(k);
+        if let Some(r) = l.body.remote.as_mut() {
+            r.destroy();
+        }
+        let my_team = self.collide.lan.as_mut().map(|s| {
+            s.destroyed = true;
+            s.my_team
+        });
+        // Destroy's theMission.RefreshTeamValves(): its team mask 0 -- counted on none
+        if let (Some(m), Some(t)) = (self.mz.as_mut(), my_team) {
+            m.set_lan_teams(t, None);
+            eprintln!(
+                "[n29] frame {k}: the team valves after the Destroy: {}",
+                m.z.valves.iter().filter(|v| v.name.starts_with(b"aiteam") && v.value != 0).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
+
     /// (lane n26) A LAN round's remote SEAL's frame (`lanremote`): the frame's object -- the record's, or the live harness's
     /// (every field taken up) -- its body ticked with the local SEAL as its online CollidePlayers target (its node's place
     /// as the last frame ended, `local_pos`), then its posed body handed to the camera's reticle cast.
@@ -1116,10 +1154,12 @@ impl Scene {
                 // (lane n28) its PickVariant draws the record's for the frame, as the player's are live (`rec_draws`)
                 Some(v) => {
                     let draws = l.objs.get(k).and_then(|o| o.as_ref()).map(|o| o.draws.clone()).unwrap_or_default();
-                    v(p.ticks.saturating_sub(1) as usize).map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws, pose: None, lod: None })
+                    v(p.ticks.saturating_sub(1) as usize, true).0.map(|(obj, now)| lanremote::RecObj { fields: vec![-1], blends: vec![], obj, now, draws, pose: None, lod: None })
                 }
                 None => l.objs.get_mut(k).and_then(|o| o.take()),
             };
+            // (lane n29) destroyed (`lan_gone`, at the frame's start): ticked no more
+            let o = o.filter(|_| l.body.gone.is_none());
             // (lane n27) the camera SEAL's UpdateLODFlags on it this frame (lod_frame ran in the player's PreTick)
             l.body.lod = self.lod.remote.map(|f| (f & sim::tlist::LOD_INTERP != 0, f & sim::tlist::LOD_LEAN != 0, f & sim::tlist::LOD_RECOIL != 0));
             if let (Some(o), Some(w)) = (o, self.world.as_ref()) {
@@ -3805,6 +3845,26 @@ fn main() {
         let mut round = 0u32;
         loop {
             s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+            // (lane n29) a LAN round: the online game's valves as its mission starts (the record's front end's,
+            // then OnMissionStart's)
+            if std::env::var("PADREC_REMOTE").is_ok()
+                && let Some(d) = pos("--pad-rec").and_then(|i| args.get(i + 1))
+            {
+                let read = |va: u32, n: usize| s.ovl.zsealetc.at(va, n).map(|b| b.to_vec());
+                let r = gamez::runlog::read(format!("{d}/run.log"))
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| lanremote::online_valves(&String::from_utf8_lossy(&b), net::crypt::KeyPair::software(read).ok_or("OVL2's software key pair")?));
+                match r {
+                    Ok(v) => {
+                        eprintln!(
+                            "[n29] the online game's valves at the mission's start: {}",
+                            v.iter().map(|x| format!("{}={}", String::from_utf8_lossy(&x.name), x.value)).collect::<Vec<_>>().join(" ")
+                        );
+                        s.lan_valves = v;
+                    }
+                    Err(e) => eprintln!("[n29] the online game's valves not read ({e}): the mission's script starts without them"),
+                }
+            }
             let mut p = s.start_play(&seed, play_mission).unwrap_or_else(|e| panic!("[play] {e}"));
             let mut t = Times::default();
             let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
@@ -3857,15 +3917,24 @@ fn main() {
                         .lines()
                         .filter_map(|l| l.split_once(' ').map(|(a, f)| (a.to_string(), f.to_string())))
                         .collect();
-                    let objs = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx, &callers);
+                    let (objs, gone) = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx, &callers);
                     eprintln!("[n25] the remote SEAL {idx}'s object on {} of {} frames of the record", objs.iter().filter(|o| o.is_some()).count(), objs.len());
                     let pid = std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-                    s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, vlan: None, idx, pid, off: vec![] });
+                    s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, gone, vlan: None, idx, pid, off: vec![] });
                 }
                 match r {
                     Ok((my_team, its_team)) => {
                         eprintln!("[n24] the LAN round's teams (the personas'): this side {my_team:08x}, the remote SEAL {its_team:08x}");
-                        s.collide.lan = Some(follow::LanSight { my_team, its_team, now: None, parts: None });
+                        s.collide.lan = Some(follow::LanSight { my_team, its_team, now: None, parts: None, destroyed: false });
+                        // (lane n29) RefreshTeamValves over the round: the player on its persona's team, the remote SEAL
+                        // counted (made before the round's first frame: ctc4/1's 11382, frame 0 at 11399)
+                        if let Some(m) = s.mz.as_mut() {
+                            m.set_lan_teams(my_team, Some(its_team));
+                            eprintln!(
+                                "[n29] the LAN round's team valves: {}",
+                                m.z.valves.iter().filter(|v| v.name.starts_with(b"aiteam") && v.value != 0).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" ")
+                            );
+                        }
                     }
                     Err(e) => eprintln!("[n24] the LAN round's teams not read ({e}): the remote SEAL not in the target lists"),
                 }
@@ -3896,17 +3965,34 @@ fn main() {
                 });
                 let a = vec!["vlan_join".to_string(), dir.clone(), format!("{rec}/run.log"), "dme".to_string()];
                 let (rtx, rrx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>, u32)>();
-                vlan_remote = Some(VlanRemote { rx: rrx, last: None, next: None, done: false });
+                vlan_remote = Some(VlanRemote { rx: rrx, last: None, next: None, done: false, seen: false });
                 // (lane n26) the remote SEAL's source by tick (`lanremote::Live`)
                 let sink: vlan_join::RemoteSink = Box::new(move |k: usize, obj: Option<Vec<u8>>, now: u32| {
                     let _ = rtx.send((k, obj, now));
                 });
+                // (lane n29) the play's mp_winner as each frame starts (`vlan_join::GameSrc`: the new session master's game object)
+                let (gtx, grx) = std::sync::mpsc::channel::<(usize, u8)>();
+                let _ = play::VLAN_GAME.set(std::sync::Mutex::new(gtx));
+                let mut won: Vec<u8> = vec![];
+                let game: vlan_join::GameSrc = Box::new(move |k: usize| {
+                    while won.len() <= k {
+                        match grx.recv() {
+                            Ok((t, w)) if t == won.len() => won.push(w),
+                            Ok(_) => {}
+                            Err(_) => return None,
+                        }
+                    }
+                    won.get(k).copied()
+                });
                 eprintln!("[vlan] the live harness on {dir} (the record {rec}), its play feed this process's player, the remote SEAL the network's");
-                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink)))
+                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game)))
             });
             // (lane n26) the remote SEAL's object by tick from the live harness (`lanremote::Live::vlan`)
             if let (Some(mut v), Some(l)) = (vlan_remote.take(), s.lanr.as_mut()) {
-                l.vlan = Some(Box::new(move |k| v.obj(k)));
+                l.vlan = Some(Box::new(move |k, past| {
+                    let o = v.obj(k, past);
+                    (o, v.gone())
+                }));
             }
             let mut rec_hits: Vec<padrec::Hit> = vec![];
             let mut rec_cast_parted = 0u32;
@@ -4246,6 +4332,14 @@ fn main() {
                     // velocity: a stand-in), its state the object's desired state (a stand-in: the body's own lags it)
                     // (lane n25) the remote SEAL's body where the last frame left it (`lanremote`: made and ticked here);
                     // the record's S line before it is made or once refused (said there)
+                    // (lane n29) its object freed by the update before this frame: destroyed before the frame reads it
+                    s.lan_gone(k as usize, p.ticks as usize);
+                    // (lane n29) the live harness's game object: mp_winner as this frame begins (CMission::Tick's
+                    // UpdateLocalGame runs before the frame's objectives)
+                    if let Some(tx) = play::VLAN_GAME.get() {
+                        let w = s.mz.as_ref().and_then(|m| m.z.valves.iter().find(|v| v.name == b"mp_winner")).map_or(0, |v| v.value as u8);
+                        let _ = tx.lock().unwrap().send((p.ticks as usize, w));
+                    }
                     let rec_remote = k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote);
                     let body_now = s.lanr.as_ref().and_then(|l| l.body.now());
                     if let (Some((np, ..)), Some((rp, ..)), Some(l)) = (body_now, rec_remote, s.lanr.as_mut()) {
@@ -4311,7 +4405,8 @@ fn main() {
                         if let Some(l) = s.lanr.as_ref()
                             && let Some(rp) = l.body.remote.as_ref().filter(|_| l.body.refused.is_none())
                         {
-                            ours.push(diverge::Seal::of(l.idx as u32, &rp.player));
+                            // (lane n29) destroyed: CEntity::invalidId
+                            ours.push(diverge::Seal::of(rp.id(l.idx), &rp.player));
                         }
                         dv.frame(k, &r.frames[k as usize].seals, &ours);
                         let (n, last) = s.mz.as_ref().map_or((0, None), |m| {
@@ -5659,6 +5754,8 @@ struct VlanRemote {
     /// (lane n28) a state already taken numbered past the frame asked
     next: Option<(usize, Option<Vec<u8>>, u32)>,
     done: bool,
+    /// (lane n29) a state with the remote SEAL taken: None after it is the object freed (its client left)
+    seen: bool,
 }
 
 impl VlanRemote {
@@ -5666,12 +5763,20 @@ impl VlanRemote {
     /// k's own update, its reads taken), known once one numbered past k arrives -- which the harness sends at frame k + 1's
     /// update before it waits for this side's tick k. None before the remote SEAL is made. (lane n28: n23-n27 took the
     /// update AFTER frame k's, its reads included: the joiner's remote a tick ahead after each read.)
-    fn obj(&mut self, k: usize) -> Option<(Vec<u8>, u32)> {
+    ///
+    /// (lane n29) `past` false: stop at the first state numbered k (the frame's START, before its tick: the state
+    /// numbered k + 1 needs this side's tick k, so waiting past k there waits on itself -- jvn4/jvn5 hung at frame 1).
+    /// A later call with `past` goes on reading from there.
+    fn obj(&mut self, k: usize, past: bool) -> Option<(Vec<u8>, u32)> {
         loop {
+            if !past && self.last.as_ref().is_some_and(|m| m.0 == k) {
+                break;
+            }
             if let Some(n) = &self.next {
                 if n.0 > k {
                     break;
                 }
+                self.seen |= n.1.is_some();
                 self.last = self.next.take();
                 continue;
             }
@@ -5679,12 +5784,20 @@ impl VlanRemote {
                 break;
             }
             match self.rx.recv() {
-                Ok(m) if m.0 <= k => self.last = Some(m),
+                Ok(m) if m.0 <= k => {
+                    self.seen |= m.1.is_some();
+                    self.last = Some(m);
+                }
                 Ok(m) => self.next = Some(m),
                 Err(_) => self.done = true,
             }
         }
         let (_, obj, now) = self.last.as_ref()?;
         Some((obj.clone()?, *now))
+    }
+
+    /// (lane n29) The last state taken has no remote SEAL after one had it: the object freed (NetClientLeaves).
+    fn gone(&self) -> bool {
+        self.seen && self.last.as_ref().is_some_and(|m| m.1.is_none())
     }
 }

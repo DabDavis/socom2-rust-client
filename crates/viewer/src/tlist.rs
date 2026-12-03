@@ -13,8 +13,8 @@
 //! census order too). Seeded at the first frame as every record's first `I` line has it: m_target_inc every entity,
 //! in m_list order, every flag on (the changes since creation then applied as calls).
 //!
-//! Refused (the lists then answer `Err` with the reason, and every consumer refuses rather than guessing): a SEAL's
-//! death (the corpse's fade -- seal_ai.cpp's m_6f0 against times[3] while appCamera->m_bc -- takes it out of the
+//! Refused (the lists then answer `Err` with the reason, and every consumer refuses rather than guessing): an AI SEAL's
+//! death (lane n29: a remote SEAL's is not -- it has no fade, `SealIn::remote`) (the corpse's fade -- seal_ai.cpp's m_6f0 against times[3] while appCamera->m_bc -- takes it out of the
 //! lists later: not modelled), a turret whose yaw joint or fire point was not found (its m_posW), and anything
 //! `Lists::update` refuses.
 
@@ -264,6 +264,10 @@ pub(crate) struct SealIn {
     /// are `asleep`'s)
     pub upd: bool,
     pub inc: bool,
+    /// (lane n29) another console's SEAL (a CRemoteCtrl, no CSealCtrlAi): dead, it has no corpse's fade (m_6f0 is the AI
+    /// controller's) and keeps its flags -- CZSealBody::Destroy's dead remote stays in the lists, updating and included
+    /// (ctc4/1's `[sn] E 4294967295 2 1 1 0 0` and `L 102 n 1 4294967295` to the record's end)
+    pub remote: bool,
 }
 
 impl Live {
@@ -314,7 +318,7 @@ impl Live {
             })
             .collect();
         for (j, s) in seals.iter().enumerate() {
-            if !s.alive {
+            if !s.alive && !s.remote {
                 self.refused = Some(format!(
                     "SEAL {j} died (the corpse's fade out of the target lists -- m_6f0 against times[3] -- not modelled)"
                 ));

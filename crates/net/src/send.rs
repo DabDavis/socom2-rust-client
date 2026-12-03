@@ -359,6 +359,11 @@ pub struct Sender {
     pub own_class: Option<u8>,
     /// (lane n21) Only objects of this class are passed as own (past the front end: the SEAL, not the persona).
     pub own_only: Option<u8>,
+    /// (lane n29) Classes passed as own besides [`Sender::own_only`]'s: the objects [`Sender::create_unconnected`] made.
+    own_extra: Vec<u8>,
+    /// (lane n29) Objects made with no connection up (the new session master's game object after its one peer left):
+    /// DME's object pass takes them whole at the next update with no one to send to ([`Sender::own_pass`]).
+    unconnected: Vec<u16>,
     /// (lane n22) A played round (this side's own SEAL): a record send this side made nothing for sends nothing (the
     /// record's bytes, its SEAL's places, never reach the peer).
     pub play: bool,
@@ -394,7 +399,7 @@ pub struct Wire {
 impl Sender {
     pub fn new(sw: KeyPair) -> Self {
         let rec = Session::new(sw.clone());
-        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_class: None, own_only: None, play: false, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None, gate_model: false, rsa_public: None }
+        Sender { sw, rec, conns: BTreeMap::new(), app: Vec::new(), in_update: false, last_time: 0, ping_slots: [false; 32], ping_round: 0, field: 0, report: Report::default(), wire: None, last_gen: None, client: None, objects: Vec::new(), peer_client: 0, ahead: Vec::new(), pending: Vec::new(), own_fields: false, own_class: None, own_only: None, own_extra: Vec::new(), unconnected: Vec::new(), play: false, own_passed: Vec::new(), own_made: Vec::new(), own_want: Vec::new(), mt: None, gate_model: false, rsa_public: None }
     }
 
     fn key(&self, peer: &str) -> Option<RcKey> {
@@ -520,7 +525,7 @@ impl Sender {
                 // (lane n11) an object of this client's whose bytes the caller keeps: the record's line is the
                 // comparison, the update DME's own pass over the caller's bytes
                 self.own_pass(next_time, index.wrapping_add(1));
-                if self.own_fields && self.client.as_ref().is_some_and(|c| c.objects.iter().any(|o| o.index == *index && !o.taken && self.own_only.is_none_or(|k| k == o.class))) {
+                if self.own_fields && self.client.as_ref().is_some_and(|c| c.objects.iter().any(|o| o.index == *index && !o.taken && (self.own_only.is_none_or(|k| k == o.class) || self.own_extra.contains(&o.class)))) {
                     self.own_want.push((*index, *class, *n, pairs.clone()));
                     return;
                 }
@@ -982,6 +987,20 @@ impl Sender {
         }
     }
 
+    /// (lane n29) `zNetCreateObject` with no connection up: the object is this side's (its field pass the caller's bytes,
+    /// the record's `field out` lines the comparison), taken whole by the next update's object pass with no one to
+    /// send to. Answers its index (`None`: no DME client here).
+    pub fn create_unconnected(&mut self, class: u8, name: &[u8], data: Vec<u8>) -> Option<u16> {
+        let cl = self.client.as_mut()?;
+        let i = cl.create(class, name, data, self.last_time as i32, false);
+        if !self.own_extra.contains(&class) {
+            self.own_extra.push(class);
+        }
+        self.unconnected.push(i);
+        *self.report.instants.entry("zNetCreateObject (no connection)").or_default() += 1;
+        Some(i)
+    }
+
     /// (lane n21) The game's write of one field of this side's object(s) of `class` (UpdateLocalSeal's).
     pub fn set_field(&mut self, class: u8, id: u8, bytes: &[u8]) {
         if let Some(cl) = self.client.as_mut() {
@@ -1005,8 +1024,18 @@ impl Sender {
         // (lane n14) DME's pass goes by object index (`func_0061A488`): at an update the record shows for object k our
         // objects through k are passed (k's own, if ours), the rest later -- the host's persona (1) after its game
         // object's (0, the record's) major-state update, as the record sends them
+        // (lane n29) `func_0061BA10`'s object pass first: an object never sent whole is taken whole now -- with no
+        // connection up, to no one (its fields stamped, its bytes kept: the field pass compares from here)
+        for i in std::mem::take(&mut self.unconnected) {
+            if cl.take_whole(i, now) {
+                *self.report.made.entry("FullUpdate (no connection: to no one)").or_default() += 1;
+            } else {
+                self.unconnected.push(i);
+            }
+        }
         let only = self.own_only;
-        let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken && o.index < below && !self.own_passed.contains(&o.index) && only.is_none_or(|k| k == o.class)).map(|o| o.index).collect();
+        let extra = &self.own_extra;
+        let idx: Vec<u16> = cl.objects.iter().filter(|o| !o.taken && o.index < below && !self.own_passed.contains(&o.index) && (only.is_none_or(|k| k == o.class) || extra.contains(&o.class))).map(|o| o.index).collect();
         self.own_passed.extend(&idx);
         let mut recs = vec![];
         for i in idx {

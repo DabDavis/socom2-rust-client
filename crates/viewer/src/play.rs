@@ -37,6 +37,9 @@ const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim:
 /// (lane n23) `--vlan`: the player's SealState object after each tick, to the live harness's thread (its play feed).
 pub static VLAN_FEED: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, Vec<u8>)>>> = std::sync::OnceLock::new();
 
+/// (lane n29) `--vlan`: the play's mp_winner as each frame starts, by tick index (the harness's `GameSrc`).
+pub static VLAN_GAME: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, u8)>>> = std::sync::OnceLock::new();
+
 pub static PADREC_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 pub struct Play {

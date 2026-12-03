@@ -82,6 +82,16 @@ pub(crate) struct LanSight {
     pub now: Option<([f32; 3], i32, [f32; 4], [f32; 3])>,
     /// (lane n25) its posed parts (`lanremote::Body`: the neck the player's sensor ray aims at); None: not made
     pub parts: Option<sim::pose::Parts>,
+    /// (lane n29) CZSealBody::Destroy'd (its client left): still in the census and the target lists, but dead and of no
+    /// team (SetHealth(0), SetTeamMask(0): the records' `[sn] E 4294967295 2 1 1 0 0`)
+    pub destroyed: bool,
+}
+
+impl LanSight {
+    /// (lane n29) Its team mask and whether it is alive as the census holds them.
+    pub fn team_alive(&self) -> (u32, bool) {
+        if self.destroyed { (0, false) } else { (self.its_team, true) }
+    }
 }
 
 /// (lane n24) The two personas' teams of a LAN record (its `[net]` lines): this console's (its persona's FullUpdate, the
@@ -238,6 +248,7 @@ impl Scene {
                     // (lane aibody9) the suspended state's bits (its Tick's SetUpdateTargetList(false), the pop's back)
                     upd: f.ctls.get(j).and_then(|k| k.as_ref()).is_none_or(|k| k.update_targetlist),
                     inc: f.ctls.get(j).and_then(|k| k.as_ref()).is_none_or(|k| k.include_in_targetlist),
+                    remote: false,
                 })
                 .collect();
             // (lane n24) a LAN round: the personas' teams, the remote SEAL after the census (its body for the sensing only)
@@ -250,7 +261,8 @@ impl Scene {
                     }
                 }
                 if let Some((pos, st, quat, vel)) = l.now {
-                    ins.push(crate::tlist::SealIn { pos, team: l.its_team, alive: true, player: false, asleep: false, upd: true, inc: true });
+                    let (team, alive) = l.team_alive();
+                    ins.push(crate::tlist::SealIn { pos, team, alive, player: false, asleep: false, upd: true, inc: true, remote: true });
                     // its parts: its own body's (`lanremote`); the player's pose only before it is made (a STAND-IN, said)
                     let src = crate::collide::BodySrc {
                         child: usize::MAX,
@@ -314,7 +326,7 @@ impl Scene {
                     }
                 }
                 if l.now.is_some() {
-                    seals.push((l.its_team, true));
+                    seals.push(l.team_alive());
                 }
             }
             let seals = seals;

@@ -114,7 +114,12 @@ pub struct Remote {
     /// (lane n26) The SEAL as CreateRemoteSeal made it (its node tree, the type's model): posed by its parts where a
     /// walk meets the body (the camera's CheckDIShoot ray, `sim::aipose::char_node`).
     pub made: gamez::chars::Seal,
+    /// (lane n29) Unmade by [`Remote::destroy`] (its client left): `m_id` `CEntity::invalidId`, no team, dead, state 8.
+    pub destroyed: bool,
 }
+
+/// (lane n29) `CEntity::invalidId`: the id a destroyed SEAL keeps (the records' 4294967295).
+pub const INVALID_ID: u32 = u32::MAX;
 
 /// The six health bytes' locations (IncrementalUpdateRemoteSeal: `m_82` head 0, `m_83` body 3, `m_84` 5, `m_85` 4,
 /// `m_86` 2, `m_87` 1).
@@ -198,7 +203,7 @@ impl Remote {
         let vu0 = sim::body::Vu0::new(&ovl.ftscore).ok_or("the VU0 microcode")?;
         let p = cast.chars.types[ty].health;
         let health = sim::damage::Health { ffc: p[0], armor: p[1], max: p[2], health: 1.0, alive: true };
-        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made })
+        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made, destroyed: false })
     }
 
     /// (lane n5) `IncrementalUpdateRemoteSeal(field)` for the fields the body keeps apart from the object (`field` -1:
@@ -353,6 +358,31 @@ impl Remote {
             _ => return Err(format!("Push Blend kind {kind} (func_005880E0's JumpPush / climb / pop arms): not written")),
         }
         Ok(())
+    }
+
+    /// (lane n29) `CZSealBody::Destroy(seal)` (seal_create.cpp:44, OVL2 0x5998B0) as `RemoteSealDeletionCallback` calls
+    /// it when the SEAL's object is freed (its client left: NetClientLeaves): `SetHealth(0, DEATH_NONE)` -- the health 0
+    /// and, alive till now, OnDeath's `m_isAlive` cleared -- `SetTeamMask(0)`, `m_id = CEntity::invalidId`,
+    /// `BodySetState(8)` (CRemoteCtrl has no OnStateChange of its own: the state stored). The body is not ticked again
+    /// (its object is gone: no CRemoteCtrl::PreTick): its place, quaternion, m_velW and top blend stay as its last tick
+    /// left them -- the records' `[sim] S 4294967295 ... st 8` lines, frozen to the record's end (ctc4/1 3638-3872), its
+    /// `[sn] E` line `2 1 1 0 0`: a target still (in the census and the target lists), dead, team 0.
+    /// NOT here, the world's: the node's name dropped, the projectiles cleared, SealDeleteCleanup, m_time_of_death,
+    /// OnDeath's other work (the kit, the sounds, SetOccupied), `theMission.RefreshTeamValves()`, its unit told (a
+    /// remote SEAL joins none: CreateRemoteSeal's SetJoinedUnit(false)).
+    pub fn destroy(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        sim::damage::set_health(&mut self.health, 0.0);
+        self.player.body.alive = self.health.alive;
+        self.player.body.stack.state = 8;
+        self.destroyed = true;
+    }
+
+    /// The SEAL's id: its object's index (the records' S lines), [`INVALID_ID`] once destroyed.
+    pub fn id(&self, index: u16) -> u32 {
+        if self.destroyed { INVALID_ID } else { index as u32 }
     }
 
     /// One frame of the receiving game: the object's fields, CRemoteCtrl::PreTick's ease (`ease`: the factor of

@@ -437,6 +437,16 @@ that cannot fail will lie).
     as the record made it (`follow::lan_own_seal`: type and items off its own out FullUpdate), not the map's default kit (a
     live run of master's viewer without it or `PADREC_LOADOUT` panicked in its VU1 thread, pipeline.rs:775: not chased). vlan_join's
     `RemoteSink` is numbered by the FRAME that reads it (called at `time net`): frame k's tick sees the update that ended k - 1.
+  - (lane n29) **The live harness and the viewer wait on each other**: the remote SEAL's state numbered k + 1 is sent only after
+    this side's tick k, so a read at a frame's START must stop at the state numbered k (`VlanRemote::obj(k, false)`); waiting
+    past k there hangs both threads at frame 1 (jvn4/jvn5: gdb shows the --vlan closure and `run_sender`'s SealSrc).
+  - (lane n29) **RT's stamps go through ONE Rt in clock order**: converted from the boot's alone, the 14.6 s wraps are lost
+    (`net::rtconn`'s silence read 8,446 ms at 16436). A connection silent past 30 s closes at the update that reads it:
+    ctc4/1's leave is 16856, the record's `[ai] o .. ffffffff` and Channel Status out in that update.
+  - (lane n29) **After the leave there is no connection**: the new master's game object (`Sender::create_unconnected`) is
+    taken whole by the next update with no one to send it to, and only the record's `field out` lines check it -- the
+    winner's field 9 at 16862 is the 50 ms rate from that pass (16858), not a frame's delay. `cargo build -p ui --examples
+    -p viewer` builds NO viewer binary (`--examples` selects targets for every -p): build `-p viewer` alone, check its time.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

@@ -67,7 +67,7 @@ fn mzfree_valves() {
     println!("turrets and vehicles: {:?}", hookups.iter().map(|h| (String::from_utf8_lossy(&h.name).into_owned(), format!("{:08x}", h.team))).collect::<Vec<_>>());
     let unknown_before = zz.unknown_valves.len();
     if nc != "valvesnone" {
-        client::mzfree::refresh_team_valves(&mut zz, &seals, &hookups);
+        client::mzfree::refresh_team_valves(&mut zz, &seals, &hookups, &[]);
     }
     let ours: Vec<(String, i32)> = zz.valves.iter().map(|v| (String::from_utf8_lossy(&v.name).into_owned(), v.value as i32)).collect();
     for d in present {
@@ -150,7 +150,7 @@ fn mzfree_valves() {
             if nc_alive {
                 ss[i].alive = false;
             } else {
-                client::mzfree::kill_seal(&mut z2, &mut ss, &hookups, i);
+                client::mzfree::kill_seal(&mut z2, &mut ss, &hookups, &[], i);
             }
             let changed: Vec<(String, i32)> = z2
                 .valves

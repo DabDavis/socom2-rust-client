@@ -56,6 +56,9 @@ pub struct Object {
     pub class: u8,
     pub owner: i32,
     pub creator: i32,
+    /// (lane n29) `nStatus` (the full update's byte 4): 3 or 4 -- the object outlives its creator (NetClientLeaves hands
+    /// it to the session master), else it is freed with it
+    pub status: u8,
     pub name: [u8; 16],
     pub data: Vec<u8>,
     /// `pnSent`: the net time each field was last taken up.
@@ -86,6 +89,12 @@ pub enum Event {
     /// state is 4 or 5 -> NetClientJoins -> the client event 0 -> `zRemoteClientJoinsCallback`); `valid` the
     /// session's valid clients then (`zNetGetValidGameClientCount`).
     ClientJoins { client: u8, valid: u32 },
+    /// (lane n29) The session master moved (`func_00613158`, its master callback): the master left and this client,
+    /// joined (state 4), took its place (state 5).
+    Master { client: u8 },
+    /// (lane n29) A client left (NetClientLeaves -> the client event 1, `zRemoteClientDisconnectsCallback`); the frees
+    /// and hand-overs of its objects follow.
+    ClientLeaves { client: u8 },
 }
 
 /// A connection's receive state (`RT_UDP_CONN`'s `nRecvSeq`, `x80`, the receive ring's reliable entries).
@@ -115,6 +124,10 @@ pub struct Receiver {
     /// (lane n9) This console's own client state (`pLocal + 20`: its ClientState reports, 4 joined, 5 the
     /// session's host).
     pub my_state: u8,
+    /// (lane n29) The remote clients' states as their ClientState reports set them (`func_0061F518`: `nState`).
+    pub states: BTreeMap<u8, u8>,
+    /// (lane n29) The session master (`func_0061C998`): a client reporting state 5, or this console's own report.
+    pub master: Option<u8>,
 }
 
 fn newer(a: u32, b: u32) -> bool {
@@ -138,7 +151,12 @@ impl Receiver {
                 Record::Dme(Dme::ClientConnects(c)) => {
                     self.my_client.get_or_insert(c.client);
                 }
-                Record::Dme(Dme::ClientState(c)) if Some(c.client) == self.my_client => self.my_state = c.state,
+                Record::Dme(Dme::ClientState(c)) if Some(c.client) == self.my_client => {
+                    self.my_state = c.state;
+                    if c.state == 5 {
+                        self.master = Some(c.client);
+                    }
+                }
                 _ => {}
             }
         }
@@ -228,6 +246,7 @@ impl Receiver {
                     class: h.class,
                     owner: 0,
                     creator: h.creator as i32,
+                    status: h.status,
                     name: [0; 16],
                     data: vec![0; c.size],
                     stamped: vec![0; c.fields.len()],
@@ -238,6 +257,7 @@ impl Receiver {
                 }
                 o.owner = h.owner as i32;
                 o.class = h.class;
+                o.status = h.status;
                 o.name = h.name.0;
                 for f in u.fields() {
                     let rg = field_range(h.class, f.field).unwrap();
@@ -275,6 +295,13 @@ impl Receiver {
                     out.push(Event::ClientJoins { client: u.client, valid });
                 }
             }
+            // (lane n29) func_0061F518: a client's report sets its state; state 5 makes it the master
+            Record::Dme(Dme::ClientState(c)) if Some(c.client) != self.my_client && self.clients.get(&c.client).is_some_and(|k| k.0) => {
+                self.states.insert(c.client, c.state);
+                if c.state == 5 {
+                    self.master = Some(c.client);
+                }
+            }
             Record::Dme(Dme::ObjectFree(i)) => {
                 if self.objects.remove(i).is_some() {
                     out.push(Event::Free { index: *i });
@@ -282,6 +309,64 @@ impl Receiver {
             }
             Record::Dme(d) => *self.ignored.entry(crate::dme::DME_NAMES[d.column() as usize].into()).or_default() += 1,
         }
+    }
+}
+
+impl Receiver {
+    /// (lane n29) NetClientLeaves (clients.c:376), as rt_p2p's leave (event 6: the connection silent past 30 s,
+    /// [`crate::rtconn::Switch::Closed`]) hands it DME (`func_006164E0`): when the client was the master, the joined
+    /// client left (state 4) becomes it (`func_00613158`, its callback: [`Event::Master`]); the client event 1
+    /// ([`Event::ClientLeaves`]); then each object it created, by index: status 3 or 4 handed to the master (its owner
+    /// -1 if it was the client: `RemoteObjectUpdate(-1, i, -2)`), any other freed (`NetFreeRemoteObject`: the class's
+    /// deletion callback, [`Event::Free`]); one only owned by it loses its owner. `func_00613158` picks the joined
+    /// client with the lowest positive value at `0x24`, which no record here carries: with more than one joined client
+    /// left the master is not known and nothing is done (counted in `ignored`) -- the game returns there too when none.
+    pub fn client_leaves(&mut self, client: u8) -> Vec<Event> {
+        let mut out = Vec::new();
+        if Some(client) == self.my_client || !self.clients.contains_key(&client) {
+            return out;
+        }
+        if self.master == Some(client) {
+            let mut joined: Vec<u8> = self.states.iter().filter(|(c, s)| **c != client && **s == 4).map(|(c, _)| *c).collect();
+            if self.my_state == 4 {
+                joined.extend(self.my_client);
+            }
+            let [m] = joined[..] else {
+                *self.ignored.entry("NetClientLeaves: the new master not known".into()).or_default() += 1;
+                return out;
+            };
+            if Some(m) == self.my_client {
+                self.my_state = 5;
+            } else {
+                self.states.insert(m, 5);
+            }
+            self.master = Some(m);
+            out.push(Event::Master { client: m });
+        }
+        self.clients.remove(&client);
+        self.states.remove(&client);
+        out.push(Event::ClientLeaves { client });
+        let c = client as i32;
+        let idx: Vec<u16> = self.objects.keys().copied().collect();
+        for i in idx {
+            let o = self.objects.get_mut(&i).unwrap();
+            if o.creator == c {
+                if matches!(o.status, 3 | 4) {
+                    o.creator = self.master.map_or(-1, |m| m as i32);
+                    if o.owner == c {
+                        o.owner = -1;
+                        out.push(Event::Update { client: -1, index: i, field: -2 });
+                    }
+                } else {
+                    self.objects.remove(&i);
+                    out.push(Event::Free { index: i });
+                }
+            } else if o.owner == c {
+                o.owner = -1;
+                out.push(Event::Update { client: -1, index: i, field: -2 });
+            }
+        }
+        out
     }
 }
 
@@ -361,11 +446,14 @@ pub struct Feed {
     ins: std::collections::VecDeque<crate::record::Line>,
     pub datagrams: usize,
     pub problems: Vec<String>,
+    /// (lane n29) The updates (by field) whose rt_p2p tick closes the connection (`ui::netclock::silence`'s): at the
+    /// update's `time net` the session's one remote client leaves ([`Receiver::client_leaves`]).
+    pub leaves: Vec<u32>,
 }
 
 impl Feed {
     pub fn new(sw: crate::crypt::KeyPair) -> Self {
-        Feed { session: crate::rt::Session::new(sw), rx: Receiver::default(), ins: Default::default(), datagrams: 0, problems: Vec::new() }
+        Feed { session: crate::rt::Session::new(sw), rx: Receiver::default(), ins: Default::default(), datagrams: 0, problems: Vec::new(), leaves: Vec::new() }
     }
 
     /// One line (any): the events it hands the game, with the field they happen at.
@@ -375,7 +463,14 @@ impl Feed {
             return None;
         }
         match rec::event(line)? {
-            rec::Event::TimeNet { time, .. } => self.rx.now = time,
+            rec::Event::TimeNet { field, time } => {
+                // (lane n29) the leave comes in the update, before its `time net` line (the record's [ai] o)
+                let evs = if self.leaves.contains(&field) { self.leave() } else { Vec::new() };
+                self.rx.now = time;
+                if !evs.is_empty() {
+                    return Some((field, evs));
+                }
+            }
             rec::Event::Datagram(l) if l.dir == Dir::In => self.ins.push_back(l),
             rec::Event::Datagram(l) => {
                 // what this end sends: its keys for the session, its own objects' creator byte
@@ -406,6 +501,21 @@ impl Feed {
             _ => {}
         }
         None
+    }
+}
+
+impl Feed {
+    /// (lane n29) The connection closed: the session's one remote client leaves (with more than one, which one the
+    /// connection was is not followed here: nothing, a problem).
+    pub fn leave(&mut self) -> Vec<Event> {
+        let others: Vec<u8> = self.rx.clients.keys().copied().filter(|c| Some(*c) != self.rx.my_client).collect();
+        match others[..] {
+            [c] => self.rx.client_leaves(c),
+            _ => {
+                self.problems.push(format!("a connection closed with {} remote clients", others.len()));
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -498,4 +608,60 @@ pub fn run(text: &str, sw: crate::crypt::KeyPair, mut each: impl FnMut(u32, &Eve
         }
     }
     rep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(creator: i32, owner: i32, status: u8) -> Object {
+        Object { class: 1, owner, creator, status, name: [0; 16], data: vec![0; 4], stamped: vec![] }
+    }
+
+    /// (lane n29) NetClientLeaves: the master (0) leaves a joiner (1, state 4) alone -- the joiner the master, the
+    /// client event, then by index: its status-2 object freed, its status-3 one handed over (owner -1), one it only
+    /// owned unowned; another's left be.
+    #[test]
+    fn client_leaves() {
+        let mut rx = Receiver { my_client: Some(1), my_state: 4, master: Some(0), ..Receiver::default() };
+        rx.clients.insert(0, (true, true));
+        rx.states.insert(0, 5);
+        rx.objects.insert(0, obj(0, 0, 2));
+        rx.objects.insert(3, obj(0, 0, 3));
+        rx.objects.insert(100, obj(1, 0, 2));
+        rx.objects.insert(101, obj(1, 1, 2));
+        let ev = rx.client_leaves(0);
+        assert_eq!(
+            ev,
+            vec![
+                Event::Master { client: 1 },
+                Event::ClientLeaves { client: 0 },
+                Event::Free { index: 0 },
+                Event::Update { client: -1, index: 3, field: -2 },
+                Event::Update { client: -1, index: 100, field: -2 },
+            ]
+        );
+        assert_eq!((rx.my_state, rx.master), (5, Some(1)));
+        assert_eq!((rx.objects[&3].creator, rx.objects[&3].owner), (1, -1));
+        assert_eq!(rx.objects[&101], obj(1, 1, 2));
+        assert!(rx.clients.is_empty());
+        // gone: a second leave does nothing; nor does this console's own
+        assert!(rx.client_leaves(0).is_empty());
+        assert!(rx.client_leaves(1).is_empty());
+    }
+
+    /// Two joined clients left: the new master is the one with the lowest value at 0x24, which no record carries --
+    /// nothing done, counted.
+    #[test]
+    fn client_leaves_master_unknown() {
+        let mut rx = Receiver { my_client: Some(1), my_state: 4, master: Some(0), ..Receiver::default() };
+        rx.clients.insert(0, (true, true));
+        rx.clients.insert(2, (true, true));
+        rx.states.insert(0, 5);
+        rx.states.insert(2, 4);
+        rx.objects.insert(0, obj(0, 0, 2));
+        assert!(rx.client_leaves(0).is_empty());
+        assert_eq!(rx.objects.len(), 1);
+        assert_eq!(rx.ignored.get("NetClientLeaves: the new master not known"), Some(&1));
+    }
 }

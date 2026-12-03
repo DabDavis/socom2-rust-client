@@ -625,7 +625,11 @@ impl Driver {
                     evs.extend(e.sends.iter().filter(|x| x.3).map(|x| (x.0, None, x.1, x.2)));
                     evs.sort_by_key(|x| x.0);
                     if c.conn_rt.is_none() && e.conn_reads + e.conn_sends > 0 {
-                        c.conn_rt = Some(net::rtconn::RtConn::default());
+                        // (lane n29) rt_udp starts tLastRecv at the connection's making (rt_udp.c:679/1837): the first
+                        // of the record's connected events here
+                        let first = e.rd_rec.iter().map(|x| x.0).chain(e.sends.iter().filter(|x| x.3).map(|x| x.0)).min();
+                        let t = rt0.clone().update(net::clock::cop0_count(first.unwrap_or(st.tnow_ns)));
+                        c.conn_rt = Some(net::rtconn::RtConn { last_recv: t, ..net::rtconn::RtConn::default() });
                     }
                     for (ns, r, flags, seq) in evs {
                         let stamp = rt0.update(net::clock::cop0_count(ns));
@@ -653,6 +657,15 @@ impl Driver {
                                     k.record_send(stamp, flags, seq, self.ev.get(i).is_some_and(|x| x.sends.iter().any(|y| y.0 == ns && y.4 == 3)));
                                 }
                             }
+                        }
+                    }
+                    // (lane n29) rt_udp's switch, its read at tNow's stamp (a few reads before it: the same millisecond
+                    // but at a boundary): silence past 30 s, a close, a free
+                    let tn = c.stamp_at(st.tnow_ns);
+                    if let Some(k) = c.conn_rt.as_mut() {
+                        let t = k.switch_reads().then_some(tn);
+                        if k.switch(t) == net::rtconn::Switch::Closed {
+                            c.left += 1;
                         }
                     }
                     // (lane n17) what DME queued here and the record sends later stays in the ring
@@ -721,7 +734,9 @@ impl Driver {
             c.conn = 4;
         }
         if c.conn == 4 && c.conn_rt.is_none() {
-            c.conn_rt = Some(net::rtconn::RtConn::default());
+            // (lane n29) tLastRecv started at the connection's making (rt_udp.c:679/1837): its first read is this update's
+            let t = c.stamp_at(c.ns);
+            c.conn_rt = Some(net::rtconn::RtConn { last_recv: t, ..net::rtconn::RtConn::default() });
         }
         let episode = e.spin_fields > 0 && i > 0 && self.ev.get(i - 1).is_none_or(|p| p.spin_fields == 0);
         if episode {
@@ -842,4 +857,102 @@ impl Resend {
         out.push((e.clone(), t));
         out
     }
+}
+
+/// (lane n29) What rt_udp's silence comes to over a record's own clock ([`silence`]).
+#[derive(Clone, Debug, Default)]
+pub struct Silence {
+    /// Each change the switch made: the update's field, the change, `tLastRecv`'s age (ms) at its tNow.
+    pub changes: Vec<(u32, net::rtconn::Switch, u32)>,
+    /// Updates with the connection made, the oldest `tLastRecv` (age, field) and the field of its last stamp.
+    pub updates: usize,
+    pub oldest: (u32, u32),
+    pub last_stamp: u32,
+    /// The intervals against the record's `time net` lines (each update's field is the line's, by order; the last
+    /// interval, after the last line, has none: one more is whole).
+    pub intervals: (usize, usize),
+}
+
+impl Silence {
+    /// The updates whose tick closes the connection (event 6: rt_p2p's leave -> NetClientLeaves).
+    pub fn leaves(&self) -> Vec<u32> {
+        self.changes.iter().filter(|c| c.1 == net::rtconn::Switch::Closed).map(|c| c.0).collect()
+    }
+}
+
+/// (lane n29) rt_udp's silence held against a LAN clock record (socom-port `PLAT_NET_CLOCK=2`): its connected
+/// datagrams followed through `net::rtconn::RtConn` at their own instants (as [`Driver`]'s taken updates do: each read
+/// and send at the record's clock, RT's stamp over it) and `func_0063F4C8`'s switch run at each update's tNow -- silent
+/// past 30 s (state 2), closed (event 6: the peer's leave), freed. RT's stamp keeps 32-bit Count differences: every
+/// read goes through ONE `Rt` in clock order (converted from the boot's alone the wraps of every 14.6 s gap are lost).
+/// None: not a clock record. On ctc4/1 (the host gone after 15061): silent at 16855, closed at 16856 -- the record's own
+/// leave (`[ai] o`, the remote SEAL's OnDeath) in that update.
+pub fn silence(log: &str, key: Option<&net::crypt::KeyPair>) -> Option<Silence> {
+    use net::rtconn::{RtConn, Switch};
+    let (evs, boot) = events(log, key);
+    let (first, base, _) = boot?;
+    let mut rt = Census::new(first, base).rt;
+    let mut at = |ns: i64| rt.update(net::clock::cop0_count(ns));
+    let fields: Vec<u32> = log
+        .lines()
+        .filter(|l| l.starts_with("[net] ") && l.contains(" time net "))
+        .filter_map(|l| l.split_whitespace().nth(1)?.parse().ok())
+        .collect();
+    let mut out = Silence { intervals: (evs.len(), fields.len()), ..Silence::default() };
+    let mut conn: Option<RtConn> = None;
+    type Item = (i64, Option<Rd>, u8, u32);
+    let follow = |k: &mut RtConn, list: &[Item], at: &mut dyn FnMut(i64) -> (u32, u32), last: &mut u32, field: u32| {
+        for &(ns, r, flags, seq) in list {
+            let stamp = at(ns);
+            let before = k.last_recv;
+            match r {
+                Some(r) => k.record_read(stamp, r),
+                None => k.record_send(stamp, flags, seq, false),
+            }
+            if k.last_recv != before {
+                *last = field;
+            }
+        }
+    };
+    for (i, e) in evs.iter().enumerate() {
+        let field = fields.get(i).copied().unwrap_or(0);
+        let mut ev: Vec<Item> = e.rd_rec.iter().map(|(ns, r)| (*ns, Some(*r), 0, 0)).collect();
+        ev.extend(e.sends.iter().filter(|x| x.3).map(|x| (x.0, None, x.1, x.2)));
+        ev.sort_by_key(|x| x.0);
+        let tnow = record_tnow(e);
+        // the switch runs before tNow (rt_p2p's tick); the object pass's sends come after it
+        let (pre, post): (Vec<Item>, Vec<Item>) = ev.into_iter().partition(|x| tnow.is_none_or(|t| x.0 <= t));
+        if conn.is_none() && e.conn_reads + e.conn_sends > 0 {
+            // rt_udp starts tLastRecv at the connection's making (rt_udp.c:679/1837)
+            let t = at(pre.first().or(post.first()).map_or(0, |x| x.0));
+            conn = Some(RtConn { last_recv: t, ..RtConn::default() });
+        }
+        let Some(k) = conn.as_mut() else {
+            for x in pre.iter().chain(&post) {
+                at(x.0);
+            }
+            if let Some(t) = tnow {
+                at(t);
+            }
+            continue;
+        };
+        follow(k, &pre, &mut at, &mut out.last_stamp, field);
+        let Some(tn) = tnow else {
+            follow(k, &post, &mut at, &mut out.last_stamp, field);
+            continue;
+        };
+        out.updates += 1;
+        let now = at(tn);
+        let age = net::census::elapsed_ms(k.last_recv, now);
+        if age > out.oldest.0 && k.state != 0 {
+            out.oldest = (age, field);
+        }
+        let t = k.switch_reads().then_some(now);
+        let sw = k.switch(t);
+        if sw != Switch::Kept {
+            out.changes.push((field, sw, age));
+        }
+        follow(k, &post, &mut at, &mut out.last_stamp, field);
+    }
+    Some(out)
 }

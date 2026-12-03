@@ -55,9 +55,18 @@ fn pose_parts(line: &str) -> Option<std::collections::BTreeMap<i32, PartBits>> {
 /// (lane n27) `callers`: the record's `callers.txt` (each draw's ra0 named): the draws the remote SEAL's tick made
 /// (`w<index + 1>`) by PickVariant are its frame's `draws`; another caller's (the blink clock: Tick_0's, the LOD's) are
 /// not this body's to make.
-pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, callers: &std::collections::HashMap<String, String>) -> Vec<Option<RecObj>> {
+///
+/// (lane n29) And the frame the object is gone at: rt_udp's silence over the record's own clock (`ui::netclock::silence`)
+/// closes the connection in an update, the remote client leaves there (`net::recv::Receiver::client_leaves`:
+/// NetClientLeaves frees its objects -- the SEAL's deletion callback, RemoteSealDeletionCallback); the first frame
+/// after is the first that finds it gone (ctc4/1: 16856's update, frame 3638 -- the record's `[sn]` lines' SEAL
+/// 4294967295 from there). None from that frame on.
+pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, callers: &std::collections::HashMap<String, String>) -> (Vec<Option<RecObj>>, Option<usize>) {
     use net::recv::Event;
+    let leaves = ui::netclock::silence(log, Some(&key)).map(|s| s.leaves()).unwrap_or_default();
     let mut feed = net::recv::Feed::new(key);
+    feed.leaves = leaves;
+    let mut gone = None;
     let mut out: Vec<Option<RecObj>> = vec![];
     let (mut fields, mut blends) = (vec![], vec![]);
     let (mut draws, mut state) = (vec![], None::<u64>);
@@ -103,9 +112,14 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
             if let Some(m) = line.split(" state major ").nth(1).and_then(|r| r.split(' ').next()).and_then(|x| x.parse::<u8>().ok()) {
                 major = m;
             }
-            if let Some((_, evs)) = feed.line(line) {
+            if let Some((f, evs)) = feed.line(line) {
                 for e in evs {
                     match e {
+                        Event::Master { .. } | Event::ClientLeaves { .. } => eprintln!("[n29] the record's update {f}: {e:?}"),
+                        Event::Free { index: i } if i == index => {
+                            eprintln!("[n29] the record's update {f}: the remote SEAL {index} freed (frame {} finds it gone)", out.len());
+                            gone.get_or_insert(out.len());
+                        }
                         Event::Update { index: i, field, .. } if i == index => fields.push(field),
                         Event::Msg(net::app::Msg::PushBlend(m)) if major == 3 && m.m_0 == index => blends.push(m),
                         _ => {}
@@ -120,7 +134,7 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
             *slot = Some(RecObj { fields: std::mem::take(&mut fields), blends: std::mem::take(&mut blends), obj: o.data.clone(), now: feed.rx.now, draws: std::mem::take(&mut draws), pose: pose.take(), lod: lod.take() });
         }
     }
-    out
+    (out, gone)
 }
 
 /// (lane n26) The LAN round's remote SEAL in the scene: its body, the record's objects by frame or the live harness's
@@ -129,7 +143,10 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
 pub(crate) struct Live {
     pub body: Body,
     pub objs: Vec<Option<RecObj>>,
-    pub vlan: Option<Box<dyn FnMut(usize) -> Option<(Vec<u8>, u32)>>>,
+    /// (lane n29) the frame the record's object is gone at (`record_objects`: its client left, the object freed)
+    pub gone: Option<usize>,
+    /// (lane n29) by tick: the object and net time, and whether it is gone (the harness's receiving half freed it)
+    pub vlan: Option<Box<dyn FnMut(usize, bool) -> (Option<(Vec<u8>, u32)>, bool)>>,
     pub idx: u16,
     pub pid: u32,
     pub off: Vec<f32>,
@@ -159,6 +176,9 @@ pub(crate) struct Body {
     pub lod_frames: (usize, usize),
     /// the flags given against the record's: frames compared, equal, the first difference
     pub lod_rec: (usize, usize, Option<String>),
+    /// (lane n29) the frame its object was found gone at (NetClientLeaves -> RemoteSealDeletionCallback): the body is
+    /// ticked no more. CZSealBody::Destroy on it is step 3's: until then it stands as its last tick left it.
+    pub gone: Option<usize>,
 }
 
 impl Body {
@@ -302,4 +322,60 @@ impl Body {
     pub(crate) fn parts(&self) -> Option<&sim::pose::Parts> {
         Some(&self.remote.as_ref().filter(|_| self.refused.is_none())?.player.ps.parts)
     }
+}
+
+/// (lane n29) The online game's valves as a LAN round's mission starts, for the mission's ZAnim (its `objectives` reads
+/// `player_team`, `mp_timer`, the scores): the valves CZNetGame's Initialize makes or finds (fts_mission.cpp:3998-4040:
+/// `mp_major_game_state` .. `terrs_team_score`) and those its UpdateLocalGame reads, each at the record's front end's
+/// last value (its `[fe] V` lines: the port traces each change the menus make, none once the mission runs -- the
+/// front end this side does not run, as the pad comes from the record), then the online mission's start
+/// (`func_002A6C50`, OnMissionStart): `mp_timer` 1 (CValve::Create's three-argument form sets it), `mp_game_over` 0,
+/// `mp_half_rounds` (mp_max_rounds + 1) / 2, the hostages 0, `mp_penalty` and `total_mp_kills` 0, `mp_score00` /
+/// `mp_score08` the game's `m_120` / `m_124` and `mp_game_type` its type (the host's GameState object as the joiner
+/// holds it at the mission's first frame: RemoteGameUpdateCallback's `m_1f`, `m_20`, the flags' `m_b8`), `mp_winner`
+/// 64. The team valves are RefreshTeamValves' (`set_lan_teams`), not carried. NOT run: the round's clock (`m_max_game_time`
+/// = mp_max_round_time s; at 0 the master sets mp_timer 0, fts_mission.cpp:4741) -- a round past it is not this.
+pub(crate) fn online_valves(log: &str, key: net::crypt::KeyPair) -> Result<Vec<ui::exec::Valve>, String> {
+    const NAMES: [&str; 32] = [
+        "mp_major_game_state", "mp_minor_game_state", "mp_join_game", "player_team", "late_joiner", "mp_45_sec_clock",
+        "mp_x_sec_clock", "mp_prog_timer1", "mp_penalty", "player_join_count", "player_ready_count", "mp_persistent",
+        "mp_bomb", "mp_game_over", "bomb_owner", "mp_round_count", "mp_team_unbalance", "mp_teams_too_big", "mp_spectator",
+        "skip_effects", "mp_half_rounds", "total_mp_kills", "mp_allow_respawn", "mp_max_rounds", "mp_max_round_time",
+        "seals_team_score", "terrs_team_score", "mp_friendly_fire", "EQlimit", "mp_locked_game", "mp_hostages_by_seals",
+        "mp_hostages_by_turds",
+    ];
+    let mut last: std::collections::BTreeMap<&str, i64> = Default::default();
+    let mut feed = net::recv::Feed::new(key);
+    let mut game = None;
+    for line in log.lines() {
+        if let Some(r) = line.strip_prefix("[fe] V ") {
+            let (n, v) = r.rsplit_once(' ').ok_or("a `[fe] V` line without a value")?;
+            if let (Some(k), Ok(v)) = (NAMES.iter().find(|k| **k == n), v.trim().parse::<i64>()) {
+                last.insert(k, v);
+            }
+        } else if line.starts_with("[net] ") {
+            feed.line(line);
+        } else if line.starts_with("[sim] F ") {
+            game = feed.rx.objects.values().find(|o| o.class == 4).map(|o| ui::lan::session::GameObject::from_bytes(&o.data));
+            break;
+        }
+    }
+    let game = game.ok_or("no GameState object held at the mission's first frame")?;
+    for k in ["player_team", "mp_max_rounds", "mp_max_round_time"] {
+        if !last.contains_key(k) {
+            return Err(format!("the record's front end never set `{k}`"));
+        }
+    }
+    last.insert("mp_timer", 1);
+    last.insert("mp_game_over", 0);
+    last.insert("mp_half_rounds", (last["mp_max_rounds"] + 1) / 2);
+    last.insert("mp_hostages_by_seals", 0);
+    last.insert("mp_hostages_by_turds", 0);
+    last.insert("mp_penalty", 0);
+    last.insert("total_mp_kills", 0);
+    last.insert("mp_score00", game.m_1f as i64);
+    last.insert("mp_score08", game.m_20 as i64);
+    last.insert("mp_winner", 64);
+    last.insert("mp_game_type", game.bits(8, 3) as i64);
+    Ok(last.into_iter().map(|(n, v)| ui::exec::Valve { name: n.as_bytes().to_vec(), value: v as u16, ty: 1 }).collect())
 }

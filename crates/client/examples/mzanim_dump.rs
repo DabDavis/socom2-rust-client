@@ -2,7 +2,9 @@
 //! anim's name and its sequences' verbs).
 fn main() {
     let disc = oracle::disc().expect("disc");
-    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).unwrap();
+    // (lane n29) `ZDB=mp2.zdb`: another map's (with its `ZAR`)
+    let zdb = format!("/{}", std::env::var("ZDB").unwrap_or("m51.zdb".into()));
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with(&zdb)).unwrap();
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).unwrap();
     let path = std::env::var("ZAR").unwrap_or("/run/sp/m51/mzanim.zar".into());

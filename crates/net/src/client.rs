@@ -591,6 +591,16 @@ impl Client {
         (n > 0).then(|| (o.class, n, pairs))
     }
 
+    /// (lane n29) `func_0061BA10`'s pass on an object never sent whole, with no one to send it to: sent, its bytes the
+    /// pass's `pOld`, every field stamped `now` (as [`Client::object_pass`] does to all). False if it is not unsent.
+    pub fn take_whole(&mut self, index: u16, now: u32) -> bool {
+        let Some(o) = self.objects.iter_mut().find(|o| o.index == index && !o.sent) else { return false };
+        o.sent = true;
+        o.old = o.data.clone();
+        o.stamped.iter_mut().for_each(|s| *s = now);
+        true
+    }
+
     /// (lane n21) Lay `bytes` over field `id`'s range of object `index` (the game's write of one field).
     pub fn set_field(&mut self, index: u16, id: u8, bytes: &[u8]) {
         if let Some(o) = self.objects.iter_mut().find(|o| o.index == index)
@@ -617,4 +627,30 @@ pub fn position_changed(new: f32, old: f32, ctl: [u8; 2]) -> bool {
         return true;
     }
     d != 0.0 && ctl[0] as i8 as f32 == 0.0 && ctl[1] as i8 as f32 == 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (lane n29) The new session master's game object (ctc4/1's 103): made after the update that closed the connection,
+    /// taken whole by the next update with no one to send it to (16858), its winner written a frame later -- field 9
+    /// is FLASH80 (50 ms): held at the next update (34 ms), sent at the one after (67 ms), the record's `16862 field out
+    /// 103 class 4 n 1 0908`. Negative: without the whole pass the field pass sends nothing.
+    #[test]
+    fn unconnected_game_object_rate() {
+        let size = crate::recv::field_range(4, 14).unwrap().end;
+        let r9 = crate::recv::field_range(4, 9).unwrap();
+        let mut data = vec![0u8; size];
+        data[r9.start] = 64;
+        let mut cl = Client::host([10, 0, 0, 2], 3658, ("10.0.0.1:3658".into(), 3658));
+        let i = cl.create(4, b"GameObject", data.clone(), 223325, false);
+        assert_eq!(cl.field_pass(i, 223358), None, "never sent whole: no field pass");
+        assert!(cl.take_whole(i, 223358));
+        assert!(!cl.take_whole(i, 223358), "taken once");
+        cl.set_field(i, 9, &[8]);
+        assert_eq!(cl.field_pass(i, 223392), None, "34 ms after the stamp: held by the 50 ms rate");
+        assert_eq!(cl.field_pass(i, 223425), Some((4, 1, vec![9, 8])));
+        assert_eq!(cl.field_pass(i, 223458), None, "unchanged since");
+    }
 }
