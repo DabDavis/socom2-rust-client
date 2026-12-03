@@ -119,6 +119,9 @@ pub struct Local {
     pub health_max: [f32; 6],
     pub last_killer: u32,
     pub death_kind: i32,
+    /// (lane n30) The node's z row when the node holds a matrix of its own (a teleport's: the spawn's exact facing, -0
+    /// where the quaternion's matrix has +0 -- heading 0x8001, not 0x7fff); None: the quaternion's ([`Local::node_z`]).
+    pub node_z_held: Option<[f32; 3]>,
     /// (lane n20) `m_66` and `m_8a`: the current item and its fire mode ([`kit_current`]).
     pub cur_item: u8,
     pub fire_mode: u8,
@@ -145,6 +148,9 @@ fn to_s8(v: f32) -> u8 {
 impl Local {
     /// The node's z row (`m_node->m_20`) from its quaternion (gamez's quat_to_matrix, the body's).
     pub fn node_z(&self) -> [f32; 3] {
+        if let Some(z) = self.node_z_held {
+            return z;
+        }
         let mut m = gamez::chars::IDENTITY;
         gamez::chars::quat_to_matrix(&self.quat, &mut m);
         [m[8], m[9], m[10]]

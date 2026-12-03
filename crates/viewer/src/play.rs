@@ -604,6 +604,7 @@ impl Play {
         if let Some(a) = o.a.as_ref() {
             l.pos = a.pos;
             l.quat = a.quat;
+            l.node_z_held = a.node_z;
         } else {
             l.pos = p.pos;
             l.quat = p.quat.0;

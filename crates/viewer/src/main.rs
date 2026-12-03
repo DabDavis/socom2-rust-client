@@ -600,6 +600,9 @@ impl Scene {
             self.ai_bodies_start(1.0 / 60.0);
         }
         let (mut pos, mut quat, _) = place.ok_or("LoadVehicles placed no player")?;
+        // (lane n30) the LAN spawn's matrix: the teleport leaves it on the node until the first PrePostTick rebuilds the
+        // node from the quaternion -- UpdateLocalSeal's first heading reads it (0x8001 from (-0, -0, -1), not 0x7fff)
+        let mut spawn_m: Option<[f32; 16]> = None;
         // (lane n21) PADREC_SPAWN=KIND,CLIENT: a LAN round's spawn (func_002B8100: lan::seal::spawn_matrix), not the
         // map's single-player start -- the host's contact record starts at kind 0, client 0
         if let Some((kind, client)) = std::env::var("PADREC_SPAWN").ok().and_then(|v| {
@@ -612,6 +615,7 @@ impl Scene {
             eprintln!("[play] (lane n21) the LAN spawn kind {kind} client {client}: {p:?} (the map's start {pos:?})");
             pos = p;
             quat = q.0;
+            spawn_m = Some(m);
         }
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
         let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
@@ -705,6 +709,9 @@ impl Scene {
             _ => None,
         };
         let mut p = play::Play::created(setup, c, child, vu0, cam)?;
+        if spawn_m.is_some() {
+            p.player.node_m = spawn_m;
+        }
         self.hear.frame0 = Some(p.frame0);
         // (lane pworld10) hud.rdr's message pop-ups (hudInit)
         match client::popup::Popups::load(&mut self.files) {

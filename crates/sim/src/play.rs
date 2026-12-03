@@ -305,6 +305,10 @@ pub struct Snap {
     pub vel_w: P,
     pub st: i32,
     pub sthr: P,
+    /// (lane n30) The node's z row while the node holds a matrix of its own (`node_m`: a teleport's, until the next
+    /// PrePostTick rebuilds it from the quaternion) -- what UpdateLocalSeal's heading reads (`m_node->m_20`); None: the
+    /// quaternion's.
+    pub node_z: Option<[f32; 3]>,
 }
 
 /// A frame's account: each phase's snapshot (a after PreTick, b after Tick, d after PrePostTick, e
@@ -1599,6 +1603,7 @@ impl Player {
             vel_w: self.vel_w,
             st: self.body.stack.state,
             sthr: [self.body.m_23c, self.body.m_240, self.body.m_244],
+            node_z: self.node_m.map(|m| [m[8], m[9], m[10]]),
         }
     }
 

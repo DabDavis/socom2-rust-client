@@ -447,6 +447,11 @@ that cannot fail will lie).
     taken whole by the next update with no one to send it to, and only the record's `field out` lines check it -- the
     winner's field 9 at 16862 is the 50 ms rate from that pass (16858), not a frame's delay. `cargo build -p ui --examples
     -p viewer` builds NO viewer binary (`--examples` selects targets for every -p): build `-p viewer` alone, check its time.
+  - (lane n30) **A spawn placed from a matrix must leave the matrix on the node**: `teleport_place` gives only the position
+    and quaternion, and a heading read from the quaternion is 0x7fff where the node's exact (-0, -0, -1) row gives 0x8001
+    (the host's 11396/11397 DIVERGED of n23-n29). Set `Player::node_m` from the spawn; the next PrePostTick clears it.
+    And **a live run that dies without a word may be the DISK**: jvn8's log stopped at 16,384 bytes with /home at 100%
+    (`df -h /home` first; every live run's port log is ~800 MB).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
