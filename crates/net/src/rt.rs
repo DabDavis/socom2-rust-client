@@ -68,9 +68,21 @@ impl Datagram {
     /// (lane n15's netcmp; a library function since lane n32) The datagram's fields as text, the bytes the sender
     /// never writes masked: every `Pad`, and every `Str`'s bytes past its NUL (a `strcpy` into an unzeroed buffer).
     /// Two datagrams equal by this are the same message; the masked bytes are the sending host's stack and heap.
+    /// (lane n36) And a Hit's `junk` (HitPacket's byte 7 bits 5-7: SendHitMessage writes only `part : 4` and `flag : 1`
+    /// of its stack local -- ckl1's port Hits carry 3 there, ours 0).
     pub fn masked(&self) -> String {
         let d = self;
         let s = format!("{:?}", (d.flags, d.shared, d.id, d.seq, &d.seal, &d.body));
+        let mut j = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(at) = rest.find("junk: ") {
+            j.push_str(&rest[..at + 6]);
+            let n = rest[at + 6..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - at - 6);
+            j.push_str("..");
+            rest = &rest[at + 6 + n..];
+        }
+        j.push_str(rest);
+        let s = j;
         let mut out = String::with_capacity(s.len());
         let mut rest = s.as_str();
         loop {

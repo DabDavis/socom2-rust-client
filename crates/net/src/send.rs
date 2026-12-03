@@ -208,6 +208,9 @@ struct Conn {
     key_in: bool,
 }
 
+/// (lane n36) A send equal to the record's but for the bytes the sender never writes (`rt::Datagram::masked`).
+pub const MASKED: &str = "generated (equal with the never-written bytes masked)";
+
 /// What a run of one instance's record came to.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -798,7 +801,10 @@ impl Sender {
             (l.bytes.clone(), "generated")
         } else {
             let why = self.report.taken.iter().find(|(k, n)| taken0.get(*k) != Some(n)).map_or("taken", |(k, _)| *k);
-            (l.bytes.clone(), why)
+            match self.last_gen.take() {
+                Some(g) if why == MASKED => (g, why),
+                _ => (l.bytes.clone(), why),
+            }
         };
         let mut line = l.clone();
         line.field = at.unwrap_or(l.field);
@@ -949,7 +955,12 @@ impl Sender {
         let q = &c.ring[i];
         let g = self.emit(&peer, q).unwrap_or_default();
         self.last_gen = Some(g.clone());
-        if g != l.bytes {
+        // (lane n36) the same message but for bytes the sender never writes (`Datagram::masked`: a Hit's bitfield bits
+        // 5-7, the port's stack): generated, and OUR bytes go out (`send`), not the record's
+        let masked_equal = g != l.bytes && !matches!(d.body, Body::Key(_)) && self.rec.decode(&peer, &g).is_ok_and(|gd| gd.masked() == d.masked());
+        if masked_equal {
+            self.report.take(MASKED);
+        } else if g != l.bytes {
             let rp = Session::payload(&d).unwrap_or_default();
             let what = format!(
                 "field {}: generated {:02x} seq {:08x} {} payload bytes {:02x?}, the record {:02x} seq {:08x} {kind} {:02x?}",
@@ -969,6 +980,7 @@ impl Sender {
             q.payload = Session::payload(&d).unwrap_or_default();
             q.ty = d.flags & 0x7F;
             q.seq = d.seq;
+        } else if masked_equal {
         } else if q.taken != 0 {
             self.report.take("DME's or rt_p2p's own records");
         } else if let Some(why) = part {
