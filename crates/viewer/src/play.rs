@@ -41,7 +41,7 @@ pub static VLAN_FEED: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Send
 /// (lane n33) The live harness's Hits (`vlan_join::HitSrc`): each frame's reported Hits (8 bytes each) by its last
 /// tick's index, sent after the frame's rounds land (every frame, none or some); `usize::MAX` the end.
 pub static VLAN_HITS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, Vec<Vec<u8>>)>>> = std::sync::OnceLock::new();
-pub static VLAN_GAME: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, u8)>>> = std::sync::OnceLock::new();
+pub static VLAN_GAME: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(usize, crate::vlan_join::GameState)>>> = std::sync::OnceLock::new();
 
 pub static PADREC_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 

@@ -150,7 +150,7 @@ fn mzfree_valves() {
             if nc_alive {
                 ss[i].alive = false;
             } else {
-                client::mzfree::kill_seal(&mut z2, &mut ss, &hookups, &[], i);
+                client::mzfree::kill_seal(&mut z2, &mut ss, &hookups, &[], i, true);
             }
             let changed: Vec<(String, i32)> = z2
                 .valves

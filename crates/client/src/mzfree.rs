@@ -417,6 +417,10 @@ pub struct Free {
     /// (lane n29) a LAN round's remote SEAL as RefreshTeamValves counts it (a live entity of m_list past the census):
     /// its team mask (its owner's persona's) while it stands; None once CZSealBody::Destroy took its team (or none)
     pub lan_remote: Option<u32>,
+    /// (lane n35) a LAN round's client (not the session master): CMission::RefreshTeamValves returns at once there
+    /// (fts_player.cpp: `m_bNetwork && !m_bSessionMaster`) -- its team valves are the host's game object's
+    /// (RemoteGameUpdateCallback: aiteam_00 / aiteam_08 from the flags' counts), `player_valve_alive` untouched
+    pub lan_client: bool,
     /// (lane ai28) ScanTick's constants (with the look's: `scan.look`) -- `None`: the AIs' looks not carried -- and
     /// data_00650DD0, the scan's side every centred sweep flips (one for all SEALs; OVL2 data's word at the load)
     pub scan: Option<sim::scan::Consts>,
@@ -4017,8 +4021,17 @@ impl crate::mzanim::Mission {
     pub fn set_hookups(&mut self, hookups: Vec<Hookup>) {
         if let Some(f) = self.free.as_mut() {
             let extra: Vec<u32> = f.lan_remote.into_iter().collect();
-            refresh_team_valves(&mut self.z, &f.seals, &hookups, &extra);
+            if !f.lan_client {
+                refresh_team_valves(&mut self.z, &f.seals, &hookups, &extra);
+            }
             f.hookups = Some(hookups);
+        }
+    }
+
+    /// (lane n35) This side a LAN round's client (`Free::lan_client`): no team count of its own from here on.
+    pub fn set_lan_client(&mut self) {
+        if let Some(f) = self.free.as_mut() {
+            f.lan_client = true;
         }
     }
 
@@ -4033,7 +4046,7 @@ impl crate::mzanim::Mission {
                 s.team = player_team;
             }
             f.lan_remote = remote;
-            if let Some(h) = f.hookups.clone() {
+            if let Some(h) = f.hookups.clone().filter(|_| !f.lan_client) {
                 let extra: Vec<u32> = remote.into_iter().collect();
                 refresh_team_valves(&mut self.z, &f.seals, &h, &extra);
             }
@@ -4052,8 +4065,8 @@ impl crate::mzanim::Mission {
             let known = f.hookups.is_some();
             let h = f.hookups.clone().unwrap_or_default();
             let extra: Vec<u32> = f.lan_remote.into_iter().collect();
-            kill_seal(&mut self.z, &mut f.seals, &h, &extra, i);
-            if !known {
+            kill_seal(&mut self.z, &mut f.seals, &h, &extra, i, !f.lan_client);
+            if !known && !f.lan_client {
                 for t in 0..32 {
                     let v = self.z.valve_create(format!("aiteam_{t:02}").as_bytes(), 2);
                     if !self.z.unknown_valves.iter().any(|u| u.0 == v) {
@@ -4811,7 +4824,9 @@ pub fn refresh_team_valves(z: &mut Zanim, seals: &[FreeSeal], hookups: &[Hookup]
 /// the team valves counted again over the living, `player_valve_alive` from the player's `m_isAlive`). The rest of
 /// the AI's OnDeath (its group aborted, the throttles, the cry, the squad told, the dying burst's draw) is the AI
 /// lanes': not done here.
-pub fn kill_seal(z: &mut Zanim, seals: &mut [FreeSeal], hookups: &[Hookup], extra: &[u32], i: usize) {
+///
+/// (lane n35) `refresh` false on a LAN round's client: its RefreshTeamValves returns at once.
+pub fn kill_seal(z: &mut Zanim, seals: &mut [FreeSeal], hookups: &[Hookup], extra: &[u32], i: usize, refresh: bool) {
     if !seals[i].alive {
         return;
     }
@@ -4821,5 +4836,7 @@ pub fn kill_seal(z: &mut Zanim, seals: &mut [FreeSeal], hookups: &[Hookup], extr
         let v = z.valve_create(format!("{name}_valve_alive").as_bytes(), 2);
         z.set_valve(v, 0);
     }
-    refresh_team_valves(z, seals, hookups, extra);
+    if refresh {
+        refresh_team_valves(z, seals, hookups, extra);
+    }
 }

@@ -118,7 +118,7 @@ pub struct Object {
 
 impl Object {
     /// Each registered field's range in `data` (the wire's order: the fields' bytes one after another).
-    fn ranges(&self) -> Vec<Range<usize>> {
+    pub(crate) fn ranges(&self) -> Vec<Range<usize>> {
         let mut o = 0;
         crate::schema::class(self.class).map_or(vec![], |c| {
             c.fields
@@ -602,6 +602,29 @@ impl Client {
     }
 
     /// (lane n21) Lay `bytes` over field `id`'s range of object `index` (the game's write of one field).
+    /// (lane n35) A field update of object `index` sent as the record has it (`pairs`: field id, bytes): its data, the
+    /// pass's copy and stamps as DME's own pass would leave them.
+    pub fn record_sent(&mut self, index: u16, pairs: &[u8], now: u32) {
+        let Some(o) = self.objects.iter_mut().find(|o| o.index == index && o.sent) else { return };
+        let ranges = o.ranges();
+        let mut i = 0;
+        while i < pairs.len() {
+            let Some(r) = ranges.get(pairs[i] as usize).cloned() else { return };
+            let Some(b) = pairs.get(i + 1..i + 1 + r.len()) else { return };
+            o.data[r.clone()].copy_from_slice(b);
+            o.old[r].copy_from_slice(b);
+            o.stamped[pairs[i] as usize] = now;
+            i += 1 + b.len();
+        }
+    }
+
+    /// (lane n35) Objects of `class` taken from the record become the caller's (their bytes as the record left them).
+    pub fn untake(&mut self, class: u8) {
+        for o in self.objects.iter_mut().filter(|o| o.class == class) {
+            o.taken = false;
+        }
+    }
+
     pub fn set_field(&mut self, index: u16, id: u8, bytes: &[u8]) {
         if let Some(o) = self.objects.iter_mut().find(|o| o.index == index)
             && let Some(r) = o.ranges().get(id as usize).cloned()

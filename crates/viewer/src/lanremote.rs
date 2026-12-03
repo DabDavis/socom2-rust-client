@@ -334,10 +334,15 @@ impl Body {
 /// (`func_002A6C50`, OnMissionStart): `mp_timer` 1 (CValve::Create's three-argument form sets it), `mp_game_over` 0,
 /// `mp_half_rounds` (mp_max_rounds + 1) / 2, the hostages 0, `mp_penalty` and `total_mp_kills` 0, `mp_score00` /
 /// `mp_score08` the game's `m_120` / `m_124` and `mp_game_type` its type (the host's GameState object as the joiner
-/// holds it at the mission's first frame: RemoteGameUpdateCallback's `m_1f`, `m_20`, the flags' `m_b8`), `mp_winner`
+/// holds it at the mission's first frame: RemoteGameUpdateCallback's `m_1f`, `m_20`, the flags' `m_b8`; on the host its
+/// own object, lane n35), `mp_winner`
 /// 64. The team valves are RefreshTeamValves' (`set_lan_teams`), not carried. NOT run: the round's clock (`m_max_game_time`
 /// = mp_max_round_time s; at 0 the master sets mp_timer 0, fts_mission.cpp:4741) -- a round past it is not this.
-pub(crate) fn online_valves(log: &str, key: net::crypt::KeyPair) -> Result<Vec<ui::exec::Valve>, String> {
+///
+/// (lane n35) And whether this side is the round's client (the game object received, not its own): there the team valves
+/// `aiteam_00` / `aiteam_08` are the object's (RemoteGameUpdateCallback: the flags' `m_b17` / `m_b21`), RefreshTeamValves
+/// counting nothing.
+pub(crate) fn online_valves(log: &str, key: net::crypt::KeyPair) -> Result<(Vec<ui::exec::Valve>, bool), String> {
     const NAMES: [&str; 32] = [
         "mp_major_game_state", "mp_minor_game_state", "mp_join_game", "player_team", "late_joiner", "mp_45_sec_clock",
         "mp_x_sec_clock", "mp_prog_timer1", "mp_penalty", "player_join_count", "player_ready_count", "mp_persistent",
@@ -349,6 +354,8 @@ pub(crate) fn online_valves(log: &str, key: net::crypt::KeyPair) -> Result<Vec<u
     let mut last: std::collections::BTreeMap<&str, i64> = Default::default();
     let mut feed = net::recv::Feed::new(key);
     let mut game = None;
+    let mut own: Option<Vec<u8>> = None;
+    let mut client = false;
     for line in log.lines() {
         if let Some(r) = line.strip_prefix("[fe] V ") {
             let (n, v) = r.rsplit_once(' ').ok_or("a `[fe] V` line without a value")?;
@@ -357,8 +364,22 @@ pub(crate) fn online_valves(log: &str, key: net::crypt::KeyPair) -> Result<Vec<u
             }
         } else if line.starts_with("[net] ") {
             feed.line(line);
+            // (lane n35) the session master's own game object (index 0, ftsNetworkGameInit's: made zeroed, then its
+            // field updates) -- the host holds no received one
+            if let Some(net::record::Event::FieldOut { index: 0, class: 4, pairs, .. }) = net::record::event(line) {
+                let d = own.get_or_insert_with(|| vec![0u8; 92]);
+                let mut i = 0;
+                while i < pairs.len() {
+                    let r = net::recv::field_range(4, pairs[i]).ok_or("the host's game object: a field the schema lacks")?;
+                    let n = r.len();
+                    d.get_mut(r).ok_or("the host's game object: a field past its end")?.copy_from_slice(pairs.get(i + 1..i + 1 + n).ok_or("the host's game object: a field update cut short")?);
+                    i += 1 + n;
+                }
+            }
         } else if line.starts_with("[sim] F ") {
-            game = feed.rx.objects.values().find(|o| o.class == 4).map(|o| ui::lan::session::GameObject::from_bytes(&o.data));
+            let rx = feed.rx.objects.values().find(|o| o.class == 4).map(|o| o.data.clone());
+            client = rx.is_some();
+            game = rx.or(own).map(|d| ui::lan::session::GameObject::from_bytes(&d));
             break;
         }
     }
@@ -379,5 +400,9 @@ pub(crate) fn online_valves(log: &str, key: net::crypt::KeyPair) -> Result<Vec<u
     last.insert("mp_score08", game.m_20 as i64);
     last.insert("mp_winner", 64);
     last.insert("mp_game_type", game.bits(8, 3) as i64);
-    Ok(last.into_iter().map(|(n, v)| ui::exec::Valve { name: n.as_bytes().to_vec(), value: v as u16, ty: 1 }).collect())
+    if client {
+        last.insert("aiteam_00", game.bits(17, 4) as i64);
+        last.insert("aiteam_08", game.bits(21, 4) as i64);
+    }
+    Ok((last.into_iter().map(|(n, v)| ui::exec::Valve { name: n.as_bytes().to_vec(), value: v as u16, ty: 1 }).collect(), client))
 }

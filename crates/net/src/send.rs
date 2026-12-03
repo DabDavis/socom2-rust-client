@@ -543,6 +543,11 @@ impl Sender {
                     return;
                 }
                 self.report.updates += 1;
+                // (lane n35) an object of this client's sent as the record has it (not this side's yet): the copy DME's pass
+                // compares kept in step, so it can become this side's later without resending what the record sent
+                if let Some(cl) = self.client.as_mut() {
+                    cl.record_sent(*index, pairs, next_time);
+                }
                 let mut rec = vec![0, 3, *class, *n];
                 rec.extend_from_slice(&index.to_le_bytes());
                 rec.extend_from_slice(pairs);
@@ -1012,6 +1017,24 @@ impl Sender {
         self.unconnected.push(i);
         *self.report.instants.entry("zNetCreateObject (no connection)").or_default() += 1;
         Some(i)
+    }
+
+    /// (lane n35) Objects of `class` this side's from here on, besides [`Sender::own_only`]'s (the session master's game
+    /// object once its play writes it: UpdateLocalGame).
+    pub fn own_also(&mut self, class: u8) {
+        if !self.own_extra.contains(&class) {
+            self.own_extra.push(class);
+            // the host's game object was the record's (taken) through the front end: this side's from here
+            if let Some(cl) = self.client.as_mut() {
+                cl.untake(class);
+            }
+        }
+    }
+
+    /// (lane n35) One field of this side's object of `class` as it stands (the game's last write).
+    pub fn own_field(&self, class: u8, id: u8) -> Option<Vec<u8>> {
+        let o = self.client.as_ref()?.objects.iter().find(|o| o.class == class && !o.taken)?;
+        Some(o.data[o.ranges().get(id as usize)?.clone()].to_vec())
     }
 
     /// (lane n21) The game's write of one field of this side's object(s) of `class` (UpdateLocalSeal's).

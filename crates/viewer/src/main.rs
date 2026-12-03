@@ -50,6 +50,7 @@ extern crate oracle_disc as oracle;
 #[allow(dead_code)]
 #[path = "../../ui/examples/vlan_join.rs"]
 mod vlan_join;
+mod netgame;
 mod lanremote;
 mod aibody;
 mod chars;
@@ -161,6 +162,11 @@ struct Scene {
     replay: Option<Replay>,
     /// (lane n29) a LAN record's online game valves (`lanremote::online_valves`): the mission's ZAnim starts with them
     lan_valves: Vec<ui::exec::Valve>,
+    /// (lane n35) this side the LAN round's client (`lanremote::online_valves`): its team valves the host's game object's
+    lan_client: bool,
+    /// (lane n35) the LAN round's CZNetGame (`netgame`), and on a client the game objects the harness received by frame
+    net_game: Option<netgame::NetGame>,
+    lan_game: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
     /// (lane loop2) CCoreState::Tick's `hide`: the camera's entity (the player) taken out of RenderWorld while the
     /// camera is in first person (`m_camera_mode == 3`) -- the world child to hide, set by each play frame.
     hide_child: Option<usize>,
@@ -336,6 +342,9 @@ impl Scene {
             lanr: None,
             lan_hits: None,
             lan_valves: vec![],
+            lan_client: false,
+            net_game: None,
+            lan_game: None,
             ai_trig: Default::default(),
             census_quat: Default::default(),
             blink_made: Default::default(),
@@ -1139,8 +1148,26 @@ impl Scene {
         // this frame's tick), so every Hit numbered `tick` has been handed (sent before its update's state). Not once the
         // remote SEAL is gone: its client left, no Hit comes after the state that freed it, and the harness sends no
         // more states or closes for it (rrg: the joiner waited at frame 3638, the host's leave, until rr.sh's timeout)
-        if let Some(v) = self.lanr.as_mut().filter(|l| l.body.gone.is_none()).and_then(|l| l.vlan.as_mut()) {
-            let _ = v(tick, true);
+        // (lane n35) and that state's fields applied as RemoteSealUpdateCallback does inside the update, before the frame's
+        // scripts: its health bytes' OnDeath refreshes the team valves the frame's objectives read (ckl1's host: the
+        // death and objectives' seq 3 in one frame, 1163; in the remote's tick the script saw it a frame late)
+        if let Some(l) = self.lanr.as_mut().filter(|l| l.body.gone.is_none())
+            && let Some(v) = l.vlan.as_mut()
+            && let (Some((obj, _)), _) = v(tick, true)
+            && let Some(r) = l.body.remote.as_mut()
+        {
+            let _ = r.field(-1, &obj);
+        }
+        self.lan_death();
+        // (lane n35) a client's RemoteGameUpdateCallback on each game object received in the updates numbered through
+        // `tick` (sent before their numbers' closes), then CMission::Tick's client arm
+        if let (Some(rx), Some(g), Some(m)) = (self.lan_game.as_ref(), self.net_game.as_mut(), self.mz.as_mut())
+            && !g.master
+        {
+            let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            for (_, d) in rx.try_iter() {
+                g.client_take(&mut m.z, &d, k);
+            }
         }
         let Some((rx, held)) = self.lan_hits.as_mut() else { return };
         held.extend(rx.try_iter());
@@ -1191,6 +1218,27 @@ impl Scene {
         }
     }
 
+    /// (lane n33) The remote SEAL's health bytes killed it (func_005A5790's UpdateHealth -> SetHealth's OnDeath): the
+    /// mission's RefreshTeamValves counts it no more (its team mask cleared, as Destroy's). (lane n35) Run where its fields
+    /// are applied: the update before the frame on `--vlan` (`lan_hits`), the remote's tick on a record.
+    fn lan_death(&mut self) {
+        let Some(l) = self.lanr.as_mut() else { return };
+        if l.died.is_some() || l.body.gone.is_some() || !l.body.remote.as_ref().is_some_and(|r| !r.health.alive) {
+            return;
+        }
+        let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        l.died = Some(k);
+        let idx = l.idx;
+        let my_team = self.collide.lan.as_ref().map(|s| s.my_team);
+        if let (Some(m), Some(t)) = (self.mz.as_mut(), my_team) {
+            m.set_lan_teams(t, None);
+        }
+        eprintln!(
+            "[n33] frame {k}: the remote SEAL {idx} died (its health bytes); the team valves: {}",
+            self.mz.as_ref().map_or(String::new(), |m| m.z.valves.iter().filter(|v| v.name.starts_with(b"aiteam") && v.value != 0).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" "))
+        );
+    }
+
     /// (lane n26) A LAN round's remote SEAL's frame (`lanremote`): the frame's object -- the record's, or the live harness's
     /// (every field taken up) -- its body ticked with the local SEAL as its online CollidePlayers target (its node's place
     /// as the last frame ended, `local_pos`), then its posed body handed to the camera's reticle cast.
@@ -1215,21 +1263,9 @@ impl Scene {
                 let me = p.player.collide_other(false);
                 l.body.tick(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &o, dt, Some((l.pid, local_pos, me.state, me.weight)));
             }
-            // (lane n33) its health bytes killed it (func_005A5790's UpdateHealth -> SetHealth's OnDeath): the mission's
-            // RefreshTeamValves counts it no more (its team mask cleared, as Destroy's)
-            if l.died.is_none() && l.body.gone.is_none() && l.body.remote.as_ref().is_some_and(|r| !r.health.alive) {
-                let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
-                l.died = Some(k);
-                let my_team = self.collide.lan.as_ref().map(|s| s.my_team);
-                if let (Some(m), Some(t)) = (self.mz.as_mut(), my_team) {
-                    m.set_lan_teams(t, None);
-                }
-                eprintln!(
-                    "[n33] frame {k}: the remote SEAL {} died (its health bytes); the team valves: {}",
-                    l.idx,
-                    self.mz.as_ref().map_or(String::new(), |m| m.z.valves.iter().filter(|v| v.name.starts_with(b"aiteam") && v.value != 0).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" "))
-                );
-            }
+            self.lanr = Some(l);
+            self.lan_death();
+            l = self.lanr.take().unwrap();
             p.cast_chars = l.body.node(self.collide.person).into_iter().collect();
             // (lane n33) and a round's target: func_005A5A80's online arm reports a hit on it (the Hit message)
             p.cast_remote = (!p.cast_chars.is_empty()).then(|| l.body.remote.as_ref().map(|r| (l.idx, l.pid as u16, r.player.pos, r.health.alive))).flatten();
@@ -3930,12 +3966,16 @@ fn main() {
                     .map_err(|e| e.to_string())
                     .and_then(|b| lanremote::online_valves(&String::from_utf8_lossy(&b), net::crypt::KeyPair::software(read).ok_or("OVL2's software key pair")?));
                 match r {
-                    Ok(v) => {
+                    Ok((v, client)) => {
                         eprintln!(
-                            "[n29] the online game's valves at the mission's start: {}",
+                            "[n29] the online game's valves at the mission's start{}: {}",
+                            if client { " (this side the round's client)" } else { "" },
                             v.iter().map(|x| format!("{}={}", String::from_utf8_lossy(&x.name), x.value)).collect::<Vec<_>>().join(" ")
                         );
+                        let count = |n: &str| v.iter().find(|x| x.name == n.as_bytes()).map_or(0, |x| x.value as u8);
+                        s.net_game = Some(netgame::NetGame::new(!client, count("mp_round_count"), [count("mp_score00"), count("mp_score08")]));
                         s.lan_valves = v;
+                        s.lan_client = client;
                     }
                     Err(e) => eprintln!("[n29] the online game's valves not read ({e}): the mission's script starts without them"),
                 }
@@ -4054,9 +4094,9 @@ fn main() {
                     let _ = rtx.send((k, obj, now));
                 });
                 // (lane n29) the play's mp_winner as each frame starts (`vlan_join::GameSrc`: the new session master's game object)
-                let (gtx, grx) = std::sync::mpsc::channel::<(usize, u8)>();
+                let (gtx, grx) = std::sync::mpsc::channel::<(usize, vlan_join::GameState)>();
                 let _ = play::VLAN_GAME.set(std::sync::Mutex::new(gtx));
-                let mut won: Vec<u8> = vec![];
+                let mut won: Vec<vlan_join::GameState> = vec![];
                 let mut game_over = false;
                 let game: vlan_join::GameSrc = Box::new(move |k: usize| {
                     while won.len() <= k {
@@ -4070,6 +4110,12 @@ fn main() {
                         }
                     }
                     won.get(k).copied()
+                });
+                // (lane n35) the game object the harness received, by the frame that reads it (`vlan_join::GameSink`)
+                let (otx, orx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+                s.lan_game = Some(orx);
+                let game_sink: vlan_join::GameSink = Box::new(move |k: usize, d: Vec<u8>| {
+                    let _ = otx.send((k, d));
                 });
                 // (lane n33) the port's Hits by the frame that sees them (`vlan_join::HitSink`)
                 let (itx, irx) = std::sync::mpsc::channel::<(usize, Vec<net::app::Hit>)>();
@@ -4106,7 +4152,7 @@ fn main() {
                     Some(now.into_iter().flat_map(|(_, h)| h).collect())
                 });
                 eprintln!("[vlan] the live harness on {dir} (the record {rec}), its play feed this process's player, the remote SEAL the network's");
-                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game), Some(hit_src), Some(hit_sink)))
+                std::thread::spawn(move || vlan_join::run(a, Some(src), Some(sink), Some(game), Some(hit_src), Some(hit_sink), Some(game_sink)))
             });
             // (lane n26) the remote SEAL's object by tick from the live harness (`lanremote::Live::vlan`)
             if let (Some(mut v), Some(l)) = (vlan_remote.take(), s.lanr.as_mut()) {
@@ -4465,9 +4511,32 @@ fn main() {
                     s.lan_hits(&mut p, t);
                     // (lane n29) the live harness's game object: mp_winner as this frame begins (CMission::Tick's
                     // UpdateLocalGame runs before the frame's objectives)
+                    if std::env::var("N35_VALVES").is_ok() && let Some(m) = s.mz.as_ref() {
+                        thread_local!(static LAST: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, u16>> = Default::default());
+                        LAST.with(|l| {
+                            let mut l = l.borrow_mut();
+                            for v in &m.z.valves {
+                                if l.get(&v.name) != Some(&v.value) {
+                                    eprintln!("[n35v] frame {k}: {} {:?} -> {}", String::from_utf8_lossy(&v.name), l.get(&v.name), v.value);
+                                    l.insert(v.name.clone(), v.value);
+                                }
+                            }
+                        });
+                    }
+                    // (lane n35) the session master's CMission::Tick: its timer and the outcome valves (OnMissionComplete's
+                    // network arm), then UpdateLocalGame's round fields
+                    if let (Some(g), Some(m)) = (s.net_game.as_mut(), s.mz.as_ref())
+                        && g.master
+                    {
+                        g.master_tick(&m.z, k as usize, frame_dt);
+                    }
                     if let Some(tx) = play::VLAN_GAME.get() {
-                        let w = s.mz.as_ref().and_then(|m| m.z.valves.iter().find(|v| v.name == b"mp_winner")).map_or(0, |v| v.value as u8);
-                        let _ = tx.lock().unwrap().send((p.ticks as usize, w));
+                        let st = match (s.net_game.as_ref(), s.mz.as_ref()) {
+                            (Some(g), Some(m)) => g.state(&m.z),
+                            (None, Some(m)) => vlan_join::GameState { winner: netgame::valve(&m.z, b"mp_winner").unwrap_or(0) as u8, ..Default::default() },
+                            _ => Default::default(),
+                        };
+                        let _ = tx.lock().unwrap().send((p.ticks as usize, st));
                     }
                     let rec_remote = k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote);
                     let body_now = s.lanr.as_ref().and_then(|l| l.body.now());
@@ -4752,7 +4821,7 @@ fn main() {
                     let _ = tx.lock().unwrap().send((usize::MAX, vec![]));
                 }
                 if let Some(tx) = play::VLAN_GAME.get() {
-                    let _ = tx.lock().unwrap().send((usize::MAX, 0));
+                    let _ = tx.lock().unwrap().send((usize::MAX, Default::default()));
                 }
                 if let Some(l) = s.lanr.as_mut() {
                     l.vlan = None;

@@ -72,7 +72,36 @@ pub type RemoteSink = Box<dyn FnMut(usize, Option<Vec<u8>>, u32) + Send>;
 /// (lane n29) The play's `mp_winner` valve by tick index, as the frame of that tick STARTS (blocking until given):
 /// CMission::Tick's UpdateLocalGame writes it into the session master's game object (`m_1e`) before the frame's
 /// objectives run, so the update after tick k carries the value frame k began with.
-pub type GameSrc = Box<dyn FnMut(usize) -> Option<u8> + Send>;
+///
+/// (lane n35) The play's whole UpdateLocalGame as the frame starts ([`GameState`]): on the session master its game object's
+/// round fields (the flags' major state and team counts, the round count, the winner, the scores) laid over the object;
+/// the rest the front end's.
+pub type GameSrc = Box<dyn FnMut(usize) -> Option<GameState> + Send>;
+
+/// (lane n35) What the play's UpdateLocalGame writes into the game object (fts_net_game.cpp), the rest of it the front
+/// end's: the flags' `m_b3` (the major game state), `m_b17` / `m_b21` (aiteam_00 / aiteam_08, four bits each); `m_1c` the
+/// round count (`m_11c`), `m_1e` mp_winner, `m_1f` / `m_20` the scores (`m_120` / `m_124`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GameState {
+    pub major: u8,
+    pub teams: [u8; 2],
+    pub round_count: u8,
+    pub winner: u8,
+    pub scores: [u8; 2],
+}
+
+impl GameState {
+    /// The object's fields as (id, bytes), its flags word `flags` (the object's) with the round's bits laid in.
+    pub fn fields(&self, flags: u32) -> Vec<(u8, Vec<u8>)> {
+        let mut f = flags & !(0xf << 3) & !(0xf << 17) & !(0xf << 21);
+        f |= (self.major as u32 & 0xf) << 3 | (self.teams[0] as u32 & 0xf) << 17 | (self.teams[1] as u32 & 0xf) << 21;
+        vec![(4, f.to_le_bytes().to_vec()), (7, vec![self.round_count]), (9, vec![self.winner]), (10, vec![self.scores[0]]), (11, vec![self.scores[1]])]
+    }
+}
+
+/// (lane n35) The game object the receiving half holds (a client's: the session master's), numbered by the frame that reads
+/// it (as [`RemoteSink`]'s states): RemoteGameUpdateCallback's input.
+pub type GameSink = Box<dyn FnMut(usize, Vec<u8>) + Send>;
 
 /// (lane n33) (With a [`HitSrc`] the [`RemoteSink`] is also called with `now` u32::MAX and no object, numbered k + 1,
 /// at the start of the update after tick k: no more states numbered k come -- not a state.)
@@ -116,6 +145,8 @@ struct Live {
     /// (lane n29) The play's `mp_winner` by tick ([`GameSrc`]); the session master's game object once this side became
     /// master (its index), and the bytes it is made from (pending until the update that closed the connection is done)
     game_src: Option<GameSrc>,
+    /// (lane n35) the game object received ([`GameSink`]), by the frame that reads it
+    game_sink: Option<GameSink>,
     /// (lane n33) the play's Hits ([`HitSrc`]): the record's own `msg out Hit` lines dropped when given
     hit_src: Option<HitSrc>,
     hits_sent: usize,
@@ -364,10 +395,21 @@ impl Harness {
                             }
                         }
                         // (lane n29) CMission::Tick's UpdateLocalGame: the game object's winner as the frame began
-                        if let (Some(_), Some(Some(k)), Some(src)) = (l.game_obj, l.seal.as_ref().and_then(|q| q.front().copied()), l.game_src.as_mut())
-                            && let Some(w) = src(k)
+                        // (lane n35) the round's fields on the session master (the host's own object from the play's first
+                        // update: the record's sends before it kept in its copy)
+                        if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.game_src.as_mut())
+                            && (l.game_obj.is_some() || l.host)
+                            && let Some(g) = src(k)
                         {
-                            l.sender.set_field(4, 9, &[w]);
+                            if l.game_obj.is_some() {
+                                l.sender.set_field(4, 9, &[g.winner]);
+                            } else {
+                                l.sender.own_also(4);
+                                let flags = l.sender.own_field(4, 4).map_or(0, |b| u32::from_le_bytes(b[..4].try_into().unwrap()));
+                                for (id, b) in g.fields(flags) {
+                                    l.sender.set_field(4, id, &b);
+                                }
+                            }
                         }
                         // (lane n33) the Hits the play's rounds reported up to this tick: SendHitMessage's
                         // zNetSendApplicationMessage(64, GameConnectionIndex, -1, PacketTypeHit, 8, &p, false), queued
@@ -404,6 +446,10 @@ impl Harness {
                             let o = remote_seal(&l.rx.rx);
                             if front.is_some() || o.is_some() {
                                 l.rx_tally[if o.is_some() { 4 } else { 5 }] += 1;
+                                // (lane n35) the game object this update left, before the state that closes the number
+                                if let (Some(gs), Some(g)) = (l.game_sink.as_mut(), l.rx.rx.objects.values().find(|o| o.class == 4)) {
+                                    gs(front.map_or(0, |k| k + 1), g.data.clone());
+                                }
                                 // (lane n33) the update's Hits first: the frame that sees this state takes them
                                 if let Some(hs) = l.hit_sink.as_mut() {
                                     let hits = std::mem::take(&mut l.hits_in);
@@ -436,9 +482,9 @@ impl Harness {
                     {
                         let k = l.seal.as_ref().and_then(|q| q.front().copied()).flatten();
                         if let (Some(k), Some(src), Some(r)) = (k, l.game_src.as_mut(), net::recv::field_range(4, 9))
-                            && let Some(w) = src(k)
+                            && let Some(g) = src(k)
                         {
-                            data[r.start] = w;
+                            data[r.start] = g.winner;
                         }
                         l.game_obj = l.sender.create_unconnected(4, b"GameObject", data);
                         eprintln!("vlan_join: field {}: the new session master's game object made: {:?}", ev.field(), l.game_obj);
@@ -729,12 +775,12 @@ fn hand(l: &mut Live, s: &ui::lan::LanSend) -> usize {
 }
 
 fn main() {
-    run(std::env::args().collect(), None, None, None, None, None);
+    run(std::env::args().collect(), None, None, None, None, None, None);
 }
 
 /// (lane n23) The harness: `a` its arguments (`DIR RECORD [lobby|dme] [CENSUS]`), `stream` the play's own SEAL ticked by
 /// the caller (the object after each tick, by tick index; blocking until made) -- else VLAN_SEAL's.
-pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>, hit_src: Option<HitSrc>, hit_sink: Option<HitSink>) {
+pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSink>, game_src: Option<GameSrc>, hit_src: Option<HitSrc>, hit_sink: Option<HitSink>, game_sink: Option<GameSink>) {
     let (dir, rec) = (&a[1], &a[2]);
     let dme = a.get(3).is_some_and(|m| m == "dme");
     let log = String::from_utf8_lossy(&gamez::runlog::read(rec).expect("the peer's record")).into_owned();
@@ -828,7 +874,7 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
         // closes the connection: NetClientLeaves there)
         let mut rx = net::recv::Feed::new(key.clone().expect("the software key"));
         rx.leaves = ui::netclock::silence(&log, key.as_ref()).map(|s| s.leaves()).unwrap_or_default();
-        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
+        Live { sender, events: net::send::timed(&events), at: 0, outs, ins: VecDeque::new(), how: BTreeMap::new(), host, resend, seal, seal_src, seal_applied: false, game_src, game_sink, hit_src, hits_sent: 0, hits_in: vec![], hit_sink, hits_handed: 0, game_obj: None, takeover: None, rx, remote, rx_tally: [0; 6], rx_fail: vec![] }
     });
     let path = format!("{dir}/lan.sock");
     // (lane n31) the record's last field (its run's `[pad] quit`): a leader leaves there, as the port's run did -- with no
