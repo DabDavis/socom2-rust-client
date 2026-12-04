@@ -496,6 +496,26 @@ that cannot fail will lie).
     (`m_net_start_flag`) are 2 until CMission::Tick's first pass, then 1. netcmp is POSITIONAL: one missing datagram
     shifts every later line -- align (difflib) before reading its counts as a regression (n35's 489/685 against n34's
     558 was one missing ack; aligned, n35 matched 649 to n34's 601).
+  - (lane n36) **Online, CSealCtrl::PreTick watches the ground**: more than 0.6 s of theMission's clock without it (`now -
+    m_420`) and it TeleportTo's the last ground place and ENDS the PreTick (no ThrottlesPreTick, no TickAimPitch, no weapon
+    machine). The constructor never writes m_420 and a dead body takes no ground, so a respawn after a long death meets it
+    exactly once (`Player::m420`; the viewer must hand `Player::clock` theMission's clock online).
+  - (lane n36) **ReCreate keeps the CONTROLLER** (PostCreateSeal(seal, ctrl)): its m_wep_state timer (refreshed while an
+    enemy was in sight before the death) holds the weapon up on the respawn's first machine tick, and its m_aimPitch carries
+    -- but the new BODY's m_fwdlook is the constructor's level RotateHead(0) until a TickAimPitch runs (`Ctrl::head`,
+    `Followed::head_pitch`: the tether reads m_fwdlook, the transitions m_aimPitch). The fresh body's target lists start
+    empty (`tlist::Live::recreate`); the player's OWN death does not refuse them (only CSealCtrlAi::OnDeath clears flags).
+  - (lane n36) **The respawn's AttachTo runs BEFORE ReCreate re-adds camera_effects**: Follow finds no effects node, so
+    that life's camera has no sway matrix (`Play::cam_fx_lost`). With the sway, every aim point after the respawn was a
+    tick off the record's.
+  - (lane n36) **ThrottlesPreTick's input-off arm (SetWeaponState(2)) also runs in PostMortemPreTick**: OnMissionEnd turns
+    the input off before the frame's tick, so the round end sends field 13 = 2 for a dead body too. m_netlife's
+    NETLIFE_DEAD is set at the first PreTick that finds the body stateDead, NOT at the death anim's callback (72 fields
+    early: its update took the record's slots). The online death drops the kit INSIDE the player's tick, before
+    UpdateAimParams (`Player::kit_drop`): after the tick, the dead aim froze a tick late.
+  - (lane n36) **rr.sh's HBENCH/JBENCH cap is a send-side DIVERGED of its own**: a side capped short of its record misses
+    the record's next updates (ra6's host "15019: field 31/32 not made" was shot 5 past HBENCH=2200). Judge "the record
+    held" with the defaults (each record's length); ckl1 with them: DIVERGED 0 both sides, netcmp 0 differ both ways.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
