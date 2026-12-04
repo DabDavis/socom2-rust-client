@@ -1052,6 +1052,9 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 theirs.prev_point = p.aim.prev_point;
                 theirs.prev_reticle = p.aim.prev_reticle;
             }
+            // (lane n37) the fire anims' node, rotation and local point: no trace line carries them (held by the walk's
+            // fire anims, the viewer's walk check)
+            (theirs.fire_node, theirs.fire_rot, theirs.fire_local) = (p.aim.fire_node, p.aim.fire_rot, p.aim.fire_local);
             cmp[26].check(n, p.aim == theirs, || format!("{:?} the port's {:?}", p.aim, l.after.aim));
         }
         // lane pplayer4: the reticle cast here against the record's SetAimPointW lines (phase 5)

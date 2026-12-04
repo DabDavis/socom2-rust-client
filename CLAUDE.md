@@ -516,6 +516,22 @@ that cannot fail will lie).
   - (lane n36) **rr.sh's HBENCH/JBENCH cap is a send-side DIVERGED of its own**: a side capped short of its record misses
     the record's next updates (ra6's host "15019: field 31/32 not made" was shot 5 past HBENCH=2200). Judge "the record
     held" with the defaults (each record's length); ckl1 with them: DIVERGED 0 both sides, netcmp 0 differ both ways.
+  - (lane n37) **A LAN round's mission stream is the record's, not a fresh one**: the lobby and the load draw wall-clock
+    paced (ckl1's host 17,071 draws before the mission), so the stream starts from the record's last pre-mission `[ms] Zr`
+    (`padrec::pre_zr`). A DIVERGED 0 on the wrong stream is luck (n36's death anim 142). The making's sites on an MP map
+    are all None: a no-AI match must be followed by the other SEAL's identical triplet. The remote SEAL's PreTick (1.0)
+    runs before the scripts (3.0) and draws there. `[fe] C` lines attach at the block's I line; LAN `[rand]` lines trace
+    only the brackets' draws -- count a frame's draws by its `[ms] Zc` totals (callers by `addr2line` on n13's clock7).
+  - (lane n37) **Every shot is draws on the one stream, both consoles**: the fire anim on GetFirepointNode(0) -- the
+    weapon's GEAR node, the point argument the firepoint's LOCAL translation (at the muzzle's world place the shell
+    starts at the muzzle) --, the impacts' hit anims, the marks' RandRange (func_005ACA10's online is theNetwork's flag,
+    true the whole round: sticky across the death), the tracer flyout every 4th tracer round, the shake. The death anims'
+    motion.rdr `zanim_callback`s (toss_radio, seal_thud) fire through CallbackTick; a network pickup (WepPu/WepAmmoPu)
+    makes a node and runs `drop_item`, whose OBJECT_MOTION needs the model's bbox. **A free walk feeds nothing**
+    (MZ_FEED_ANIMS fed drop_item: its weights never drawn). **The receiving console fires the remote SEAL's shots
+    itself** (CRemoteCtrl::PreTick: field 32's counter change into m_224, one FireCur a PreTick from GetFP along the
+    node's forward row by the net pitch): the round lands with its marks, hit anims and tracer, the damage the
+    shooter's Hit. Without it the joiner was 8 draws short from the host's first shot (1125) and DIVERGED at 13138.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
