@@ -866,6 +866,23 @@ fn at_mut<'a>(mut n: &'a mut gamez::node::Node, path: &[usize]) -> Option<&'a mu
 /// (lane S35) the negative control of a dropped weapon: the weapon kept in the hand (at the hand part's own place)
 pub static DROPPED_CTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// (lane n40) AddDIPolys' SetMaterial on a SEAL's tree as it stands (a body the world holds, posed by its own
+/// owner): every bone's box DI (a DI of type 3 with no points) given the PERSON material `person`, as
+/// [`char_node`] does for the trees it poses. Without it a round meeting the player's own body took the
+/// default material (ckl1's joiner 1225: its corpse's lfoot, a metal hit anim where the record's is the person's).
+pub fn set_person(node: &mut gamez::node::Node, person: usize) {
+    for d in node.dis.iter_mut() {
+        let f = u32::from_le_bytes(d.head[8..12].try_into().unwrap());
+        if f & 3 == 3 && d.points.is_empty() {
+            let f = (f & !(0xFF << 10)) | ((person as u32 & 0xFF) << 10);
+            d.head[8..12].copy_from_slice(&f.to_le_bytes());
+        }
+    }
+    for c in node.children.iter_mut() {
+        set_person(c, person);
+    }
+}
+
 pub fn char_node(
     seal: &gamez::chars::Seal,
     parts: &Parts,

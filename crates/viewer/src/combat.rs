@@ -702,6 +702,11 @@ impl Combat {
             .enumerate()
             .filter_map(|(i, v)| v.as_ref().and_then(|(_, c)| world.tree.children.get(*c)).map(|n| (i, n.clone())))
             .unzip();
+        // (lane n40) each body's bones the PERSON material (AddDIPolys): the world's trees are the render's, without it
+        let person = p.setup.mats.resolve(&self.person_name);
+        for n in nodes.iter_mut() {
+            sim::aipose::set_person(n, person);
+        }
         // (lane n33) a LAN round's remote SEAL's body as its tick left it (the reticle cast's): a target too
         self.remote = p.cast_remote;
         if self.remote.is_some() {
@@ -814,7 +819,24 @@ impl Combat {
                         break 'body;
                     };
                     // (lane n37) the remote's round: OnWeaponHit's damage is its own console's (the Hit it sends)
+                    // (lane n40) -- but a dead body that is not remote (this side's own corpse) is thrown by a death anim
+                    // there: FindRandomDeathAnim(3) at func_0057DBB0's stance (the blends from the top, the first in
+                    // 0..2), a pick on the stream; WeaponHitAnim then returns (m_state already 8). ckl1's joiner 1225:
+                    // the record's 844d421 draw at the host's round meeting the corpse.
                     if net {
+                        if Some(i) == self.player
+                            && self.victims[i].as_ref().is_some_and(|(v, _)| !v.health.alive)
+                        {
+                            let st = p.player.body.stack.blends.iter().rev().map(|b| b.state).find(|s| (0..=2).contains(s)).unwrap_or(0);
+                            match &self.death_anims {
+                                Some(da) => {
+                                    if let Err(e) = da.pick_death(3, st as usize, false, &mut || mz.draw()) {
+                                        self.refuse(e);
+                                    }
+                                }
+                                None => self.refuse("damanim.rdr or the anim types not loaded"),
+                            }
+                        }
                         break 'body;
                     }
                     if i == REMOTE {
