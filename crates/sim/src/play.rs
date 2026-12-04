@@ -570,6 +570,12 @@ pub struct Player {
     /// (lane pplayer16) A negative control's switch: the dead body ticked as a living one (PreTick's post-mortem arm,
     /// Tick's early return and PrePostTick's m_f40 test not taken).
     pub ctl_dead_ticks: bool,
+    /// (lane n36) theMission's clock (data_004365C0, `theMission+0xE0`) as this tick reads it -- the caller's, online
+    /// (the LAN round's): None offline, where nothing here reads it.
+    pub clock: Option<f32>,
+    /// (lane n36) `m_420`: the clock when the ground probe's answer last gave the SEAL its ground (func_005B0420's
+    /// take; the carry's two too, not run here). The constructor never writes it: a respawn keeps the dead body's.
+    pub m420: f32,
     /// (lane pplayer7) CZKit::FirstFrame still to run (the first PreTick's kit PreTick, a created
     /// player): ChangeItemModel(now)'s func_0057D5E0 hand -- 1 the rifle's, 2 the pistol's.
     pub first_frame: Option<i32>,
@@ -1153,6 +1159,8 @@ impl Player {
             kit_drop: None,
             ai_steps: None,
             ctl_dead_ticks: false,
+            clock: None,
+            m420: 0.0,
             cut: e.cut.clone().or(a.cut.clone()).or_else(|| ai.then(constructed_cut))?,
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
@@ -1332,6 +1340,8 @@ impl Player {
             kit_drop: None,
             ai_steps: None,
             ctl_dead_ticks: false,
+            clock: None,
+            m420: 0.0,
             cut: constructed_cut(),
             // the wall step's and the foot pin's state as the constructor leaves it: no aim or fire
             // point (UpdateAimParams' first run sets them), m_interp1 0, the weapon-up's weights 0
@@ -1839,7 +1849,27 @@ impl Player {
         // 1 or 2) or the controllers are off (data_003DF1B0) -- the body's m_doPostTick false
         // (`Input::ticks`): the throttles, the stance button and the jump not run, m_throttle kept
         // (p6-pstrafe-1 843: the pause menu opened on a turn, the port's turn throttle held)
-        if inp.ticks || self.ctl_pause_ctrl {
+        // (lane n36) CSealCtrl::PreTick online (seal_control.cpp, before ThrottlesPreTick): the ground not taken for
+        // more than 0.6 s of theMission's clock (`m_420`) -- TeleportTo(m_last_altitude's place, m_quat), the throttles
+        // zeroed and the PreTick over (no ThrottlesPreTick, stance button, jump, kit buttons nor weapon state). A
+        // respawn after a long death meets it once (the dead body takes no ground; ReCreate keeps m_420): ckl1's
+        // joiner holds weapon state 2 through its first tick after the pause and draws at the second.
+        let ground_stop = inp.ticks
+            && self.online.is_some()
+            && !self.remote
+            && inp.ai.is_none()
+            && !(self.body.stack.state == 8 && !self.ctl_dead_ticks)
+            && match self.clock {
+                Some(c) => !(c - self.m420 <= 0.6),
+                None => return Err("an online player's PreTick with theMission's clock not given (the 0.6 s ground watch)".into()),
+            };
+        if ground_stop {
+            self.teleport_pos(self.alt.pos);
+            // CEntity::TeleportTo's quat: m_quat as it is, the node's rows rebuilt from it
+            self.node_m = None;
+            self.ctrl.throttle[..3].fill(0.0);
+            eprintln!("[n36] the online ground watch: {:.3} s off the ground -- TeleportTo, the PreTick over", self.clock.unwrap_or(0.0) - self.m420);
+        } else if inp.ticks || self.ctl_pause_ctrl {
             self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
         }
         // (lane aibody2) the controller's look write (its PreTick's SetDir: before Tick_0's LookTick)
@@ -1864,6 +1894,14 @@ impl Player {
             return Err("a paused frame with the body dead (PostMortemPreTick on a frame the scheduler skips): not written");
         }
         let s = &mut self.body;
+        // (lane n36) ThrottlesPreTick's input-off / menu arm (seal_control.cpp's, run by PreTick and -- the body dead -- by
+        // PostMortemPreTick alike): past the throttles' zeroing above, SetTrigger(false) and SetWeaponState(2); PreTick then
+        // returns (`weapon_ctrl`'s gate). The round's end (OnMissionEnd's m_input_enabled cleared) sends weapon state 2,
+        // the dead joiner's too (ckl1's 2119: 1 -> 18 with the body dead).
+        if (inp.ticks || self.ctl_pause_ctrl) && !ground_stop && inp.ai.is_none() && gate.menu_up && s.kit.on && s.kit.wep.is_some() {
+            s.kit.set_trigger(false);
+            s.set_weapon_state(2, true)?;
+        }
         s.iszooming = self.zoom.iszooming;
         s.m_2e0 = dt;
         let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
@@ -1926,7 +1964,7 @@ impl Player {
             let b = st.layout.buttons[f];
             if b == crate::ctrl::BUTTON_NONE { 0 } else { inp.state.get(b as usize).copied().unwrap_or(0) }
         };
-        if inp.ticks && g.menustate != 1 && !body_dead {
+        if inp.ticks && g.menustate != 1 && !body_dead && !ground_stop {
             let sel = inp.action_selection;
             let sel_ok = sel & 0x2000 == 0 && sel & 0x20000 == 0 && sel & 0x80 == 0;
             if st.layout.buttons[5] == st.layout.buttons[0] {
@@ -1964,7 +2002,7 @@ impl Player {
         // swap, zoom, reload button, SetTrigger by the Fire button nor the weapon state's button machine; the AI's
         // trigger and weapon state are its AttackTick's (SetTrigger, SetWeaponState). Run here they let the AI's
         // trigger go every frame (an empty pad), so the kit's Tick never fired what WillFireWeapon granted.
-        if s.kit.on && inp.ai.is_none() && !body_dead {
+        if s.kit.on && inp.ai.is_none() && !body_dead && !ground_stop {
             let zoomed = g.zoom > 1.01 || g.scope || g.binocs;
             if g.menustate != 1 {
                 s.hot_swap(cx, &inp.state, zoomed)?;
@@ -3038,6 +3076,10 @@ impl Player {
                 }
             }
             self.alt = Ground { pos: hit.pos, norm: hit.norm, flags: hit.flags, region: region(&hit) };
+            // (lane n36) func_005B0420's `seal->m_420 = data_004365C0`
+            if let Some(c) = self.clock {
+                self.m420 = c;
+            }
         } else if st.back_on_ground {
             // no ground, the switch on: (an AI's alert) bits 9 off and 10 on, the slide stopped,
             // the node back on the last ground, m_1100 let go

@@ -14,7 +14,7 @@
 //! in m_list order, every flag on (the changes since creation then applied as calls).
 //!
 //! Refused (the lists then answer `Err` with the reason, and every consumer refuses rather than guessing): an AI SEAL's
-//! death (lane n29: a remote SEAL's is not -- it has no fade, `SealIn::remote`) (the corpse's fade -- seal_ai.cpp's m_6f0 against times[3] while appCamera->m_bc -- takes it out of the
+//! death (lane n29: a remote SEAL's is not -- it has no fade, `SealIn::remote`; lane n36: nor the player's) (the corpse's fade -- seal_ai.cpp's m_6f0 against times[3] while appCamera->m_bc -- takes it out of the
 //! lists later: not modelled), a turret whose yaw joint or fire point was not found (its m_posW), and anything
 //! `Lists::update` refuses.
 
@@ -290,6 +290,24 @@ impl Live {
         (self.turrets.len() + census) as u32
     }
 
+    /// (lane n36) RemoteRespawn's ReCreate on the census SEALs `ins` marks (`which`: the player, or the LAN's remote SEAL):
+    /// ~CEntity's SetIncludeInTargetList(false) queues the removal, the constructor leaves the flag 0 and the create's
+    /// SetIncludeInTargetList(true) takes the removal back off the queue while the SEAL is still in m_target_inc --
+    /// the statics as they were, m_list untouched; the constructor's m_targets is empty, so its next OnUpdateTargetList
+    /// rebuilds (ckl1's 2120: `o 102 .. r 1` and `o 3 .. r 1`). Its update flag is the constructor's 1, as before.
+    pub(crate) fn recreate(&mut self, which: impl Fn(&SealIn) -> bool) {
+        let Some(j) = self.ins.iter().position(which) else { return };
+        let id = self.seal_id(j);
+        self.lists.targets.entry(id).or_default().clear();
+        // its CTargets with them: the flags (0x200 seen) and the rays' requests (CTarget's destructor's)
+        let mine: Vec<(usize, usize)> = self.slots.keys().filter(|k| k.0 == j).copied().collect();
+        for k in mine {
+            if let Some(mut sl) = self.slots.remove(&k) {
+                self.pool.drop(&mut sl.ray);
+            }
+        }
+    }
+
     /// The census place of an entity id (None: a turret).
     pub(crate) fn census_of(&self, id: u32) -> Option<usize> {
         (id as usize).checked_sub(self.turrets.len())
@@ -318,7 +336,10 @@ impl Live {
             })
             .collect();
         for (j, s) in seals.iter().enumerate() {
-            if !s.alive && !s.remote {
+            // (lane n36) the player's death is CSealCtrl::OnDeath's: no flag cleared (only CSealCtrlAi::OnDeath's
+            // SetUpdateTargetList(false)) and no fade (the AI controller's PostMortemPreTick) -- it stays in the lists,
+            // updating and included, m_isAlive 0 (ckl1/1's 1157: `[sn] E 102 2 1 1 0`)
+            if !s.alive && !s.remote && !s.player {
                 self.refused = Some(format!(
                     "SEAL {j} died (the corpse's fade out of the target lists -- m_6f0 against times[3] -- not modelled)"
                 ));

@@ -134,14 +134,23 @@ pub struct Local {
     pub kills: u16,
     pub score: i16,
     pub net_life: u8,
+    /// (lane n36) The game's stats (CZSealBody's `m_stats2` at 0x544, kept across ReCreate): `m_556` deaths (+0x12),
+    /// `m_550` kills (+0xC), `m_580` the MVP score (+0x3C) -- fields 7, 8, 9. CMPExitState::Init adds the round's in.
+    pub game_deaths: u16,
+    pub game_kills: u16,
+    pub game_score: i16,
 }
 
 /// (lane n36) The fields [`Local::write`] fills from the SEAL's stats and network life: 4 (`m_68`), 5 (`m_6a`), 6
-/// (`m_6c`), 23 (`m_88`). Fields 7-9 (`m_556`, `m_550`, `m_580`: body members before the stats) and 16 (`m_81`) are not.
-pub const LIFE: [Field; 4] = [
+/// (`m_6c`) the round's, 7 (`m_6e`), 8 (`m_70`), 9 (`m_72`) the game's (`m_stats2`: `m_556`, `m_550`, `m_580`), 23
+/// (`m_88`). Field 16 (`m_81`) is not.
+pub const LIFE: [Field; 7] = [
     Field { id: 4, offset: 0x68, size: 2 },
     Field { id: 5, offset: 0x6a, size: 2 },
     Field { id: 6, offset: 0x6c, size: 2 },
+    Field { id: 7, offset: 0x6e, size: 2 },
+    Field { id: 8, offset: 0x70, size: 2 },
+    Field { id: 9, offset: 0x72, size: 2 },
     Field { id: 23, offset: 0x88, size: 1 },
 ];
 
@@ -228,9 +237,18 @@ impl Local {
         obj[0x89] = self.death_kind.clamp(0, 255) as u8;
         obj[0x66..0x68].copy_from_slice(&(self.cur_item as u16).to_le_bytes());
         obj[0x8a] = self.fire_mode;
+        self.write_life(obj);
+    }
+
+    /// (lane n36) The [`LIFE`] fields alone: the stats and the network life (CMPExitState::Init's UpdateLocalSeal over
+    /// the object the last tick left: no tick between).
+    pub fn write_life(&self, obj: &mut [u8]) {
         obj[0x68..0x6a].copy_from_slice(&self.deaths.to_le_bytes());
         obj[0x6a..0x6c].copy_from_slice(&self.kills.to_le_bytes());
         obj[0x6c..0x6e].copy_from_slice(&self.score.to_le_bytes());
+        obj[0x6e..0x70].copy_from_slice(&self.game_deaths.to_le_bytes());
+        obj[0x70..0x72].copy_from_slice(&self.game_kills.to_le_bytes());
+        obj[0x72..0x74].copy_from_slice(&self.game_score.to_le_bytes());
         obj[0x88] = self.net_life;
     }
 }

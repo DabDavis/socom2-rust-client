@@ -310,6 +310,7 @@ pub fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut crate
             pos_w: f.pos,
             root,
             aim_pitch: f.aim_pitch,
+            head_pitch: None,
             state: f.st,
             top_state: f.top_state,
             desired_peek: 2,

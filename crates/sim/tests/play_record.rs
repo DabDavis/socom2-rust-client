@@ -1129,6 +1129,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 pos_w: p.pos,
                 root,
                 aim_pitch: p.ctrl.aim_pitch,
+                head_pitch: None,
                 state: p.body.stack.state,
                 top_state: p.body.stack.top().map_or(0, |t| t.state as i32),
                 desired_peek: p.body.desired_stance,

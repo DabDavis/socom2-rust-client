@@ -69,6 +69,9 @@ pub struct Followed {
     pub root: P,
     /// The controller's `m_aimPitch` (TickAimPitch's RotateHead: `m_fwdlook` its X rotation).
     pub aim_pitch: f32,
+    /// (lane n36) `m_fwdlook`'s pitch when it is not `aim_pitch`'s (`sim::ctrl::Ctrl::head`: a remade body level until
+    /// its first TickAimPitch); `None` as `aim_pitch`.
+    pub head_pitch: Option<f32>,
     /// `m_state` (2 prone, 8 dead) and the top blend's state.
     pub state: i32,
     pub top_state: i32,
@@ -523,8 +526,9 @@ impl Camera {
 
     /// `m_fwdlook.Apply(p)`: the X rotation by the aim pitch (RotateHead: the identity for 0).
     fn fwdlook(vu0: &mut Vu0, f: &Followed, p: P) -> Result<P, &'static str> {
-        let q = if f.aim_pitch != 0.0 {
-            let half = 0.5 * f.aim_pitch;
+        let pitch = f.head_pitch.unwrap_or(f.aim_pitch);
+        let q = if pitch != 0.0 {
+            let half = 0.5 * pitch;
             Quat([half.sin(), 0.0, 0.0, half.cos()])
         } else {
             Quat([0.0, 0.0, 0.0, 1.0])
@@ -1072,6 +1076,8 @@ impl Camera {
         self.death_on = false;
         self.watch_t = 0.0;
         self.save_short = 10000.0;
+        // (lane n36) data_00416208 / data_00416210 (DeltaRot, DeltaAim) zeroed: the turned DeltaRot not handed back
+        self.watched = None;
     }
 
     /// `CAppCamera::Tick` in tether mode while the dynamics hold the camera: the peek eased (`t0_dt`:
@@ -1122,6 +1128,7 @@ impl Camera {
             if self.last_mode == MODE_TETHER {
                 let p = self.third_to_first(vu0, &f)?;
                 f.aim_pitch = p;
+                f.head_pitch = None;
                 tr.aim_pitch = Some(p);
             }
             let mut m = self.first_person(vu0, &f, dt)?;

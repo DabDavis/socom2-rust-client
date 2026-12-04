@@ -239,6 +239,12 @@ pub struct Ctrl {
     /// (lane hud4) The SEAL's `m_unk60` (CEntity 0x60) as TickAimPitch's last line writes it: the aim
     /// pitch's change over the tick, `(prev - m_aimPitch) / dT` -- the kit's TickReticule dilates by it.
     pub m_60: f32,
+    /// (lane n36) The body's `m_fwdlook` as RotateHead last set it, by its pitch: TickAimPitch's last call
+    /// (`RotateHead(m_aimPitch)`), CZSealBody's constructor's `RotateHead(0)`. The camera's tether and transitions read
+    /// it, not m_aimPitch: a remade body (ReCreate) keeps the controller's pitch and looks level until a TickAimPitch
+    /// runs (ckl1's joiner: 2120's ground watch skips it, the camera level for that tick). `None`: as `aim_pitch`
+    /// (a body whose last RotateHead is not known: a record's start).
+    pub head: Option<f32>,
 }
 
 /// The kit and menu state ThrottlesPreTick reads, from the record.
@@ -271,6 +277,11 @@ pub struct Gate {
 }
 
 impl Ctrl {
+    /// (lane n36) The head's pitch the camera reads (`m_fwdlook`): [`Ctrl::head`], else the aim's pitch.
+    pub fn head_pitch(&self) -> f32 {
+        self.head.unwrap_or(self.aim_pitch)
+    }
+
     /// `CSealCtrl::ThrottlesPreTick(pad, dT)` then `TickAimPitch`. `sticks` is `m_220` (the
     /// game's reading) and `dilated` `m_210` (equal after CPad::Tick), `pad` each button's
     /// KEY_STATE. Refused: a pitch stick off zero (hackPitchFactor, the options' inversion, is not
@@ -470,6 +481,7 @@ impl Ctrl {
             None => return Err("TickAimPitch's last clamp: m_netlife (which range) not given"),
         }
         // RotateHead(m_aimPitch), then the rate (lane hud4)
+        self.head = Some(self.aim_pitch);
         self.m_60 = (prev - self.aim_pitch) / dt;
         Ok(())
     }

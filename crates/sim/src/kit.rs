@@ -1502,7 +1502,7 @@ impl Body {
     /// grenade's pull with ammunition starts the throw: refused), the timer restarted; let go
     /// (rising) restarts it; up, a grenade puts away, else `ws` 2 waits the timer out (5 s) before 1,
     /// any other restarts the timer -- SetWeaponState(`ws`). `gate` the input off or a menu up
-    /// (SetWeaponState(2), the trigger let go -- refused).
+    /// (lane n36: ThrottlesPreTick's arm, run before -- `sim::play` -- let the trigger go and set state 2; PreTick returned).
     /// (lane pplayer5) `target_sum` `None`: m_targetSum not known (the player's sense not computed) --
     /// refused where it decides the state (the trigger up, no grenade, no scope).
     pub fn weapon_ctrl(&mut self, dt: f32, target_sum: Option<u32>, scoped: bool, may: bool, gate: bool) -> R<()> {
@@ -1510,7 +1510,8 @@ impl Body {
             return Ok(());
         }
         if gate {
-            return Err("the controller's input off or a menu up (SetWeaponState(2), the trigger let go): not written");
+            // ThrottlesPreTick's arm let the trigger go and put the weapon away (sim::play's), and PreTick returned
+            return Ok(());
         }
         let grenade = self.kit.cur().is_some_and(|w| w.id_type == 0x79);
         let mut ws = 2u32;

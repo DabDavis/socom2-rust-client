@@ -77,6 +77,7 @@ fn followed(f: &Fr, id: u32, alive: bool) -> Option<Followed> {
         pos_w: pos,
         root,
         aim_pitch: aim,
+        head_pitch: None,
         state: st,
         top_state: top,
         desired_peek: 2,

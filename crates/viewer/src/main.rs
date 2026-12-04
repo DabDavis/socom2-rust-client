@@ -1040,6 +1040,7 @@ impl Scene {
                             pos_w: pos,
                             root,
                             aim_pitch: 0.0,
+                            head_pitch: None,
                             state: st,
                             top_state: st,
                             desired_peek: 2,
@@ -1239,7 +1240,11 @@ impl Scene {
         {
             let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
             for (_, d) in rx.try_iter() {
-                g.client_take(&mut m.z, &d, k);
+                // (lane n36) OnMissionComplete's every entity told (CSealCtrl::OnMissionEnd: m_input_enabled cleared): the
+                // frame's tick puts the weapon away (ControlTick's menu arm, SetWeaponState(2): field 13 = 2)
+                if g.client_take(&mut m.z, &d, k) {
+                    p.player.player_controls(true);
+                }
             }
         }
         let Some((rx, held)) = self.lan_hits.as_mut() else { return };
@@ -1312,11 +1317,24 @@ impl Scene {
         let frame = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
         let ended = self.net_game.as_ref().is_some_and(|g| g.over_at == Some(frame) && g.major == netgame::MAJOR_ROUNDOVER);
         let mut pause = None;
+        let mut exit = None;
         if ended {
+            // (lane n36) CMPExitState::Init (the frame after the push; nothing ticks between): the round's credit, the game's
+            // stats, UpdateLocalSeal
+            if let (Some(mz), Some(team)) = (self.mz.as_ref(), self.collide.lan.as_ref().map(|s| s.my_team)) {
+                let winner = netgame::valve(&mz.z, b"mp_winner").map_or(64, i32::from);
+                exit = p.mp_exit(winner, team);
+                let n = &p.net_life;
+                eprintln!("[n36] frame {frame}: CMPExitState::Init: winner {winner}, the round's score {} -- the game's deaths/kills/score {:?}", n.score, n.game);
+            }
             match self.respawn_c.clone() {
                 Some((c, m)) => match p.respawn(c, m) {
                     Ok(()) => {
                         eprintln!("[n35] frame {frame}: RemoteRespawn(false): the player made again at {:?} (tick {k})", p.player.pos);
+                        // (lane n36) ReCreate's fresh m_targets: the player's own list rebuilt at the next update
+                        if let Some(l) = self.tlive.as_mut() {
+                            l.recreate(|s| s.player);
+                        }
                         if let Some(cb) = self.combat.as_mut() {
                             cb.player_respawned();
                         }
@@ -1348,7 +1366,10 @@ impl Scene {
                                 start = Some(st);
                             }
                         }
-                        pause = Some(vlan_join::Pause { replay, start, seal: Some(p.respawn_obj()) });
+                        pause = Some(vlan_join::Pause { replay, start, exit: exit.take(), seal: Some(p.respawn_obj()) });
+                        // (lane n36) CMPExitState::UnInit at the pop, after the respawn's update: the next tick's object
+                        // carries the round's stats reset
+                        p.mp_uninit();
                     }
                     Err(e) => eprintln!("[n35] frame {frame}: the respawn refused: {e}"),
                 },
@@ -1388,6 +1409,10 @@ impl Scene {
                     l.died = None;
                     its_team = self.collide.lan.as_ref().map(|s| s.its_team);
                     eprintln!("[n35] frame {frame}: the remote SEAL {} respawned at {:?}", l.idx, [m[12], m[13], m[14]]);
+                    // (lane n36) its ReCreate's fresh m_targets
+                    if let Some(t) = self.tlive.as_mut() {
+                        t.recreate(|s| s.remote);
+                    }
                 }
                 Err(e) => eprintln!("[n35] frame {frame}: the remote SEAL's respawn refused: {e}"),
             }
@@ -1681,6 +1706,9 @@ impl Scene {
             eprintln!("[pp19] tasks {t:?} effects {:?}", m.camera_effects());
         }
         rand_in(p, &self.mz);
+        // (lane n36) online, theMission's clock for the PreTick's ground watch (`Player::m420`): the frame's as the walk
+        // holds it -- the stamp and the watch read the same value, so where CMission::Tick's += dT falls cancels
+        p.player.clock = p.player.online.as_ref().and(self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.follow.clock));
         {
             let mut hook = make_hook!();
             p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
@@ -2849,6 +2877,7 @@ impl Scene {
             pos_w: [node[12], node[13], node[14]],
             root,
             aim_pitch,
+            head_pitch: None,
             state: 0,
             top_state: 0,
             desired_peek: 2,
@@ -4787,7 +4816,10 @@ fn main() {
                     if let (Some(g), Some(m)) = (s.net_game.as_mut(), s.mz.as_ref())
                         && g.master
                     {
-                        g.master_tick(&m.z, k as usize, frame_dt);
+                        // (lane n36) OnMissionComplete's OnMissionEnd walk: the player's input off for the frame's tick
+                        if g.master_tick(&m.z, k as usize, frame_dt) {
+                            p.player.player_controls(true);
+                        }
                     }
                     if let Some(tx) = play::VLAN_GAME.get() {
                         let st = match (s.net_game.as_ref(), s.mz.as_ref()) {

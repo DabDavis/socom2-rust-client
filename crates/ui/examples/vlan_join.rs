@@ -109,6 +109,9 @@ pub struct GameState {
 pub struct Pause {
     pub replay: Option<GameState>,
     pub start: Option<GameState>,
+    /// (lane n36) The player's SealState as CMPExitState::Init's UpdateLocalSeal leaves it (the round's credit and the game's
+    /// stats in): the updates from the stats screen's opening to the respawn.
+    pub exit: Option<Vec<u8>>,
     pub seal: Option<Vec<u8>>,
 }
 
@@ -172,8 +175,8 @@ struct Live {
     /// (lane n21) The play's own SEAL: its SealState object as each update finds it (one entry a `time net`, in order;
     /// `None` before the SEAL is up), laid over the object (`Sender::set_field`) at the update's first event.
     seal: Option<VecDeque<Option<usize>>>,
-    /// (lane n35) each update's place in a pause between rounds (0 none, 1 after the master's ReplayMission, 2 after the
-    /// respawn), popped with `seal`; the play's [`Pause`] and where it comes from
+    /// (lane n35) each update's place in a pause between rounds (0 none, (lane n36) 1 after CMPExitState::Init, 2 after the
+    /// master's ReplayMission, 3 after the respawn), popped with `seal`; the play's [`Pause`] and where it comes from
     phases: VecDeque<u8>,
     pause_src: Option<PauseSrc>,
     pause: Option<(usize, Option<Pause>)>,
@@ -447,7 +450,11 @@ impl Harness {
                             }
                             pause = l.pause.as_ref().and_then(|(_, p)| p.clone());
                         }
-                        let respawned = pause.as_ref().filter(|_| phase == 2).and_then(|p| p.seal.clone());
+                        let respawned = match phase {
+                            1 | 2 => pause.as_ref().and_then(|p| p.exit.clone()),
+                            3 => pause.as_ref().and_then(|p| p.seal.clone()),
+                            _ => None,
+                        };
                         if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.seal_src.as_mut())
                             && let Some(obj) = respawned.or_else(|| src(k))
                         {
@@ -461,8 +468,8 @@ impl Harness {
                         if let (Some(Some(k)), Some(src)) = (l.seal.as_ref().and_then(|q| q.front().copied()), l.game_src.as_mut())
                             && (l.game_obj.is_some() || l.host)
                             && let Some(g) = match (phase, pause.as_ref()) {
-                                (1, Some(p)) if p.replay.is_some() => p.replay,
-                                (2, Some(p)) if p.start.is_some() => p.start,
+                                (2, Some(p)) if p.replay.is_some() => p.replay,
+                                (3, Some(p)) if p.start.is_some() => p.start,
                                 _ => src(k),
                             }
                         {
@@ -917,10 +924,13 @@ pub fn run(a: Vec<String>, mut stream: Option<SealSrc>, remote: Option<RemoteSin
                 }
                 // (lane n35) the pause between rounds: the master's ReplayMission, or the client's major state 5 received;
                 // then CMPExitState::Tick's respawn (ResetAmmo's first `Wk` line)
-                if line.contains(" UI ReplayMission(") || (line.starts_with("[net] ") && line.contains(" state major 5 ")) {
+                // (lane n36) first CMPExitState::Init, its menu's load (the stats sent by the update after it)
+                if line.starts_with("[ui] screen dlgMultiplayerRound.rdr") {
                     phase = phase.max(1);
-                } else if phase == 1 && line.starts_with("[sim] Wk ") {
-                    phase = 2;
+                } else if line.contains(" UI ReplayMission(") || (line.starts_with("[net] ") && line.contains(" state major 5 ")) {
+                    phase = phase.max(2);
+                } else if phase == 2 && line.starts_with("[sim] Wk ") {
+                    phase = 3;
                 }
                 feed.line(line);
                 if matches!(net::record::event(line), Some(net::record::Event::TimeNet { .. })) {

@@ -60,17 +60,21 @@ pub struct NetLife {
     pub score: i16,
     pub life: u8,
     pub pending: bool,
+    /// (lane n36) The game's stats (`m_stats2`: deaths, kills, score): ReCreate keeps them, CMPExitState::Init adds the
+    /// round's in.
+    pub game: (u16, u16, i16),
 }
 
 impl Default for NetLife {
     fn default() -> Self {
-        NetLife { deaths: 0, kills: 0, score: 0, life: 1, pending: false }
+        NetLife { deaths: 0, kills: 0, score: 0, life: 1, pending: false, game: (0, 0, 0) }
     }
 }
 
 impl NetLife {
     fn put(&self, l: &mut lan::local::Local) {
         (l.deaths, l.kills, l.score, l.net_life) = (self.deaths, self.kills, self.score, self.life);
+        (l.game_deaths, l.game_kills, l.game_score) = self.game;
     }
 }
 
@@ -92,6 +96,8 @@ pub struct Play {
     pub net_health: Option<([f32; 6], [f32; 6], u32, i32)>,
     /// (lane n36) The player's stats and network life UpdateLocalSeal sends (`lan::local::LIFE`).
     pub net_life: NetLife,
+    /// (lane n36) The SealState object the last tick left (`feed_line`'s): CMPExitState::Init's UpdateLocalSeal starts there.
+    pub last_obj: Option<Vec<u8>>,
     /// (lane n34) the kit's shots as the last tick left them: the count UpdateLocalSeal sends (it runs at the `b` line,
     /// inside CSealCtrl::Tick, before the kit's fire -- the record's `Wf` comes between `c` and `d`)
     pub shots_at_b: u32,
@@ -142,6 +148,9 @@ pub struct Play {
     /// (lane pplayer4) The game camera's matrix after the last tick (CAppCamera::Tick per 60 Hz
     /// tick, after the player's, as the game orders them).
     pub last_cam: Option<[f32; 16]>,
+    /// (lane n36) ReCreate's AttachTo ran before the camera_effects node was put back on the new body: Follow's
+    /// `FindChild("camera_effects")` found none, so the camera applies no effects matrix (MP2's sway) for this life.
+    pub cam_fx_lost: bool,
     /// (lane pplayer4) The reticle cast each tick (CheckDIShoot from the camera); `Some` once it
     /// refused (the cast stops, the play goes on with the aim not fed, as before the cast).
     pub cast_refused: Option<&'static str>,
@@ -320,7 +329,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -334,7 +343,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// (lane n35) CMPExitState::Tick's `RemoteRespawn(false)` on the player (OVL2 0x598B90, between two rounds): ReCreate
@@ -357,17 +366,47 @@ impl Play {
         // mission's rand stream is the run's
         let old = &self.player.body;
         (player.body.f60, player.body.f64, player.body.f68, player.body.f6c) = (old.f60, old.f64, old.f68, old.f6c);
+        // (lane n36) m_420 too: the constructor never writes it (the dead body's last ground take)
+        player.m420 = self.player.m420;
+        // (lane n36) the controller is kept (PostCreateSeal(seal, ctrl)): its m_wep_state timer as the dead body left it --
+        // refreshed to its period while the host was in sight before the death, so the first PreTick that runs the weapon
+        // machine (2121 on ckl1's joiner: 2120 is the ground watch's) holds the weapon up (TickWepTimer, TRIGGER_UP)
+        if let (Some(w), Some(old)) = (player.body.kit.wep.as_mut(), self.player.body.kit.wep.as_ref()) {
+            w.timer = old.timer;
+        }
+        // its m_aimPitch too; the new body's m_fwdlook the constructor's RotateHead(0): level until a TickAimPitch runs
+        player.ctrl.aim_pitch = self.player.ctrl.aim_pitch;
+        player.ctrl.head = Some(0.0);
         player.rand = self.player.rand;
         player.stream = self.player.stream.take();
         // (lane n36) the owner's lent pickups (a kit drop armed for the tick) stay with the player
         player.kit_drop = self.player.kit_drop.take();
         self.player = player;
         self.net_health = None;
-        // ReCreate's constructor: CSealStats::Reset, m_netlife NETLIFE_UP
-        self.net_life = NetLife::default();
+        // ReCreate's constructor: m_netlife NETLIFE_UP; both stats copied across it (seal_create.cpp's RemoteRespawn) -- the
+        // round's reset later by CMPExitState::UnInit ([`Play::mp_uninit`]: ckl1's host sends it at 14886, after the
+        // respawn's 14880)
+        self.net_life = NetLife { deaths: self.net_life.deaths, kills: self.net_life.kills, score: self.net_life.score, game: self.net_life.game, ..NetLife::default() };
         self.shots_at_b = 0;
         self.fire_y = 0.0;
         self.dead_view = None;
+        // (lane n36) ReCreate online, the player not a spectator (func_002C2FD0: the joiner's lobby flag, not one here):
+        // appCamera->ResetDeathCam() (the fade-in, func_00552780(seal, 2, 1, 4), not modelled), AttachTo the new body
+        if let Some(c) = self.cam.as_mut() {
+            c.0.reset_death_cam();
+            // AttachTo: the third view, the camera LookAt the third preset's tie and aim carried by the new body's matrix
+            // (ckl1's joiner: the first cast after the respawn, 2120's, from that level camera -- the reticle at the eye's
+            // height, 1148 163.5 -- before the tether's first tick pitches it)
+            let node = self.player.node_matrix();
+            if !c.0.attach_to(&node) {
+                eprintln!("[play] the respawn: AttachTo without the views' presets (the camera not placed)");
+            }
+            // Follow's m_camera_effects: the new body's FindChild("camera_effects") -- none yet (ReCreate re-adds the old
+            // body's node after AttachTo): no effects matrix on the camera from here (ckl1's joiner: the record's camera
+            // after 2120 exactly level, no sway; with it 0.00048 up and 0.00045 aside, the reticle's ray a tick early
+            // over the edges at 2125, 2132, 2135)
+            self.cam_fx_lost = true;
+        }
         self.parked = None;
         self.parked_pre = None;
         self.foot = [None, None];
@@ -718,7 +757,7 @@ impl Play {
     /// state, the aim goal's y (or the last shot's direction y, `fire_y`: lane n34), the kit's current item and fire mode,
     /// its shots as UpdateLocalSeal found them (wrapping past 200), the health (full unless the network's Hits took it:
     /// lane n33). Not written: the stats' shorts (fields 4-9), the network life, the unit, the weapons.
-    fn feed_line(&self, path: Option<&str>, o: &sim::play::Frame) {
+    fn feed_line(&mut self, path: Option<&str>, o: &sim::play::Frame) {
         use std::io::Write;
         let p = &self.player;
         let mut l = lan::local::Local::default();
@@ -763,8 +802,41 @@ impl Play {
         }
         // (lane n23) the live harness in this process (`--vlan`): the object streamed by tick
         if let Some(tx) = VLAN_FEED.get() {
-            let _ = tx.lock().unwrap().send((self.ticks as usize, obj));
+            let _ = tx.lock().unwrap().send((self.ticks as usize, obj.clone()));
         }
+        self.last_obj = Some(obj);
+    }
+
+    /// (lane n36) CMPExitState::UnInit (the state popped: the round's play resumes): the round's stats reset
+    /// (CSealStats::Reset); the game's stay.
+    pub fn mp_uninit(&mut self) {
+        let n = &mut self.net_life;
+        (n.deaths, n.kills, n.score) = (0, 0, 0);
+    }
+
+    /// (lane n36) CMPExitState::Init on the player (the stats screen opened, the round over): the round's winners credited
+    /// by `winner` (the game's m_128, mp_winner: 0 the side of TEAM_TERRORISTS, 8 TEAM_SEALS, the sides not swapped --
+    /// ui::lan refuses a swap), func_00545B10 (+5 and the rounds-won counter) when `team` is that side's, func_00545B90
+    /// (+1) when the player is alive (`m_fb0 != 6` taken: unproven what 6 is); StatCounts holds online for the local player.
+    /// Then GetRoundResult's m_32/m_34 (not sent: not kept), the round's stats added into the game's, and func_002BD640's
+    /// UpdateLocalSeal: the object the last tick left with the stats rewritten (no tick between). None before a tick.
+    pub fn mp_exit(&mut self, winner: i32, team: u32) -> Option<Vec<u8>> {
+        const TEAM_TERRORISTS: u32 = 0x4000_0001;
+        const TEAM_SEALS: u32 = 0x8000_0100;
+        let won = (winner == 0 && team == TEAM_TERRORISTS) || (winner == 8 && team == TEAM_SEALS);
+        let n = &mut self.net_life;
+        if won {
+            n.score += 5;
+        }
+        if self.player.body.stack.state != sim::body::STATE_DEAD && n.life == 1 {
+            n.score += 1;
+        }
+        n.game = (n.game.0.wrapping_add(n.deaths), n.game.1.wrapping_add(n.kills), n.game.2.wrapping_add(n.score));
+        let mut obj = self.last_obj.clone()?;
+        let mut l = lan::local::Local::default();
+        self.net_life.put(&mut l);
+        l.write_life(&mut obj);
+        Some(obj)
     }
 
     /// (lane pworld9) The deferred camera tick of the frame's last 60 Hz tick (`defer_camera`), after the frame's walk:
@@ -786,6 +858,8 @@ impl Play {
             // (lane pworld8) only while the dynamics hold the camera (func_00299C00: a mission film's otc_init releases
             // it) -- (lane pworld9) the frame's last tick's camera after the frame's walk (`defer_camera`: `finish`), as
             // the game's scheduler runs the anims before the camera; the earlier ticks' before it
+            // (lane n36) a respawned player's camera has no m_camera_effects (`cam_fx_lost`)
+            let effects = effects.filter(|_| !self.cam_fx_lost);
             let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, &mut self.dead_view, st.cx, &st.aim, world, assets, effects.as_ref(), self.tick_dt.unwrap_or(1.0 / 60.0)) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
             Self::pause_tick(&mut self.pause, &mut self.pause_draw, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
@@ -984,6 +1058,7 @@ impl Play {
             pos_w: pl.pos,
             root,
             aim_pitch: pl.ctrl.aim_pitch,
+            head_pitch: pl.ctrl.head,
             state: pl.body.stack.state,
             top_state: pl.body.stack.top().map_or(0, |t| t.state as i32),
             // (lane pplayer9) m_desiredPeek is m_desiredStance's byte (0x375): the peek the stance
@@ -1022,6 +1097,7 @@ impl Play {
             let followed = d.other.unwrap_or_else(|| {
                 let mut f = f_player.clone();
                 f.aim_pitch = pl_turn.ctrl.aim_pitch;
+                f.head_pitch = pl_turn.ctrl.head;
                 f
             });
             Ok(sim::camera::DeadLook { followed, refollowed: d.refollowed, euler: d.euler, watch: d.watch })
@@ -1030,6 +1106,8 @@ impl Play {
             Ok(m) => {
                 if let Some(p) = tr.aim_pitch {
                     pl.ctrl.aim_pitch = p;
+                    // (lane n36) the transitions' `ftsGetPlayer()->RotateHead(aimPitch)`
+                    pl.ctrl.head = Some(p);
                 }
                 cam.zoom_tick(&mut pl.zoom, pl.body.alive, dt);
                 Some(m)
