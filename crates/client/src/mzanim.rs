@@ -25,6 +25,9 @@ use gamez::node::Node;
 use ui::exec::{self, Host, NodeId, Zanim};
 pub use crate::mzfree::Free;
 
+/// (lane n37) entity_tick's priority: the free walk's band ends below it ([`Mission::late_band`]).
+pub const LATE_PRIORITY: f32 = 4.6;
+
 /// Where a node of the host's table is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
@@ -2359,6 +2362,19 @@ impl Host for MHost<'_> {
         Some(mine)
     }
     fn intersect(&mut self, z: &Zanim, _n: NodeId, from: [f32; 3], to: [f32; 3], _characters: bool) -> Result<Option<exec::WallHit>, String> {
+        // (lane n37) no record (the free walk): CWorld::GetIntersect on the world's collision itself -- the world's
+        // set (type 2), the nearest hit; the mission's own nodes (the SEALs, vehicles) are not in that world
+        if self.free.is_some() {
+            let Some(w) = self.walls.as_mut() else { return Err("the world's collision not given (Mission::set_walls)".into()) };
+            let mut set = sim::collide::Set { word0: 2, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+            w(&mut set)?;
+            self.stats.motion_walls.2 += 1;
+            let Some(h) = set.nearest().cloned() else { return Ok(None) };
+            let Some(mats) = self.materials else { return Err("no materials".into()) };
+            self.stats.motion_wall_hits += 1;
+            let material = mats.of_poly((h.flags >> 10) & 0xFF) as u32;
+            return Ok(Some(exec::WallHit { pos: h.pos, norm: h.norm, material, liquid: mats.ex(material as usize).liquid }));
+        }
         // lane M15: the record's `[di] I` line for this ray (the k-th before the command's line)
         let Some(z_line) = self.cur_line(z) else { return Err("no command line".into()) };
         let k = self.di_used.entry(z_line).or_default();
@@ -3048,6 +3064,40 @@ pub fn mission_cams(files: &mut gamez::files::Files, db: &str) -> Result<Vec<(Ve
 
 /// Lane M17: the world's ground hits under a point (PLAYER_INDOORS's m_inside): `CGrid::GetAltitude`
 /// over a LoadWorld of the map's (type 2, no characters, nothing ignored).
+/// (lane n37) The world's collision for both of the free walk's questions over ONE LoadWorld: OBJECT_MOTION's walls
+/// ([`disc_walls`]), the altitude probe ([`disc_altitude`]) and the materials the walls' hits are named by.
+pub fn disc_collision(files: &mut gamez::files::Files, map: &str, ftscore: &overlay::Overlay) -> Option<(Box<WallsFn>, Box<AltFn>, sim::material::Materials)> {
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(files, map).flatten()?;
+    let mats = sim::material::Materials::load(files, map, world.default_material.as_deref())?;
+    let eng: &'static gamez::world::Engine = Box::leak(Box::new(eng));
+    let world: &'static gamez::world::World = Box::leak(Box::new(world));
+    let lm: &'static sim::material::Materials = Box::leak(Box::new(mats.clone()));
+    let mut vu0 = sim::body::Vu0::new(ftscore)?;
+    let mut col = sim::collide::Collide::new(world, &eng.assets);
+    col.materials = Some(lm);
+    let walls: Box<WallsFn> = Box::new(move |s: &mut sim::collide::Set| {
+        col.refused = None;
+        col.intersect(&mut vu0, s, std::ptr::null());
+        match col.refused.take() {
+            Some(r) => Err(format!("the world's collision refused: {r:?}")),
+            None => Ok(()),
+        }
+    });
+    let mut vu1 = sim::body::Vu0::new(ftscore)?;
+    let mut col1 = sim::collide::Collide::new(world, &eng.assets);
+    let alt: Box<AltFn> = Box::new(move |p: [f32; 3]| {
+        let mut s = sim::collide::Set { word0: 2, tail: p, tip: p, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+        col1.refused = None;
+        col1.altitude(&mut vu1, &mut s, std::ptr::null());
+        match col1.refused.take() {
+            Some(r) => Err(format!("the world's altitude refused: {r:?}")),
+            None => Ok(s.hits),
+        }
+    });
+    Some((walls, alt, mats))
+}
+
 pub fn disc_altitude(files: &mut gamez::files::Files, map: &str, ftscore: &overlay::Overlay) -> Option<Box<AltFn>> {
     let mut eng = gamez::world::Engine::new();
     let world = eng.load_world(files, map).flatten()?;
@@ -3322,6 +3372,10 @@ pub struct Mission {
     /// (lane n37) the record-free walk's trace lines (exec's `anim seq pc ty done`), kept when `Some` for the caller to
     /// take (the viewer holds them to a record's `[fe] C` lines); None: dropped as the walk ends
     pub walk_lines: Option<Vec<String>>,
+    /// (lane n37) The free walk runs only the scheduler's tasks below entity_tick (4.6); those from 4.6 on (priority-15
+    /// anims: the muzzle flashes' flash_fire_*) wait for [`Mission::tick_late`] after the entities' post ticks, the
+    /// weapons' impacts and the camera -- the caller's to set and to call.
+    pub late_band: bool,
     /// Lane M12: the frame the particles, the rand stream and the jukebox stop being held (the
     /// record's first shot: `first_shot`), and the frames past it.
     pub hold_until: Option<u32>,
@@ -3512,6 +3566,7 @@ impl Mission {
         }
         let mut m = Mission {
             walk_lines: None,
+            late_band: false,
             z,
             nodes: Nodes::default(),
             effect: PipeEffect::default(),
@@ -3655,6 +3710,89 @@ impl Mission {
             }
         }
         m
+    }
+
+    /// (lane n37) The scheduler's tasks from entity_tick (4.6) on, after the free walk's band ([`Mission::late_band`]):
+    /// the caller runs it where the game's list reaches them -- after the entities' post ticks (6.0), the weapons'
+    /// (8.0: the impacts), the jukebox (11.0) and the camera (12.0). ckl1 1124: flash_fire_hider (15, called by the
+    /// shot's muzzle_m4 in the walk) after the impact's decal draws and TickCameraWiggle's. Its lines join the walk's.
+    pub fn tick_late(&mut self, tree: &mut Node, assets: &mut gamez::world::Assets, dt: f32) {
+        if !self.late_band || self.free.is_none() || !self.z.tasks_from(LATE_PRIORITY) {
+            return;
+        }
+        let empty = RecFrame { dt, wt: Some(dt), walked: true, ..Default::default() };
+        let wind = self.cmd_names.iter().find(|x| x.1 == "WIND").map(|x| *x.0).unwrap_or(u16::MAX);
+        let mut host = MHost {
+            tree,
+            assets,
+            nodes: &mut self.nodes,
+            effect: &mut self.effect,
+            rec: &empty,
+            used: BTreeMap::new(),
+            task_seen: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            stats: &mut self.stats,
+            feed_types: &[],
+            feed_anims: &[],
+            ps: &mut self.ps,
+            sources: &mut self.sources,
+            new_sources: vec![],
+            aimaps: self.aimaps.as_mut(),
+            materials: self.materials.as_ref(),
+            walls: self.walls.as_deref_mut(),
+            rand_used: BTreeMap::new(),
+            seed: self.seed,
+            di_used: BTreeMap::new(),
+            census: vec![],
+            inregion: None,
+            indoors: None,
+            inside0: self.player_inside,
+            inside_at: vec![],
+            indoors_ticks: 0,
+            cam_indoors: None,
+            cam_inside: self.cam_inside,
+            mission_cam: None,
+            missioncams: &self.missioncams,
+            hud_cam: self.hud_cam.take(),
+            mcam: (0, 0, 0, 0),
+            light_maps: &mut self.light_maps,
+            light_ticks: 0,
+            wind,
+            rstats: &mut self.rstats,
+            cues: vec![],
+            deferred: vec![],
+            fired: vec![],
+            task_prio: None,
+            after_jb: 0,
+            free: self.free.as_mut(),
+            sound: self.sound.as_deref_mut(),
+            campar: self.campar.as_mut(),
+            mpeg: self.mpeg.as_mut(),
+            lens: self.lens.as_mut(),
+            film: self.film.as_mut(),
+            popup_id: None,
+            popups: self.popups.as_mut(),
+        };
+        self.z.sched_tick_window(&mut host, dt, LATE_PRIORITY, f32::INFINITY);
+        host.fire_deferred(&mut self.z, usize::MAX);
+        self.hud_cam = host.hud_cam.take();
+        self.istats.light_ticks += host.light_ticks;
+        for (c, p) in std::mem::take(&mut host.fired) {
+            if let (Some(c), Some(p)) = (c, p) {
+                self.bound_anim.insert(c, p);
+            }
+        }
+        self.cues.extend(std::mem::take(&mut host.cues));
+        let mine = self.z.trace.as_mut().map(std::mem::take).unwrap_or_default();
+        if let Some(f) = self.free.as_mut()
+            && let Some(r) = self.z.refused.take()
+        {
+            *f.refused.entry(r).or_default() += 1;
+        }
+        self.stats.computed += mine.len();
+        if let Some(w) = self.walk_lines.as_mut() {
+            w.extend(mine);
+        }
     }
 
     /// One scheduler walk against the record's: the game's activations and valves first (as the
@@ -3953,6 +4091,7 @@ impl Mission {
             .collect();
         // lane pworld2: the game's activations queued with no record (start_free)
         let pend = self.free.as_mut().map(|f| std::mem::take(&mut f.pending)).unwrap_or_default();
+        let late = self.late_band && self.free.is_some();
         let mut host = MHost {
             tree,
             assets,
@@ -4269,7 +4408,11 @@ impl Mission {
                 *host.stats.activated.entry(n).or_default() += 1;
             }
         }
-        self.z.sched_tick(&mut host, rec.dt);
+        if late {
+            self.z.sched_tick_window(&mut host, rec.dt, f32::NEG_INFINITY, LATE_PRIORITY);
+        } else {
+            self.z.sched_tick(&mut host, rec.dt);
+        }
         // lane pworld9: CameraZoom::Tick after the scheduler -- HandleNewZoom's lens block on the zoom ticks the caller
         // handed over (`LensFx::zoom`); a weapon's zoom refuses the lens state (TRUE_COLOR_SCALE / SCALE_COLOR after)
         if let Some(f) = host.free.as_deref_mut() {

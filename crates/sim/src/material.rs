@@ -40,6 +40,9 @@ pub struct Material {
     /// (lane snd7) The sounds' names (GetSoundByName's when read): STEPSOUND, STEALTH_STEPSOUND, CRAWLSOUND,
     /// LANDSOUND, FALLSOUND.
     pub sounds: [Option<Vec<u8>>; 5],
+    /// (lane n37) `m_weaponanim` (WEAPONANIM: ResolveMaterialIndex of the name as the list stands when read, 0 none) --
+    /// GetWeaponAnimMaterialEx's: the material whose name a weapon's hit anim takes.
+    pub weaponanim: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -111,6 +114,9 @@ impl Materials {
             m.pickup = rdr::findtag(item, b"PICKUP").is_some();
             m.volumetric = rdr::findtag(item, b"VOLUMETRIC").is_some();
             m.liquid = rdr::findtag(item, b"LIQUID").is_some();
+            if let Some(Some(a)) = rdr::find_string(item, b"WEAPONANIM") {
+                m.weaponanim = list.iter().rposition(|x| x.name == a).unwrap_or(0);
+            }
             list.push(m);
         }
         // the map keeps the LAST index a name was listed under (Add's map[name] = size)
@@ -152,6 +158,12 @@ impl Materials {
     /// `IntersectStruct::GetMaterial` for a polygon's material byte: 0 is the default's index.
     pub fn of_poly(&self, material: u32) -> usize {
         if material == 0 { self.default } else { material as usize }
+    }
+
+    /// (lane n37) `GetWeaponAnimMaterialEx(i)`: the material's WEAPONANIM one where it names one, else itself.
+    pub fn weapon_anim(&self, i: usize) -> &Material {
+        let m = self.ex(i);
+        if m.weaponanim != 0 { self.ex(m.weaponanim) } else { m }
     }
 
     /// `MaterialEx(i)`: the entry, the first for an index past the list.

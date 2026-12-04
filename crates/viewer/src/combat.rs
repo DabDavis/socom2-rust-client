@@ -29,6 +29,19 @@ pub struct Death {
 
 /// (lane combat2) a round fired, cast at the next frame: the round, the item and its class, the weapon's fields, the
 /// shooter's entity id and its free-walk index (its own body ignored: RegIgnoreNodeDelayed's owner).
+/// (lane n37) One active `CFlyout` (zwep_flyout.cpp): its node's place, the end it flies to (`m_vel`), its speed (`m_20`),
+/// the way flown (`m_24`), `m_maxdist`, `m_done`, and its node's name.
+struct Flyout {
+    pos: [f32; 3],
+    end: [f32; 3],
+    speed: f32,
+    flown: f32,
+    max: f32,
+    done: bool,
+    node: Vec<u8>,
+    rot: [[f32; 3]; 3],
+}
+
 struct Queued {
     round: sim::round::Round,
     item: u8,
@@ -36,6 +49,8 @@ struct Queued {
     k: WeaponK,
     shooter: u32,
     owner: Option<usize>,
+    /// (lane n37) `m_tracer_count` (CZKit::Fire's copy of the kit's m_tracercount; 0 for a round the kit did not count)
+    tracer: i32,
 }
 
 /// (lane pplayer13) a round's ray as PreTick registered it: the round, its hits against the bodies as they stood, each
@@ -97,6 +112,21 @@ pub struct Combat {
     pub hit: std::collections::BTreeSet<usize>,
     weapons: std::collections::HashMap<u8, Option<WeaponK>>,
     wr: Option<gamez::rdr::Value>,
+    /// (lane n37) ZWEAPON read as the game lists it (the TargetMods' screen shake)
+    equip: Option<ui::equip::Weapons>,
+    /// (lane n37) decals.rdr as the mark list reads it: the DECAL_SETS' names (OpenDecals' sets, by SETNAME) and the
+    /// BLOOD_DECALS entries with a TEXTURENAME (ReadBloodDecals' list) -- AddNewMark's draws. `None`: no decals.rdr.
+    marks: Option<(Vec<Vec<u8>>, usize)>,
+    /// (lane n37) CZWeapon::m_flyout_machine's active flyouts ([`Flyout`]) and how many were acquired (their nodes' names:
+    /// a ring of the machine's 100), the tracer models there (`tracer_ally`, `tracer_enemy`: HookupReset's GetModel) and
+    /// `data_003E1570`, the speed SetModelOrientation hands AcquireFlyout.
+    flyouts: Vec<Flyout>,
+    flyouts_made: usize,
+    tracer_models: (bool, bool),
+    flyout_speed: f32,
+    /// (lane n37) the app camera's shake (`sim::shake`): begun by the player's fire, ticked at the camera's place
+    /// ([`Combat::camera_tick`])
+    pub shake: sim::shake::Shake,
     scale: f32,
     last_shots: u32,
     key: u64,
@@ -232,6 +262,29 @@ impl Combat {
             victims,
             hit: Default::default(),
             weapons: Default::default(),
+            equip: wr.as_ref().map(ui::equip::Weapons::read),
+            marks: gamez::chars::read_rdr(files, b"decals.rdr").map(|d| {
+                use gamez::rdr;
+                let mut sets = vec![];
+                if let Some(l) = rdr::findtag(&d, b"DECAL_SETS").and_then(|f| f.value()) {
+                    for set in l.items() {
+                        // (ReadDecalEntry: the set's name its SETNAME entry's; a set without one stays unnamed: "")
+                        let name = set.items().iter().find_map(|e| rdr::find_string(e, b"SETNAME").flatten()).map_or(vec![], <[u8]>::to_vec);
+                        sets.push(name);
+                    }
+                }
+                let blood = rdr::findtag(&d, b"BLOOD_DECALS")
+                    .and_then(|f| f.value())
+                    .map_or(0, |l| l.items().iter().filter(|e| rdr::find_string(e, b"TEXTURENAME").flatten().is_some()).count());
+                (sets, blood)
+            }),
+            // (StopShake ran before the mission's first frame -- CAppCamera's constructor, CHUD's ReInit: its angles are
+            // the screen offsets', not modelled)
+            shake: sim::shake::Shake::stopped([90.0, 0.0]),
+            flyouts: vec![],
+            flyouts_made: 0,
+            tracer_models: (false, false),
+            flyout_speed: ovl.ftscore.at(0x3E1570, 4).map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap())),
             wr,
             scale,
             last_shots: 0,
@@ -379,7 +432,11 @@ impl Combat {
             launcher: k.launcher(),
         };
         // Fire's noise (direct fire: type 7 out to the sound radius, past a unit), one per projectile
-        for _ in 0..n * w.projectiles.max(1) as u32 {
+        let per = w.projectiles.max(1) as u32;
+        let tc = kit.tracer_count;
+        for shot_i in 0..n * per {
+            // (lane n37) the shot's m_tracercount as its Fire left it: the frame's later shots counted after it
+            let tracer = tc - (n - 1 - shot_i / per) as i32;
             if k.sound_radius > 1.0 {
                 self.noises.push(Noise { kind: 7, pos: from, range_sq: k.sound_radius * k.sound_radius, owner: 2 });
             }
@@ -402,10 +459,140 @@ impl Combat {
                 self.stats.seals[pi].stats.round_fired(ui::equip::is_primary(w.id), ui::equip::is_secondary(w.id), w.id_type);
             }
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
-                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player }),
+                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player, tracer }),
                 Err(e) => self.refuse(e),
             }
         }
+        // (lane n37) CZKit::Fire, the player's primary or secondary (not item 11): its TargetMods for GetStance(true)
+        // (past 2 the standing mods) begin the app camera's shake when both rates are set -- after the projectiles'
+        // PerturbAimVector draws (ckl1 1123: 844179b twice, then BeginShake's 8140ac3 / 8140b3f), once a shot
+        if (ui::equip::is_primary(w.id) || ui::equip::is_secondary(w.id)) && w.id != 11 {
+            let st = usize::try_from(p.kit_stance).ok().filter(|s| *s <= 2).unwrap_or(0);
+            match self.equip.as_ref().and_then(|e| e.get(w.id)) {
+                Some(we) => {
+                    let m = we.target_mods[st].shake;
+                    if m[3] != 0.0 && m[7] != 0.0 {
+                        for _ in 0..n {
+                            self.shake.begin(m, &mut || mz.draw());
+                        }
+                    }
+                }
+                None => self.refuse("the shot's weapon not in ZWEAPON's list: the camera's shake not begun"),
+            }
+        }
+        // (lane n37) the shot's fire anim (CZKit::Fire after the projectile, gated by m_allowFireAnimations: on), on the
+        // firepoint's node (the body's turn at the fire position) -- the remote's are lanremote's
+        if let Some(we) = self.equip.as_ref().and_then(|e| e.get(w.id)) {
+            // GetFirepointNode(0)'s world matrix -- the weapon's gear node: the body's turn on the part's, at the part's
+            // place; the point argument m_curr_firept's m_matrix[3], the firepoint's LOCAL translation, which the anims
+            // turn through that node (flash_fire_hider's translate: the muzzle; shell_eject starts at the node itself)
+            let q = p.player.quat.mul(&sim::body::Quat(aim.fire_rot)).normalize().0;
+            let mut fm = gamez::chars::IDENTITY;
+            gamez::chars::quat_to_matrix(&q, &mut fm);
+            fm[12] = aim.fire_node[0] + m[12];
+            fm[13] = aim.fire_node[1] + m[13];
+            fm[14] = aim.fire_node[2] + m[14];
+            for _ in 0..n {
+                mz.fire_anim(self.player.unwrap_or(0), &we.fire_anim, p.player.zoom.state > 0, fm, Some(aim.fire_local), p.player.vel_w);
+            }
+        }
+    }
+
+    /// (lane n37) The world's tracer models (HookupReset's GetModel of `tracer_ally` / `tracer_enemy`): which anim a
+    /// flyout runs ([`Combat::acquire_flyout`]).
+    pub fn set_tracer_models(&mut self, ally: bool, enemy: bool) {
+        self.tracer_models = (ally, enemy);
+    }
+
+    /// (lane n37) `CFlyoutMachine::AcquireFlyout(start, end, 0, weapon, data_003E1570, &scale, &box)` from a tracer round's
+    /// SetModelOrientation (the machine's 100 taken as never all active): under 70 units nothing; else with
+    /// `m_tracer_anims` (on) the anim of the registered tracer model (SetTracerModel: the ally's or the enemy's;
+    /// `tracer_enemy_anim` when the registered model IS the enemy's -- two absent models compare equal too) activated
+    /// on the flyout's node (`ActivateArg(1, 3, node)`: queued for the next walk), then its place `1 + rand() % 990`
+    /// tenths along the line, the node turned along it (the stretch matrix's 7.5 scale) at that place.
+    fn acquire_flyout(&mut self, start: [f32; 3], end: [f32; 3], k: &WeaponK, ally: bool, mz: &mut client::mzanim::Mission) {
+        let d = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len < 70.0 {
+            return;
+        }
+        let (a, e) = self.tracer_models;
+        let enemy_anim = !ally || (!a && !e);
+        let name = format!("#flyout{}", self.flyouts_made % 100).into_bytes();
+        self.flyouts_made += 1;
+        let dir = if len != 0.0 { d.map(|x| x / len) } else { d };
+        let rot = sim::mrun::to_matrix(sim::pose::align([1.0, 0.0, 0.0], dir));
+        let node = mz.host_node(&name, flyout_matrix(&rot, start));
+        mz.queue_anim(if enemy_anim { "tracer_enemy_anim" } else { "tracer_ally_anim" }, Some(vec![ui::exec::Arg::Node(3, node)]));
+        let r = (1 + mz.draw() % 990) as f32 / 10.0;
+        let pos = [start[0] + dir[0] * r, start[1] + dir[1] * r, start[2] + dir[2] * r];
+        mz.host_node(&name, flyout_matrix(&rot, pos));
+        self.flyouts.push(Flyout { pos, end, speed: self.flyout_speed, flown: 0.0, max: k.max_range, done: false, node: name, rot });
+    }
+
+    /// (lane n37) `CFlyoutMachine::Tick(dT)` (CZProjectileList::PreTick's first step: weapon_pre_tick, 3.0, before the
+    /// walk's anims): the done ones released, then each moved `1 + flown` along toward its end (done there, or past
+    /// `m_maxdist` flown).
+    pub fn flyout_tick(&mut self, dt: f32, mz: &mut client::mzanim::Mission) {
+        self.flyouts.retain(|f| !f.done);
+        for f in &mut self.flyouts {
+            f.flown += dt * f.speed;
+            if f.flown > f.max {
+                f.done = true;
+                continue;
+            }
+            let d = [f.end[0] - f.pos[0], f.end[1] - f.pos[1], f.end[2] - f.pos[2]];
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let step = if l != 0.0 { d.map(|x| x / l * (1.0 + f.flown)) } else { [0.0; 3] };
+            if step[0] * step[0] + step[1] * step[1] + step[2] * step[2] > d[0] * d[0] + d[1] * d[1] + d[2] * d[2] {
+                f.pos = f.end;
+                f.done = true;
+            } else {
+                f.pos = [f.pos[0] + step[0], f.pos[1] + step[1], f.pos[2] + step[2]];
+            }
+            mz.host_node(&f.node, flyout_matrix(&f.rot, f.pos));
+        }
+    }
+
+    /// (lane n37) `CZMarkList::AddNewMark(hit, proj, 1.0)`'s draws on the game's one stream (the decal itself is not
+    /// drawn here): an echoed round (past its first person) marks only where func_005ACA10 lets it (online, not a dead
+    /// SEAL's part); echoed off a person, a blood decal within 100 units of the last person hit (RandomDecal's draw,
+    /// none for an empty list) -- the far list is never filled (ReadBloodDecals fills only the near one); else the
+    /// weapon's decal set's entry for the material (none past the material list, none without a set). A decal found
+    /// draws its size (RandRange). The hit node is taken to have a visual up its parents (GetVisualNode).
+    #[allow(clippy::too_many_arguments)]
+    fn add_new_mark(&mut self, item: u8, mat: usize, person: usize, echo: bool, last_person: [f32; 3], pos: [f32; 3], dead_online: bool, nmat: usize, mz: &mut client::mzanim::Mission) {
+        let Some((sets, blood)) = self.marks.as_ref() else {
+            return self.refuse("decals.rdr not read: the marks' draws not taken");
+        };
+        if echo && dead_online {
+            return;
+        }
+        let def = if echo && mat != person {
+            let d = [last_person[0] - pos[0], last_person[1] - pos[1], last_person[2] - pos[2]];
+            let dist = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if dist < 10000.0 && *blood > 0 {
+                let _ = mz.draw() % *blood as i32;
+                true
+            } else {
+                false
+            }
+        } else {
+            if mat >= nmat {
+                return;
+            }
+            let set = self.equip.as_ref().and_then(|e| e.get(item)).map(|w| w.decal_set.clone());
+            set.is_some_and(|n| sets.contains(&n))
+        };
+        if def {
+            let _ = mz.draw();
+        }
+    }
+
+    /// (lane n37) CAppCamera::Tick's TickCameraWiggle (appCamera_tick, 12.0) while the shake echoes: its decay, and
+    /// StopShake's two draws when it ends.
+    pub fn camera_tick(&mut self, mz: &mut client::mzanim::Mission, dt: f32) {
+        self.shake.tick(dt, &mut || mz.draw());
     }
 
     /// (lane combat2) an AI SEAL's round through the same path (CZKit::Fire's direction already perturbed by the
@@ -442,7 +629,8 @@ impl Combat {
         self.stats.shot(owner);
         self.stats.seals[owner].stats.round_fired(ui::equip::is_primary(item), ui::equip::is_secondary(item), id_type);
         match sim::round::Round::launch(&rk, from, dir, carrier) {
-            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner) }),
+            // (lane n37) an AI's kit's tracer count is not kept: its rounds take none (no flyout)
+            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner), tracer: 0 }),
             Err(e) => self.refuse(e),
         }
     }
@@ -518,7 +706,7 @@ impl Combat {
     pub fn land(&mut self, p: &mut crate::play::Play, mz: &mut client::mzanim::Mission) {
         let person = p.setup.mats.resolve(&self.person_name);
         for Landing { q, hits, owners, nodes } in std::mem::take(&mut self.landing) {
-            let Queued { mut round, item, id_type, k, shooter, owner: own } = q;
+            let Queued { mut round, item, id_type, k, shooter, owner: own, tracer } = q;
             self.rounds += 1;
             let imps = round.walk(&hits, &p.setup.mats, person, k.pierce);
             // (lane aibody10) HandleIntersections' end: MakeWeaponEventCallbacks(1) with m_framestartpos the fire position
@@ -534,163 +722,204 @@ impl Combat {
             }
             self.key += 1;
             let mut echo = false;
+            // (lane n37) m_lastPlayerHitPos: the last new person the round met
+            let mut last_person = [0.0f32; 3];
             // (lane ai31) the projectile's m_isfirsthit: its first SEAL hit counts (Hit / WasHit)
             let mut first = true;
             for imp in imps {
-                let h = &nodes[imp.hit];
-                // HandleImpact's noise (type 6) before the round echoes -- the echo as it stood before this impact
-                match k.impact_radius {
-                    Some(r) => {
-                        if let Some((pos, range_sq)) = sim::round::impact_noise(&imp, &hits[imp.hit], r, &p.setup.mats, echo) {
-                            self.noises.push(Noise { kind: 6, pos, range_sq, owner: shooter });
-                        }
-                    }
-                    None => self.refuse("the impact's noise: the weapon's ImpactRadius absent (the constructor's)"),
+                // (lane n37) HandleImpact past the range test: the mark and the hit anims follow OnWeaponHit (the damage, a
+                // death anim's draws) -- a spent round (out of range before the cut) leaves neither
+                let spent = imp.dist > imp.range_before * imp.range_before;
+                let rh = &hits[imp.hit];
+                if rh.material == person && !imp.same {
+                    last_person = rh.pos;
                 }
-                echo = imp.echo;
-                let Some(i) = owners[imp.hit] else {
-                    // (lane n37) the node's extension: CZAnimEx::OnWeaponHit (a breakable's damage, its anim's copy run
-                    // through its damage sequence and activated) is not modelled
-                    if let Some(x) = mz.z.weapon_hit_on(&h.0) {
-                        let why = format!("CZAnimEx::OnWeaponHit on {} (anim {}): a breakable's damage not modelled", String::from_utf8_lossy(&h.0), x.anim);
-                        self.refuse(&why);
-                    }
-                    eprintln!(
-                        "[combat] round {}: the world's {} at {:?} -> {}",
-                        self.rounds,
-                        String::from_utf8_lossy(&h.0),
-                        h.1,
-                        imp.result
-                    );
-                    continue;
-                };
-                if i == REMOTE {
-                    self.remote_hit(&round, item, id_type, &k, shooter, &h.0, &mut first, p.ticks);
-                    continue;
-                }
-                self.hit.insert(i);
-                let (v, _) = self.victims[i].as_mut().unwrap();
-                let shot = damage::Shot {
-                    shooter,
-                    item,
-                    id_type,
-                    first_hit: true,
-                    inst: round.tail,
-                    impact: k.impact,
-                    explosion: k.explosion,
-                    radius: k.radius,
-                    pierce: k.pierce,
-                    bonus: k.bonus,
-                    effective: k.effective,
-                    max_range: k.max_range,
-                    detonated: false,
-                };
-                // (lane loop) CB_PLAYER_WEAK=1 -- a harness switch, NOT the game (the port's PLAT_CB_PLAYER_WEAK, record
-                // cb-die-1's): at the player's first hit, before it, its armour zeroed and its six values halved
-                if Some(i) == self.player && std::env::var("CB_PLAYER_WEAK").is_ok_and(|v| v == "1") && !self.weak_done {
-                    self.weak_done = true;
-                    v.health.armor = [0.0; 6];
-                    for x in v.health.ffc.iter_mut() {
-                        *x *= 0.5;
-                    }
-                    eprintln!("[combat] CB_PLAYER_WEAK (NOT the game): the player's armour zeroed, its values halved {:?}", v.health.ffc);
-                }
-                let alive = v.health.alive;
-                match damage::on_weapon_hit(v, &shot, Some(&h.0), self.key) {
-                    Ok(o) => {
-                        self.hits += 1;
-                        if o.first_hit_counted && std::mem::take(&mut first) {
-                            self.stats.first_hit(own, i);
-                        }
-                        self.stats.seals[i].health = v.health.health;
-                        self.hit_log.push((i as u32, shooter, v.health.alive));
-                        self.stats.seals[i].alive = v.health.alive;
-                        if alive && !v.health.alive {
-                            // HandleKiller(killer): the credit; the victim's anim set taken as not data_0044D400's
-                            // (the skipped set: not known here -- said), the head shot by the death's location,
-                            // an AI victim's tallies refused (func_00564CF0's mark, m_5c4: not kept) -- the stealth
-                            // counters stay as the record-free run leaves them
-                            let head = o.update.as_ref().is_some_and(|u| u.died == Some(damage::DeathType::Headshot));
-                            self.stats.killed(i, own, false, head, sim::sealstats::Tally::None);
-                            if Some(i) != self.player {
-                                *self
-                                    .refused
-                                    .entry("HandleKiller's AI tallies (func_00564CF0's mark, m_5c4) and the skipped anim set: not kept".into())
-                                    .or_default() += 1;
+                'body: {
+                    let h = &nodes[imp.hit];
+                    // HandleImpact's noise (type 6) before the round echoes -- the echo as it stood before this impact
+                    match k.impact_radius {
+                        Some(r) => {
+                            if let Some((pos, range_sq)) = sim::round::impact_noise(&imp, &hits[imp.hit], r, &p.setup.mats, echo) {
+                                self.noises.push(Noise { kind: 6, pos, range_sq, owner: shooter });
                             }
+                        }
+                        None => self.refuse("the impact's noise: the weapon's ImpactRadius absent (the constructor's)"),
+                    }
+                    echo = imp.echo;
+                    let Some(i) = owners[imp.hit] else {
+                        // (lane n37) the node's extension: CZAnimEx::OnWeaponHit (a breakable's damage, its anim's copy run
+                        // through its damage sequence and activated) is not modelled
+                        if let Some(x) = mz.z.weapon_hit_on(&h.0) {
+                            let why = format!("CZAnimEx::OnWeaponHit on {} (anim {}): a breakable's damage not modelled", String::from_utf8_lossy(&h.0), x.anim);
+                            self.refuse(&why);
                         }
                         eprintln!(
-                            "[combat] round {}: hit SEAL {} part {} -> loc {} damage {:?} health {} alive {}",
+                            "[combat] round {}: the world's {} at {:?} -> {}",
                             self.rounds,
-                            i,
                             String::from_utf8_lossy(&h.0),
-                            o.where_,
-                            o.damage,
-                            v.health.health,
-                            v.health.alive
+                            h.1,
+                            imp.result
                         );
-                        // lane ai11: the SEAL's m_health for the walk's AI commands (ai::PARAM's health test)
-                        if let Some(f) = mz.free.as_mut() {
-                            f.health.insert(i, v.health.health);
-                        }
-                        // (lane combat4) UpdateHealth's damage anim on a living SEAL: WeaponHitAnim(FindRandomDamageAnim)
-                        if let (true, Some(damage::Anim::Damage(w))) = (v.health.alive, o.update.and_then(|u| u.anim)) {
-                            if Some(i) == self.player {
-                                self.player_flinches.push(w);
-                            } else {
-                                self.flinches.push((i, w));
-                            }
-                        }
-                        if alive && !v.health.alive && Some(i) == self.player {
-                            // (lane combat4) the player's death: its valve shut (player_valve_alive, the scripts' mission
-                            // failed), the rest refused
-                            eprintln!("[combat] the player killed by {:?}", o.killed_by);
-                            self.player_dead = true;
-                            mz.kill(i);
-                            // (lane combat5) the fall and the death camera's state machine (held by fall_record and
-                            // deathcam_record on cb-die-1; the view: main.rs's GetDeadCamPoints, lane ai30); OnDeath's local-player arm refused
-                            match o.update.and_then(|u| u.anim) {
-                                Some(damage::Anim::Death(w)) => self.player_death = Some(w),
-                                a => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
-                            }
-                            let mut dc = sim::deathcam::DeathCam::reset();
-                            dc.start();
-                            self.death_cam = Some(dc);
-                            self.killer = o.killed_by;
-                            self.killer_idx = own;
-                            self.refuse("the player's death: OnDeath's local-player arm past main.rs's (the lens effects, heartbeats, rumble, headset, unit message, cry): not written");
-                            continue;
-                        }
-                        if alive && !v.health.alive {
-                            let name = mz
-                                .free
-                                .as_ref()
-                                .map_or(String::new(), |f| String::from_utf8_lossy(&f.seals[i].name).into_owned());
-                            eprintln!("[combat] {name} killed");
-                            self.kills.push(name.clone());
-                            // UpdateHealth's death anim: FindRandomDeathAnim(where) -- the stance the body holds
-                            // (aibody's stand), the teammates' table for the player's team
-                            let teammate = mz.free.as_ref().is_some_and(|f| {
-                                let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
-                                !f.seals[i].player && pt & f.seals[i].team != 0
-                            });
-                            let anim = match (&self.death_anims, o.update.and_then(|u| u.anim)) {
-                                (Some(da), Some(damage::Anim::Death(w))) => {
-                                    da.pick_death(w, 0, teammate, &mut || mz.draw()).map_err(str::to_string)
-                                }
-                                (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
-                                (_, a) => Err(format!("UpdateHealth's anim {a:?}: no death anim")),
-                            };
-                            eprintln!(
-                                "[combat] {name}: death anim {anim:?}, killed by {:?}",
-                                o.killed_by
-                            );
-                            self.deaths.push(Death { seal: i, killed_by: o.killed_by, anim });
-                            mz.kill(i);
-                        }
+                        break 'body;
+                    };
+                    if i == REMOTE {
+                        self.remote_hit(&round, item, id_type, &k, shooter, &h.0, &mut first, p.ticks);
+                        break 'body;
                     }
-                    Err(e) => self.refuse(e),
+                    self.hit.insert(i);
+                    let (v, _) = self.victims[i].as_mut().unwrap();
+                    let shot = damage::Shot {
+                        shooter,
+                        item,
+                        id_type,
+                        first_hit: true,
+                        inst: round.tail,
+                        impact: k.impact,
+                        explosion: k.explosion,
+                        radius: k.radius,
+                        pierce: k.pierce,
+                        bonus: k.bonus,
+                        effective: k.effective,
+                        max_range: k.max_range,
+                        detonated: false,
+                    };
+                    // (lane loop) CB_PLAYER_WEAK=1 -- a harness switch, NOT the game (the port's PLAT_CB_PLAYER_WEAK, record
+                    // cb-die-1's): at the player's first hit, before it, its armour zeroed and its six values halved
+                    if Some(i) == self.player && std::env::var("CB_PLAYER_WEAK").is_ok_and(|v| v == "1") && !self.weak_done {
+                        self.weak_done = true;
+                        v.health.armor = [0.0; 6];
+                        for x in v.health.ffc.iter_mut() {
+                            *x *= 0.5;
+                        }
+                        eprintln!("[combat] CB_PLAYER_WEAK (NOT the game): the player's armour zeroed, its values halved {:?}", v.health.ffc);
+                    }
+                    let alive = v.health.alive;
+                    match damage::on_weapon_hit(v, &shot, Some(&h.0), self.key) {
+                        Ok(o) => {
+                            self.hits += 1;
+                            if o.first_hit_counted && std::mem::take(&mut first) {
+                                self.stats.first_hit(own, i);
+                            }
+                            self.stats.seals[i].health = v.health.health;
+                            self.hit_log.push((i as u32, shooter, v.health.alive));
+                            self.stats.seals[i].alive = v.health.alive;
+                            if alive && !v.health.alive {
+                                // HandleKiller(killer): the credit; the victim's anim set taken as not data_0044D400's
+                                // (the skipped set: not known here -- said), the head shot by the death's location,
+                                // an AI victim's tallies refused (func_00564CF0's mark, m_5c4: not kept) -- the stealth
+                                // counters stay as the record-free run leaves them
+                                let head = o.update.as_ref().is_some_and(|u| u.died == Some(damage::DeathType::Headshot));
+                                self.stats.killed(i, own, false, head, sim::sealstats::Tally::None);
+                                if Some(i) != self.player {
+                                    *self
+                                        .refused
+                                        .entry("HandleKiller's AI tallies (func_00564CF0's mark, m_5c4) and the skipped anim set: not kept".into())
+                                        .or_default() += 1;
+                                }
+                            }
+                            eprintln!(
+                                "[combat] round {}: hit SEAL {} part {} -> loc {} damage {:?} health {} alive {}",
+                                self.rounds,
+                                i,
+                                String::from_utf8_lossy(&h.0),
+                                o.where_,
+                                o.damage,
+                                v.health.health,
+                                v.health.alive
+                            );
+                            // lane ai11: the SEAL's m_health for the walk's AI commands (ai::PARAM's health test)
+                            if let Some(f) = mz.free.as_mut() {
+                                f.health.insert(i, v.health.health);
+                            }
+                            // (lane combat4) UpdateHealth's damage anim on a living SEAL: WeaponHitAnim(FindRandomDamageAnim)
+                            if let (true, Some(damage::Anim::Damage(w))) = (v.health.alive, o.update.and_then(|u| u.anim)) {
+                                if Some(i) == self.player {
+                                    self.player_flinches.push(w);
+                                } else {
+                                    self.flinches.push((i, w));
+                                }
+                            }
+                            if alive && !v.health.alive && Some(i) == self.player {
+                                // (lane combat4) the player's death: its valve shut (player_valve_alive, the scripts' mission
+                                // failed), the rest refused
+                                eprintln!("[combat] the player killed by {:?}", o.killed_by);
+                                self.player_dead = true;
+                                mz.kill(i);
+                                // (lane combat5) the fall and the death camera's state machine (held by fall_record and
+                                // deathcam_record on cb-die-1; the view: main.rs's GetDeadCamPoints, lane ai30); OnDeath's local-player arm refused
+                                match o.update.and_then(|u| u.anim) {
+                                    Some(damage::Anim::Death(w)) => self.player_death = Some(w),
+                                    a => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
+                                }
+                                let mut dc = sim::deathcam::DeathCam::reset();
+                                dc.start();
+                                self.death_cam = Some(dc);
+                                self.killer = o.killed_by;
+                                self.killer_idx = own;
+                                self.refuse("the player's death: OnDeath's local-player arm past main.rs's (the lens effects, heartbeats, rumble, headset, unit message, cry): not written");
+                                break 'body;
+                            }
+                            if alive && !v.health.alive {
+                                let name = mz
+                                    .free
+                                    .as_ref()
+                                    .map_or(String::new(), |f| String::from_utf8_lossy(&f.seals[i].name).into_owned());
+                                eprintln!("[combat] {name} killed");
+                                self.kills.push(name.clone());
+                                // UpdateHealth's death anim: FindRandomDeathAnim(where) -- the stance the body holds
+                                // (aibody's stand), the teammates' table for the player's team
+                                let teammate = mz.free.as_ref().is_some_and(|f| {
+                                    let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
+                                    !f.seals[i].player && pt & f.seals[i].team != 0
+                                });
+                                let anim = match (&self.death_anims, o.update.and_then(|u| u.anim)) {
+                                    (Some(da), Some(damage::Anim::Death(w))) => {
+                                        da.pick_death(w, 0, teammate, &mut || mz.draw()).map_err(str::to_string)
+                                    }
+                                    (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
+                                    (_, a) => Err(format!("UpdateHealth's anim {a:?}: no death anim")),
+                                };
+                                eprintln!(
+                                    "[combat] {name}: death anim {anim:?}, killed by {:?}",
+                                    o.killed_by
+                                );
+                                self.deaths.push(Death { seal: i, killed_by: o.killed_by, anim });
+                                mz.kill(i);
+                            }
+                        }
+                        Err(e) => self.refuse(e),
+                    }
                 }
+                if !spent && !imp.same {
+                    let dead = match owners[imp.hit] {
+                        Some(REMOTE) => self.remote.is_some_and(|r| !r.3),
+                        Some(i) => self.victims[i].as_ref().is_some_and(|(v, _)| !v.health.alive),
+                        None => false,
+                    };
+                    let online = mz.free.as_ref().is_some_and(|f| f.lan_remote.is_some() || f.lan_client);
+                    self.add_new_mark(item, rh.material, person, imp.echo, last_person, rh.pos, online && dead, p.setup.mats.list.len(), mz);
+                    // the weapon's hit anim for the material (GetHitAnim: `<HitAnimName>_<GetWeaponAnimMaterialEx's name>`),
+                    // ActivateArg(1, 5 the hit, 7 its normal, 6 the round's velocity, 3 the node): queued for the next walk
+                    if let Some(we) = self.equip.as_ref().and_then(|e| e.get(item)) {
+                        let name = [&we.hit_anim[..], b"_", &p.setup.mats.weapon_anim(rh.material).name[..]].concat();
+                        mz.impact_anim(&name, rh.pos, rh.norm, round.vel);
+                    }
+                }
+            }
+            // (lane n37) PostTick's SetModelOrientation(true) after HandleIntersections: a tracer round (SetProjectile's
+            // m_lastHitWasVolumetric: an unsilenced SMG, rifle, MG or heavy weapon) whose m_tracer_count is a nonzero
+            // multiple of 4 acquires a flyout over m_framestartpos..m_frameendpos (70 units or more, a free flyout of the
+            // machine's: taken as there) -- its place on the line `1 + rand() % 990` tenths along. ckl1: every 4th shot's
+            // round, the frame after the shot (1161 -> 1162). The same call in SetProjectile at the fire draws nothing in
+            // the record (why it does not reach AcquireFlyout there is not settled)
+            let tracer_kind = matches!(id_type, 31 | 51 | 91 | 141 | 205) && !matches!(item, 67 | 33 | 105 | 62 | 16 | 255);
+            if tracer_kind && tracer != 0 && tracer % 4 == 0 {
+                // m_flyout_idx: 0 (the ally's model) for a shooter on the player's team, else 1
+                let ally = match (own, self.player, mz.free.as_ref()) {
+                    (Some(o), Some(me), Some(f)) => o == me || f.seals.get(o).zip(f.seals.get(me)).is_some_and(|(a, b)| a.team & b.team != 0),
+                    _ => true,
+                };
+                self.acquire_flyout(round.tail, end, &k, ally, mz);
             }
         }
     }
@@ -905,4 +1134,19 @@ impl Combat {
 /// Whether `n`'s tree holds the node `p`.
 fn holds(n: &gamez::node::Node, p: *const gamez::node::Node) -> bool {
     std::ptr::eq(n, p) || n.children.iter().any(|c| holds(c, p))
+}
+
+/// (lane n37) A flyout's node matrix: the turn along the shot scaled 7.5 (SetModelOrientation's `scale`), at `pos`.
+fn flyout_matrix(rot: &[[f32; 3]; 3], pos: [f32; 3]) -> [f32; 16] {
+    let mut m = [0.0f32; 16];
+    for (r, row) in rot.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            m[r * 4 + c] = v * 7.5;
+        }
+    }
+    m[12] = pos[0];
+    m[13] = pos[1];
+    m[14] = pos[2];
+    m[15] = 1.0;
+    m
 }

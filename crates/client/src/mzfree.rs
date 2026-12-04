@@ -395,6 +395,11 @@ pub struct Free {
     /// Lane pworld5: the player body's `m_inside` as its tick left it (PLAYER_INDOORS' answer), the caller's each frame
     /// (`None`: the player not ticked -- the command refused).
     pub player_inside: Option<bool>,
+    /// (lane n37) CAMERA_3RD_PERSON's answer (CAppCamera::CmdTick3rdPersonTest: `m_camera_mode != cam_mode_FP`), the
+    /// caller's each frame (`None`: no app camera -- the command refused). shell_smoke_med's smoke only out of first person.
+    pub third_person: Option<bool>,
+    /// (lane n37) the hit anims' nodes made (`#hit<n % 64>`)
+    pub hits_made: usize,
     /// Lane ai8: the follow (CAiSFollow::Tick up to its steps) of the AIs following the player
     pub follow: FollowFree,
     /// lane aistate2: ai::snooze_time (data_0066AFF0: InitAi's -2.0) and aiEnabled as the caller gives it each frame (the
@@ -3701,6 +3706,11 @@ impl MHost<'_> {
 
     /// A command a record fed, with no record: refused (the anim holds there).
     pub(crate) fn free_cmd(&mut self, z: &mut Zanim, ty: u16, pc: Option<usize>, dt: Option<&mut f32>) -> bool {
+        if let Some(t) = self.free.as_ref().and_then(|f| f.third_person)
+            && REGISTERED.iter().any(|x| x.0 == ty && x.1 == "CAMERA_3RD_PERSON")
+        {
+            return t;
+        }
         if sim::aitask::runs(ty)
             && let (Some(pc), Some(dt)) = (pc, dt)
         {
@@ -4073,6 +4083,71 @@ impl crate::mzanim::Mission {
     }
 
     /// (lane combat2) a draw from the mission's one stream (`rand()`, continued from the start): the death anim's pick.
+    /// (lane n37) CZKit::Fire's fire anim (`GetFireAnim(m_200 > 0)`: the weapon's FireAnimName, `<name>_zoom` zoomed),
+    /// queued for the next walk as the shot's activation: `ActivateArg(3, 3, fire, 5, from, 6, v)` -- `fire` the SEAL's
+    /// firepoint node (a node of the host's: `#fire<seal>` with the world matrix given), `from` m_curr_firept's place,
+    /// `v` the shot's carrier velocity. The game activates in the SEAL's Tick (entity_tick, 4.6): the walk (3.0) of the
+    /// next frame is the first to run it, as here. `false` when the anim is not loaded (the game's null: no anim).
+    pub fn fire_anim(&mut self, seal: usize, name: &[u8], zoomed: bool, fire: [f32; 16], from: Option<[f32; 3]>, v: [f32; 3]) -> bool {
+        if self.free.is_none() {
+            return false;
+        }
+        let name = if zoomed { [name, b"_zoom"].concat() } else { name.to_vec() };
+        if self.z.get_anim(&name).is_none() {
+            return false;
+        }
+        let node_name = format!("#fire{seal}").into_bytes();
+        self.nodes.named.insert(node_name.clone(), fire);
+        let node = self.nodes.id(Place::Named(node_name));
+        let mut args = vec![Arg::Node(3, node)];
+        if let Some(p) = from {
+            args.push(Arg::Pnt(5, p));
+        }
+        args.push(Arg::Pnt(6, v));
+        let f = self.free.as_mut().unwrap();
+        f.pending.push((String::from_utf8_lossy(&name).into_owned(), Some(args)));
+        true
+    }
+
+    /// (lane n37) HandleImpact's hit anim, `ActivateArg(1, 5, &hitpos, 7, &norm, 6, &m_vel, 3, node)`, queued for the next
+    /// walk (the round lands in the projectiles' PostTick, 8.0: the next walk is the first to run it). The node is a
+    /// host node at the hit (`#hit`, unturned). `false` when no anim has the name (GetHitAnim's null).
+    pub fn impact_anim(&mut self, name: &[u8], pos: [f32; 3], norm: [f32; 3], vel: [f32; 3]) -> bool {
+        if self.free.is_none() || self.z.get_anim(name).is_none() {
+            return false;
+        }
+        let mut m = crate::particles::IDENTITY;
+        m[12] = pos[0];
+        m[13] = pos[1];
+        m[14] = pos[2];
+        let f = self.free.as_mut().unwrap();
+        // (a ring of 64 places: a hit anim's node is read while it runs, a few seconds at most)
+        f.hits_made += 1;
+        let node_name = format!("#hit{}", f.hits_made % 64).into_bytes();
+        self.nodes.named.insert(node_name.clone(), m);
+        let node = self.nodes.id(Place::Named(node_name));
+        let f = self.free.as_mut().unwrap();
+        f.pending.push((String::from_utf8_lossy(name).into_owned(), Some(vec![Arg::Pnt(5, pos), Arg::Pnt(7, norm), Arg::Pnt(6, vel), Arg::Node(3, node)])));
+        true
+    }
+
+    /// (lane n37) A node of the game's this side holds no tree for (a flyout's xref), by name, at the world matrix given:
+    /// its id for an anim's argument.
+    pub fn host_node(&mut self, name: &[u8], m: [f32; 16]) -> ui::exec::NodeId {
+        self.nodes.named.insert(name.to_vec(), m);
+        self.nodes.id(Place::Named(name.to_vec()))
+    }
+
+    /// (lane n37) An activation of the game's queued for the next walk (`Free::pending`); `false` when no anim has the
+    /// name (the game's null) or there is no free walk.
+    pub fn queue_anim(&mut self, name: &str, args: Option<Vec<Arg>>) -> bool {
+        if self.free.is_none() || self.z.get_anim(name.as_bytes()).is_none() {
+            return false;
+        }
+        self.free.as_mut().unwrap().pending.push((name.to_string(), args));
+        true
+    }
+
     pub fn draw(&mut self) -> i32 {
         self.ps.rand.next()
     }

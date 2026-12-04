@@ -121,6 +121,14 @@ pub struct Aim {
     pub aimpos: P,
     pub firept: bool,
     pub firepos: P,
+    /// (lane n37) the firepoint node as UpdateAimParams last found it: its own translation (`m_curr_firept->m_matrix[3]`,
+    /// the fire anim's point argument) and its gear part's turn in the body (PartInSpace's rotation) -- with the body's,
+    /// the node's world turn (the node's own turn taken as none)
+    pub fire_local: P,
+    pub fire_rot: [f32; 4],
+    /// (lane n37) GetFirepointNode(0)'s place: the gear part's own origin as an offset from the body, turned into the
+    /// world's axes (as `firepos`: the anims put the flash at this node turned onto `fire_local`)
+    pub fire_node: P,
 }
 
 /// What UpdateAimDir reads off the body besides the aim.
@@ -494,8 +502,10 @@ impl Aim {
         }
         let mut m = gamez::chars::IDENTITY;
         gamez::chars::quat_to_matrix(&quat, &mut m);
-        let place = |vu0: &mut Vu0, off: P| -> R<P> {
-            let (p, _) = parts.part_in_space(vu0, id, Some(off))?;
+        let mut rot = self.fire_rot;
+        let mut place = |vu0: &mut Vu0, off: P| -> R<P> {
+            let (p, q) = parts.part_in_space(vu0, id, Some(off))?;
+            rot = q;
             // TransformVectors: the rows' 3x3 part
             Ok(std::array::from_fn(|c| {
                 let a = p[0] * m[c];
@@ -512,6 +522,9 @@ impl Aim {
         }
         if let Some(o) = fire {
             self.firepos = place(vu0, o)?;
+            self.fire_node = place(vu0, [0.0; 3])?;
+            self.fire_local = o;
+            self.fire_rot = rot;
         }
         Ok(())
     }

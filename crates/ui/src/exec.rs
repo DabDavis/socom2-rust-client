@@ -1273,6 +1273,42 @@ impl Zanim {
         }
     }
 
+    /// (lane n37) Whether a task of priority `lo` or more is on the list.
+    pub fn tasks_from(&self, lo: f32) -> bool {
+        self.tasks.iter().any(|t| t.priority >= lo)
+    }
+
+    /// (lane n37) One band of `CSched_Manager::Tick`: only the tasks of priority `lo <= p < hi`, in the list's order.
+    /// The game's scheduler is one list holding the anims and the engine's own tasks (st_core.cpp: entity_pre_tick
+    /// 1.0, weapon_pre_tick 3.0, entity_tick 4.6, entity_post_tick 6.0, weapon_post_tick 8.0, sound_post_tick 11.0,
+    /// appCamera_tick 12.0): a host that runs those between two bands (the walk's below 4.6, the rest after the
+    /// camera) walks the list as the game does. A task added during a band lands where `add_task` puts it: one of a
+    /// later band is reached by that band, one of an earlier band not before the next tick.
+    pub fn sched_tick_window(&mut self, host: &mut dyn Host, dt: f32, lo: f32, hi: f32) {
+        self.task_at = 0;
+        while self.task_at < self.tasks.len() {
+            let pr = self.tasks[self.task_at].priority;
+            if pr < lo || pr >= hi {
+                self.task_at += 1;
+                continue;
+            }
+            self.sched_visits += 1;
+            let t = self.tasks[self.task_at].clone();
+            if !t.remove {
+                self.in_walk = true;
+                host.before_task(self, t.anim);
+                self.in_walk = false;
+            }
+            let remove = self.tasks[self.task_at].remove;
+            let done = remove || self.tick(host, t.anim, dt);
+            if done {
+                self.tasks.remove(self.task_at);
+            } else {
+                self.task_at += 1;
+            }
+        }
+    }
+
     /// (lane n14) `CSched_Manager::ClearFreeList(true)` (CGameMenu::Clear's last step): the tasks flagged for removal
     /// erased unvisited -- each visit is two EE timer reads, so a switch's stopped scripts move the virtual clock only
     /// if they are still on the list at the next tick (the port's: 2,900 of 2,903 lobby updates agreed without it, the

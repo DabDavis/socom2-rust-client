@@ -1091,6 +1091,7 @@ impl Scene {
             // stand on a polygon flagged 26 -- clear (the port answers PLAYER_INDOORS 0 from frame 0: check_camera_inside_state1
             // starts outside_noise at once)
             f.player_inside = p.player.inside.or(p.player.gate_computed.then_some(false));
+            f.third_person = p.cam.as_ref().map(|(c, _, _)| c.mode != sim::camera::MODE_FP);
             // (lane pworld9) CameraZoom::Tick's lens block: the zoom ticks since the last walk (the walk takes them
             // after its scheduler); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) as the camera took them
             // (lane pworld10) a weapon's zoom state's lens by the kit's goggles, the night, the mission's overrides
@@ -1737,6 +1738,17 @@ impl Scene {
         rand_out(p, &mut self.mz, "PreTick");
         // (lane n37) the remote SEAL's PreTick after the local SEAL's (the entities' order), before the scripts
         self.lan_pre(p, dt);
+        // (lane n37) its fields were applied in that PreTick (a record's): a death they carried clears its team valve
+        // before the frame's scripts (ckl1 1163: objectives' aiteam_08 test reads the death in the walk)
+        self.lan_credit(p);
+        self.lan_death();
+        // (lane n37) weapon_pre_tick (3.0): CZProjectileList::PreTick's flyout machine, before the walk's anims
+        if !p.paused()
+            && let (Some(cb), Some(m)) = (self.combat.as_mut(), self.mz.as_mut())
+            && m.free.is_some()
+        {
+            cb.flyout_tick(dt, m);
+        }
         p.split_pre = false;
         let walked = p.parked_pre.is_some();
         if walked {
@@ -1794,7 +1806,9 @@ impl Scene {
                 .collect();
             // (lane combat4) the player's body: the play's world child, the health its custom type's (UiCharType1)
             let me = ch.cast.chars.types.iter().find(|t| t.name == b"UiCharType1").map(|t| (t.health, p.child));
-            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref(), me));
+            let mut cb = combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref(), me);
+            cb.set_tracer_models(self.engine.assets.find_model(b"tracer_ally").is_some(), self.engine.assets.find_model(b"tracer_enemy").is_some());
+            self.combat = Some(cb);
         }
         // (lane combat4) SetCurAccuracy's inputs: the world camera's scrZ, the game camera's matrix and zoom aspect (its
         // [1] the same where zVid's aspect is 1), GetZ's two depths, the HUD's spread as last ticked
@@ -2086,6 +2100,22 @@ impl Scene {
             && m.free.is_some()
         {
             m.jukebox_free_tick(dt);
+        }
+        // (lane n37) appCamera_tick (12.0): CAppCamera::Tick's TickCameraWiggle -- the shots' shake decayed, StopShake's
+        // draws at its end (ckl1 1124: after the impact's decal draws, before flash_fire_hider's)
+        if !paused0
+            && let (Some(cb), Some(m)) = (self.combat.as_mut(), self.mz.as_mut())
+            && m.free.is_some()
+        {
+            cb.camera_tick(m, dt);
+        }
+        // (lane n37) the scheduler's tasks from entity_tick (4.6) on -- the priority-15 anims (the shots' flash_fire_*)
+        // after the entities' post ticks, the impacts (8.0), the jukebox (11.0) and the camera (12.0)
+        if !paused0
+            && let (Some(m), Some(w)) = (self.mz.as_mut(), self.world.as_mut())
+            && m.free.is_some()
+        {
+            m.tick_late(&mut w.tree, &mut self.engine.assets, dt);
         }
         // (lane ai4) RenderWorld's CWorld::Update: the wind's draws after the jukebox, before the overlay
         if let Some(m) = self.mz.as_mut()

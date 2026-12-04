@@ -59,6 +59,13 @@ pub struct Weapon {
     /// `IconTextureName` ("NOT FOUND" absent; lane hud): the texture the weapon list's Hookup
     /// looks up (`m_icon` only when a loaded library has it) -- the HUD's item icon.
     pub icon: Option<Vec<u8>>,
+    /// (lane n37) `FireAnimName` and `HitAnimName` ("NOT FOUND" absent): the weapon list's Hookup takes the anims of those
+    /// names (the fire anim, `<name>_zoom` the zoomed one -- GetFireAnim(zoomed) answers that one, null if none) and
+    /// `<hit>_<material>` per material.
+    pub fire_anim: Vec<u8>,
+    pub hit_anim: Vec<u8>,
+    /// (lane n37) `DecalSet` ("NODECAL" absent): the decals.rdr set its marks take (GetDecalSetByName, null for none).
+    pub decal_set: Vec<u8>,
     /// `MaxFireMode` (0 absent: `m_maxfiremode`) and `m_hasFireModes` as the constructor, then
     /// SetMaxFireMode (every mode up to it) and the `BurstMode` / `SingleMode` / `AutoMode` tags
     /// leave them (HasFireMode: true past mode 4).
@@ -94,6 +101,9 @@ pub struct TargetMods {
     pub max: f32,
     pub knock_count: i32,
     pub wiggle_report: f32,
+    /// (lane n37) `m_socom2_4c..68`: the fire's CAppCamera::BeginShake -- x base, rand, decr, dps, then y's (the
+    /// constructor's 2, 1, 2, 2000, 1, 1, 2, 250)
+    pub shake: [f32; 8],
 }
 
 impl Default for TargetMods {
@@ -110,6 +120,7 @@ impl Default for TargetMods {
             max: 0.0,
             knock_count: 3,
             wiggle_report: 1.0,
+            shake: [2.0, 1.0, 2.0, 2000.0, 1.0, 1.0, 2.0, 250.0],
         }
     }
 }
@@ -226,6 +237,24 @@ impl Weapons {
                         }
                     }
                 }
+                // (lane n37) ScreenShake, read in each stance's pass after its tags (zwep_reader.cpp) -- but from the
+                // weapon's ENTRY, not the stance: `xaxis` / `yaxis` are zrdr_findtag(entry) (recursive: the first anywhere
+                // in the entry), only when the entry has a ScreenShake array; so every stance takes the same
+                if rdr::findtag(e, b"Reticule_Modifiers").and_then(|f| f.value()).is_some()
+                    && rdr::findtag(e, b"ScreenShake").and_then(|f| f.value()).is_some_and(|v| v.ty == rdr::ARRAY)
+                {
+                    for (axis, at) in [(&b"xaxis"[..], 0usize), (b"yaxis", 4)] {
+                        let Some(av) = rdr::findtag(e, axis).and_then(|f| f.value()).filter(|v| v.ty == rdr::ARRAY) else { continue };
+                        for (k, t) in [&b"base"[..], b"rand", b"decr", b"dps"].iter().enumerate() {
+                            let mut v = [0.0f32];
+                            if rdr::find_real(av, t, &mut v) {
+                                for m in target_mods.iter_mut() {
+                                    m.shake[at + k] = v[0];
+                                }
+                            }
+                        }
+                    }
+                }
                 // the accuracy's four setters, each recomputing the slope from the fields as they stand
                 let (mut bmin, mut bmax, mut smin, mut smax, mut slope) = (0xFFFFFFi32, 0xFFFFFFi32, 1.0f32, 1.0f32, 0.0f32);
                 let mut any = false;
@@ -265,6 +294,9 @@ impl Weapons {
                     num_mags: mags[0],
                     default_ammo,
                     model: s(b"ModelName"),
+                    fire_anim: s(b"FireAnimName"),
+                    hit_anim: s(b"HitAnimName"),
+                    decal_set: rdr::find_string(e, b"DecalSet").flatten().map_or(b"NODECAL".to_vec(), <[u8]>::to_vec),
                     fire_wait: real(b"FireWait", 0.1),
                     reload_time: real(b"ReloadTime", 0.0),
                     reload_delay: real(b"ReloadDelay", 0.01),

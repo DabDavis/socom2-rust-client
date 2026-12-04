@@ -42,7 +42,12 @@ impl Scene {
         m.set_aimaps(maps.clone());
         // lane pworld5: the world's altitude probe (CGrid::GetAltitude over a second LoadWorld): CAMERA_INDOORS from the
         // world camera's place (PLAYER_INDOORS waits for the player's own tick: `Free::player_inside`)
-        m.altitude = client::mzanim::disc_altitude(&mut self.files, db, &self.ovl.ftscore);
+        // (lane n37) the same world's walls for OBJECT_MOTION (the shots' shells) and its materials
+        if let Some((walls, alt, mats)) = client::mzanim::disc_collision(&mut self.files, db, &self.ovl.ftscore) {
+            m.altitude = Some(alt);
+            m.set_walls(walls);
+            m.set_materials(mats);
+        }
         if let Ok(p) = client::jukebox::load(&mut self.files, db) {
             m.set_playlists(p);
         }
@@ -129,6 +134,8 @@ impl Scene {
             }
             None => rand,
         };
+        // (lane n37) the scheduler in two bands: the walk below entity_tick, the rest after the camera (`tick_late`)
+        m.late_band = true;
         m.start_free(free, maps, rand);
         m.noise_pixels = noise;
         // lane pworld12: CMission::LoadVehicles' CTurret::LoadTurrets and CVehicle::LoadVehicles (ai_turrets.rdr's and
