@@ -184,6 +184,11 @@ pub(crate) struct Body {
     /// (lane n27) the flags the camera SEAL's UpdateLODFlags wrote on it this frame (interpolate, lean, recoil: the
     /// player's PreTick, before this body's tick), taken at the tick; None: not computed this frame (its own stand)
     pub lod: Option<(bool, bool, bool)>,
+    /// (lane n40) UpdateLODFlags' m_blink_eyes on it this frame (with `lod`), and its CBlink's first wait (the making's
+    /// draw: `Scene::remote_blink_wait`) -- Tick_0's blink clock, run while the eyes are on (ckl1's joiner 1242: the
+    /// remote's first blink, the host's SEAL by the corpse)
+    pub blink_eyes: Option<bool>,
+    pub blink_made: Option<f32>,
     /// frames ticked with UpdateLODFlags' flags, frames with them refused or absent
     pub lod_frames: (usize, usize),
     /// the flags given against the record's: frames compared, equal, the first difference
@@ -224,6 +229,10 @@ impl Body {
         let r = (|| -> Result<(), String> {
             if self.remote.is_none() {
                 self.remote = Some(lan::seal::Remote::make(files, ovl, assets, world, db, index, &o.obj).map_err(|e| format!("CreateRemoteSeal: {e}"))?);
+                match self.blink_made {
+                    Some(t) => self.remote.as_mut().unwrap().player.blink = Some(sim::pose::Blink::new(t)),
+                    None => eprintln!("[n40] the remote SEAL's CBlink wait not found in the record's making: its blinks not drawn"),
+                }
                 // (lane n28) what it was made as: the object's character type and packed items (the other side's kit)
                 eprintln!(
                     "[n28] the remote SEAL {index} made: type {:?}, items {:?}",
@@ -255,6 +264,9 @@ impl Body {
                 if !same {
                     self.lod_rec.2.get_or_insert(format!("frame {}: ours {ours:?} the record's {rf} (interp/lean/recoil {})", self.frames, rf & 0xE));
                 }
+            }
+            if let (Some(e), Some(b)) = (self.blink_eyes.take(), r.player.blink.as_mut()) {
+                b.eyes = e;
             }
             match self.lod.take() {
                 Some((interp, lean, recoil)) => {

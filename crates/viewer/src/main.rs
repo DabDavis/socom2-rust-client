@@ -1446,9 +1446,10 @@ impl Scene {
                 Ok(m) => {
                     l.died = None;
                     l.respawned = true;
-                    // (lane n40) its CBlink's first wait drawn (the remote's blink clock is not modelled: the draw alone)
+                    // (lane n40) ReCreate's CBlink: its first wait drawn
                     if let Some(mz) = self.mz.as_mut().filter(|m| m.free.is_some()) {
-                        let _ = mz.draw();
+                        let v = mz.draw();
+                        r.player.blink = Some(sim::pose::Blink::new(2.0f32 + 6.0f32 * (4.656_613e-10f32 * v as f32)));
                     }
                     its_team = self.collide.lan.as_ref().map(|s| s.its_team);
                     eprintln!("[n35] frame {frame}: the remote SEAL {} respawned at {:?}", l.idx, [m[12], m[13], m[14]]);
@@ -1546,6 +1547,10 @@ impl Scene {
             let o = o.filter(|_| l.body.gone.is_none());
             // (lane n27) the camera SEAL's UpdateLODFlags on it this frame (lod_frame ran in the player's PreTick)
             l.body.lod = self.lod.remote.map(|f| (f & sim::tlist::LOD_INTERP != 0, f & sim::tlist::LOD_LEAN != 0, f & sim::tlist::LOD_RECOIL != 0));
+            l.body.blink_eyes = self.lod.remote.map(|f| f & sim::tlist::LOD_BLINK != 0);
+            if l.body.remote.is_none() && l.body.blink_made.is_none() {
+                l.body.blink_made = remote_blink_wait(self.pre_draws.as_deref(), &self.blink_made, self.mz.as_ref());
+            }
             if let (Some(o), Some(w)) = (o, self.world.as_ref()) {
                 let db = self.hud.db.clone().unwrap_or_default();
                 let rand = self.mz.as_mut().filter(|m| m.free.is_some()).map(|m| &mut m.ps.rand);
@@ -6419,6 +6424,20 @@ fn post_sample_of(px: &[u32]) -> f32 {
 /// the last seed): the first offset at which every draw the computed start makes lands on one call site per role --
 /// RandomIndex's draws on one, each k-th draw of an AI's making on one, each of the player's on one -- and its values
 /// are the stream's from `lcg` (`None`: no offset fits).
+/// (lane n40) A LAN round's remote SEAL's CBlink first wait: its making's draw is in the record's pre-mission draws (a
+/// LAN round's stream before the mission is the record's, lane n37) -- the next draw by the caller of the player's own
+/// CBlink draw (the one whose wait is the player's made blink): the remote is made after the player (ckl1's joiner: the
+/// player's at 11377, the remote's later in the load).
+fn remote_blink_wait(pre: Option<&[(u32, i32)]>, made: &std::collections::HashMap<String, f32>, mz: Option<&client::mzanim::Mission>) -> Option<f32> {
+    let f = |v: i32| 2.0f32 + 6.0f32 * (4.656_613e-10f32 * v as f32);
+    let name = mz?.free.as_ref()?.seals.iter().find(|s| s.player)?.name.clone();
+    let own = *made.get(String::from_utf8_lossy(&name).as_ref())?;
+    let pre = pre?;
+    let i = pre.iter().position(|&(_, v)| f(v) == own)?;
+    let c = pre[i].0;
+    pre[i + 1..].iter().find(|x| x.0 == c).map(|x| f(x.1))
+}
+
 fn mstart_offset(entries: &[sim::mstart::Entry], maps: &sim::aimap::AiMaps, lcg: sim::ai::Lcg, pre: &[(u32, i32)]) -> Option<usize> {
     struct Roles {
         g: sim::ai::Lcg,
