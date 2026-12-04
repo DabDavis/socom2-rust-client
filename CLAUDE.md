@@ -532,6 +532,12 @@ that cannot fail will lie).
     itself** (CRemoteCtrl::PreTick: field 32's counter change into m_224, one FireCur a PreTick from GetFP along the
     node's forward row by the net pitch): the round lands with its marks, hit anims and tracer, the damage the
     shooter's Hit. Without it the joiner was 8 draws short from the host's first shot (1125) and DIVERGED at 13138.
+  - (lane n38) **Online, OnMissionStart re-inits the HUD after LoadLensFx** (fts_mission.cpp: `theHUD->ReInit_Uninit();
+    ReInit_Init()` in its network arm): CameraZoom::Reset sets the third person's lens effect and then FORGETS the activation
+    (`data_00408CD0 = 0`), so the next HandleNewZoom sets it again -- `to_third_person_lens_fx` runs at frames 0 and 1. A
+    lens effect set by CameraZoom::Tick runs in the NEXT walk (CCoreState::Tick: zTaskScheduler.Tick, then CameraZoom::Tick):
+    the camera's handed-over zoom ticks are taken before the walk's scheduler. Search a nulled static's writers in the
+    whole decomp before modelling the reader (`grep data_00408CD0`: Reset, ClearLensFx, HoldLensFx, MPExit's SetLensFxAnim).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

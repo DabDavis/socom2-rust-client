@@ -5026,19 +5026,6 @@ fn main() {
                         let known: std::collections::HashSet<String> =
                             (0..m.z.anims.len()).filter_map(|a| m.z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned())).collect();
                         let rec: Vec<&String> = r.frames[k as usize].cmds.iter().filter(|c| c.split(' ').next().is_some_and(|a| known.contains(a))).collect();
-                        // (lane n38, lane-only) N38_WALK_DUMP=<file>: both sides' lines by frame
-                        if let Ok(path) = std::env::var("N38_WALK_DUMP") {
-                            use std::io::Write;
-                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                                for l in &ours {
-                                    let _ = writeln!(f, "{k} here {l}");
-                                }
-                                for l in &rec {
-                                    let _ = writeln!(f, "{k} rec {l}");
-                                }
-                                let _ = writeln!(f, "{k} state {:016x}", m.ps.rand.state);
-                            }
-                        }
                         if k == 0 {
                         } else if ours.len() == rec.len() && ours.iter().zip(&rec).all(|(a, b)| a == *b) {
                             walk_cmp.0 += 1;
