@@ -715,6 +715,9 @@ pub struct System {
     pub insts: Vec<Inst>,
     /// `Instance::m_instance_pool`: a stack, its head last.
     pub pool: Vec<usize>,
+    /// (lane n39) The fresh slots the mission's first `func_00327E40(2000)` left at the pool's bottom, made when
+    /// [`System::pool`] runs dry (a slot new from the heap either way: unknown words). Counted for the next fill.
+    pub bottom_fresh: usize,
     /// `Instance::list`: its head first.
     pub live: VecDeque<usize>,
     pub rand: Rand,
@@ -749,6 +752,7 @@ impl System {
             sources: vec![],
             insts: vec![],
             pool: vec![],
+            bottom_fresh: 2000,
             live: VecDeque::new(),
             rand: Rand { state: 0, draws: 0 },
             age_factor: 1.0,
@@ -905,6 +909,49 @@ impl System {
         }
     }
 
+    /// (lane n39) `delete source` (`Source::~Source`, CZAnim::DeleteParticleSources): off the list, its instances
+    /// recycled head to tail (`Instance::List::RemoveSource`), its properties given up. A collision node (`m_diNode`)
+    /// and an extension (`m_particleEx`) are not modelled here.
+    pub fn delete_source(&mut self, s: usize) {
+        if self.sources[s].deleted {
+            return;
+        }
+        let mut keep = VecDeque::with_capacity(self.live.len());
+        while let Some(i) = self.live.pop_front() {
+            if self.insts[i].source == Some(s) {
+                self.recycle(i);
+            } else {
+                keep.push_back(i);
+            }
+        }
+        self.live = keep;
+        let p = self.sources[s].props;
+        if self.props.get(p).is_some_and(Option::is_some) {
+            self.props_dec(p);
+        }
+        self.sources[s].deleted = true;
+    }
+
+    /// (lane n39) `func_00327E40(n)` (OnMissionStart, CMPExitState::UnInit): the pool filled to `n` slots, each new one
+    /// recycled onto its head -- above what the pool held (a slot new from the heap: its words unknown).
+    pub fn fill_pool(&mut self, n: usize) {
+        let mut count = self.pool.len() + self.bottom_fresh;
+        while count < n {
+            self.insts.push(Inst::default());
+            self.pool.push(self.insts.len() - 1);
+            count += 1;
+        }
+    }
+
+    /// (lane n39) `func_00326FB0` (_OnMissionComplete): every live instance aged past its life (`0.01 + m_lifespan`):
+    /// the next list tick recycles them all.
+    pub fn expire_all(&mut self) {
+        for &i in &self.live {
+            let it = &mut self.insts[i];
+            it.age = 0.01f32 + it.life;
+        }
+    }
+
     /// `func_00270BC0`'s negation: still emitting or fading out.
     pub fn live_source(&self, s: usize) -> bool {
         let src = &self.sources[s];
@@ -1025,6 +1072,7 @@ impl System {
         let i = match self.pool.pop() {
             Some(i) => i,
             None => {
+                self.bottom_fresh = self.bottom_fresh.saturating_sub(1);
                 self.insts.push(Inst::default());
                 self.insts.len() - 1
             }

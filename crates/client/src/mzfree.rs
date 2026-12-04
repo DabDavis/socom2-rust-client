@@ -406,6 +406,12 @@ pub struct Free {
     pub seals: Vec<FreeSeal>,
     /// Lane pworld9: CameraZoom's lens effects' anims.
     pub lensfx: LensFx,
+    /// (lane n39) The round over before this walk (OnMissionComplete's `_OnMissionComplete`, in CMission::Tick ahead of
+    /// the scripts): the caller's.
+    pub round_over: bool,
+    /// (lane n39) The next round started between this walk and the last (CMPExitState::Tick's OnMissionStart, then its
+    /// UnInit at the pop): the caller's.
+    pub round_restart: bool,
     /// refusals by kind (the anim holds there)
     pub refused: BTreeMap<String, usize>,
     /// the game's activations queued for the next walk: the anim and its arguments

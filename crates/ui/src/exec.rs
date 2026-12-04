@@ -134,6 +134,9 @@ pub trait Host {
     /// `CZAnim::State(5 or 1)`'s particle sources let go of (func_00329AB0: each one still
     /// emitting or fading shut off), before its sounds, lights and called anims.
     fn stop_particles(&mut self, _z: &mut Zanim, _a: usize) {}
+    /// (lane n39) `CZAnim::DeleteParticleSources` (CZAnimSet::Stop): the anim's sources deleted -- their instances
+    /// gone at once -- and its slots emptied (the next PARTICLE command makes a new source).
+    fn delete_particles(&mut self, _z: &mut Zanim, _a: usize) {}
     /// Before an anim's scheduler task runs (`AnimSchedulerTick`): what the game's code did to it
     /// since (a record's pause, its valves).
     fn before_task(&mut self, _z: &mut Zanim, _a: usize) {}
@@ -254,6 +257,21 @@ impl NodeRef {
     fn created_here(&self) -> bool {
         self.word >> 23 & 1 != 0
     }
+    fn save_translation(&self) -> bool {
+        self.word >> 26 & 1 != 0
+    }
+    fn save_rotation(&self) -> bool {
+        self.word >> 27 & 1 != 0
+    }
+    fn save_active(&self) -> bool {
+        self.word >> 28 & 1 != 0
+    }
+    fn save_parent(&self) -> bool {
+        self.word >> 29 & 1 != 0
+    }
+    fn set_inactive(&self) -> bool {
+        self.word >> 31 & 1 != 0
+    }
     fn is_local_light(&self) -> bool {
         self.word >> 30 & 1 != 0
     }
@@ -321,6 +339,19 @@ pub struct Set {
     pub available: bool,
     /// `m_si_script` (`CZAnimSet::LoadSIScript`): OBJECT_MOTION_SI_SCRIPT's scripts (lane pworld9).
     pub si_scripts: Vec<crate::zanim::SiScript>,
+    /// (lane n39) `m_node_states` (`CZAnimSetSave`): what the set's first Start found on the nodes that save a state,
+    /// put back by its Reset.
+    pub node_saves: Vec<NodeSave>,
+}
+
+/// (lane n39) A `_zanim_node_save`: the node, and each state its reference saves (`save_active`, `save_translation`,
+/// `save_rotation`: the matrix's three rows' x, y, z). `save_parent` is refused where it is met (no reparenting here).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeSave {
+    pub node: NodeId,
+    pub active: Option<bool>,
+    pub translation: Option<[f32; 3]>,
+    pub rotation: Option<[[f32; 3]; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -814,7 +845,14 @@ impl Zanim {
         for &a in &list {
             if self.anims[a].clone_anim {
                 if self.sets[si].was_started {
-                    self.refuse("RestartClones".into());
+                    // (lane n39) RestartClones: the anim and its chain started again, unless it activates on a hit
+                    if self.anims[a].activation != 3 {
+                        let mut x = Some(a);
+                        while let Some(i) = x {
+                            self.start(host, i);
+                            x = self.anims[i].sibling;
+                        }
+                    }
                 } else {
                     self.make_clones(host, a);
                 }
@@ -827,6 +865,99 @@ impl Zanim {
             }
         }
         self.sets[si].was_started = true;
+    }
+
+    /// (lane n39) `CZAnim::SaveNodeStates(false)`: each reference with a node that saves a state handed to its set
+    /// (`CZAnimSet::SaveNodeStates`: `set_inactive` makes the node inactive first).
+    fn save_node_states(&mut self, host: &mut dyn Host, a: usize) {
+        let si = self.anims[a].set;
+        for i in 0..self.anims[a].node_refs.len() {
+            let r = self.anims[a].node_refs[i];
+            if !(r.save_active() || r.save_parent() || r.save_rotation() || r.save_translation()) {
+                continue;
+            }
+            let Some(n) = r.node else { continue };
+            if r.set_inactive() {
+                host.set_active(n, false);
+            }
+            if r.save_parent() {
+                self.refuse("SaveNodeStates' parent (no reparenting modelled)".into());
+            }
+            let rotation = if r.save_rotation() {
+                match host.matrix(n) {
+                    Some(m) => Some([[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]]),
+                    None => {
+                        self.refuse("SaveNodeStates' rotation (the host keeps no matrix)".into());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let save = NodeSave {
+                node: n,
+                active: r.save_active().then(|| host.active(n)),
+                translation: r.save_translation().then(|| host.position(n)),
+                rotation,
+            };
+            self.sets[si].node_saves.push(save);
+        }
+    }
+
+    /// (lane n39) `CZAnimSet::Stop`: every anim and every anim it chains to stopped (func_002707C0(anim, false)), its
+    /// lights put out (none modelled) and its particle sources deleted; the set not started.
+    pub fn stop_set(&mut self, host: &mut dyn Host, si: usize) {
+        let list = self.sets[si].anims.clone();
+        for a in list {
+            let mut x = Some(a);
+            while let Some(i) = x {
+                self.stop_anim(host, i, false);
+                host.delete_particles(self, i);
+                x = self.anims[i].sibling;
+            }
+        }
+        self.sets[si].started = false;
+    }
+
+    /// (lane n39) `CZAnimSet::Reset`: the saved node states put back (`CZAnimSetSave::Reset`: the activity -- fully
+    /// opaque when active --, the translation, the rotation's rows around the node's place), the extensions reset
+    /// (their health is not kept here: nothing), every anim reset ([`Zanim::reset_anim`]).
+    pub fn reset_set(&mut self, host: &mut dyn Host, si: usize) {
+        for k in 0..self.sets[si].node_saves.len() {
+            let sv = self.sets[si].node_saves[k].clone();
+            if let Some(on) = sv.active {
+                host.set_active(sv.node, on);
+                if on {
+                    host.set_opacity(sv.node, 1.0);
+                }
+            }
+            if let Some(p) = sv.translation {
+                host.set_position(sv.node, p);
+            }
+            if let Some(rows) = sv.rotation
+                && let Some(mut m) = host.matrix(sv.node)
+            {
+                for (r, row) in rows.iter().enumerate() {
+                    m[4 * r..4 * r + 3].copy_from_slice(row);
+                }
+                host.set_matrix(sv.node, m);
+            }
+        }
+        let list = self.sets[si].anims.clone();
+        for a in list {
+            self.reset_anim(host, a);
+        }
+    }
+
+    /// (lane n39) `CZAnim::Reset`: with health (full again: health is not kept here) the chain's anim reset first;
+    /// the extension's from it (not kept); State(1).
+    fn reset_anim(&mut self, host: &mut dyn Host, a: usize) {
+        if self.anims[a].health_node.is_some()
+            && let Some(s) = self.anims[a].sibling
+        {
+            self.reset_anim(host, s);
+        }
+        self.set_state(host, a, 1);
     }
 
     /// `MakeClones`: the anim made the root of every node in the world named like its root -- the
@@ -882,6 +1013,10 @@ impl Zanim {
     /// `CZAnim::Start`.
     fn start(&mut self, host: &mut dyn Host, a: usize) {
         self.refresh(host, a);
+        // (lane n39) SaveNodeStates(false) the first time the anim's set starts
+        if !self.sets[self.anims[a].set].was_started {
+            self.save_node_states(host, a);
+        }
         let st = self.anims[a].state;
         if (st == 1 || st == 5) && self.anims[a].activation == 1 {
             self.activate(host, a, None);

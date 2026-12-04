@@ -1256,6 +1256,10 @@ impl Scene {
                 // frame's tick puts the weapon away (ControlTick's menu arm, SetWeaponState(2): field 13 = 2)
                 if g.client_take(&mut m.z, &d, k) {
                     p.player.player_controls(true);
+                    // (lane n39) _OnMissionComplete before this frame's scripts
+                    if let Some(f) = m.free.as_mut() {
+                        f.round_over = true;
+                    }
                 }
             }
         }
@@ -1382,6 +1386,11 @@ impl Scene {
                                 st.launch = true;
                                 start = Some(st);
                             }
+                        }
+                        // (lane n39) OnMissionStart's scripts and lens effects, and UnInit's restart of them, before the
+                        // next walk
+                        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
+                            f.round_restart = true;
                         }
                         pause = Some(vlan_join::Pause { replay, start, exit: exit.take(), seal: Some(p.respawn_obj()) });
                         // (lane n36) CMPExitState::UnInit at the pop, after the respawn's update: the next tick's object
@@ -4941,6 +4950,10 @@ fn main() {
                         // (lane n36) OnMissionComplete's OnMissionEnd walk: the player's input off for the frame's tick
                         if g.master_tick(&m.z, k as usize, frame_dt) {
                             p.player.player_controls(true);
+                            // (lane n39) _OnMissionComplete before this frame's scripts
+                            if let Some(f) = s.mz.as_mut().and_then(|m| m.free.as_mut()) {
+                                f.round_over = true;
+                            }
                         }
                     }
                     if let Some(tx) = play::VLAN_GAME.get() {
@@ -5026,6 +5039,19 @@ fn main() {
                         let known: std::collections::HashSet<String> =
                             (0..m.z.anims.len()).filter_map(|a| m.z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned())).collect();
                         let rec: Vec<&String> = r.frames[k as usize].cmds.iter().filter(|c| c.split(' ').next().is_some_and(|a| known.contains(a))).collect();
+                        // (lane n39, lane-only) N39_WALK_DUMP=<file>: both sides' lines by frame
+                        if let Ok(path) = std::env::var("N39_WALK_DUMP") {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                for l in &ours {
+                                    let _ = writeln!(f, "{k} here {l}");
+                                }
+                                for l in &rec {
+                                    let _ = writeln!(f, "{k} rec {l}");
+                                }
+                                let _ = writeln!(f, "{k} state {:016x}", m.ps.rand.state);
+                            }
+                        }
                         if k == 0 {
                         } else if ours.len() == rec.len() && ours.iter().zip(&rec).all(|(a, b)| a == *b) {
                             walk_cmp.0 += 1;

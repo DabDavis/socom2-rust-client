@@ -2508,6 +2508,13 @@ impl Host for MHost<'_> {
             self.ps.shut_off(s);
         }
     }
+    fn delete_particles(&mut self, _z: &mut Zanim, a: usize) {
+        let mine: Vec<((usize, u8), usize)> = self.sources.iter().filter(|(k, _)| k.0 == a).map(|(k, &s)| (*k, s)).collect();
+        for (k, s) in mine {
+            self.ps.delete_source(s);
+            self.sources.remove(&k);
+        }
+    }
     fn before_task(&mut self, z: &mut Zanim, a: usize) {
         if let Some(f) = self.free.as_deref_mut() {
             // lane pworld2: no record -- a refusal in the last task skipped (counted), the walk goes on
@@ -4184,6 +4191,33 @@ impl Mission {
                     *fr.refused.entry(format!("the lens anims: {e}")).or_default() += 1;
                 }
             }
+            // (lane n39) the next round's start since the last walk (after the last frame's CameraZoom::Tick, above):
+            // CMPExitState::Tick's OnMissionStart -- the pool filled, "common" then "mission" started (stopped at the
+            // round's end: their activations run), LoadLensFx, online CHUD::ReInit_Init's CameraZoom::Reset -- then its
+            // UnInit at the pop: both sets stopped and reset (the nodes' saved states back), started again (the lens
+            // effect LoadLensFx activated stopped with them), the pool filled, SetLensFxAnim(0). This walk runs the
+            // sets' starts; CameraZoom::Tick after it finds no effect activated and sets it: it runs in the next walk.
+            // Not modelled: CNodeAction::Reset, the death camera, the mission fade, the sounds and the HUD's re-init.
+            if host.free.as_deref_mut().is_some_and(|f| std::mem::take(&mut f.round_restart)) {
+                host.ps.fill_pool(2000);
+                let sets: Vec<usize> = [&b"common"[..], b"mission"].iter().filter_map(|n| self.z.set_index(n, false)).collect();
+                for &si in &sets {
+                    self.z.start_set(&mut host, si);
+                }
+                lf.load(&mut self.z, &mut host);
+                if lf.net {
+                    lf.reset(&mut self.z, &mut host);
+                }
+                for &si in &sets {
+                    self.z.stop_set(&mut host, si);
+                    self.z.reset_set(&mut host, si);
+                }
+                for &si in &sets {
+                    self.z.start_set(&mut host, si);
+                }
+                host.ps.fill_pool(2000);
+                lf.activated = None;
+            }
             // (lane n38) the player's OnDeath since the last walk: SetLensFx(1), ResetLensColors (the blindplayer anims
             // stopped, the lens colours white with no alpha, the tints white at once)
             if std::mem::take(&mut lf.died) {
@@ -4214,6 +4248,18 @@ impl Mission {
                     l.color = crate::mzfree::Lens::default().color;
                     l.set_light_tints([1.0, 1.0, 1.0, 0.0], 0.0);
                 }
+            }
+            // (lane n39) the round over before this walk's scripts: CMission::Tick's OnMissionComplete, whose
+            // _OnMissionComplete stops "common" then "mission" (their sources deleted) and ages every live particle past
+            // its life (func_00326FB0). The rest of it (the sounds, the projectiles, the pickups, OnMissionEnd, the
+            // camera's zoom) is the caller's or not modelled.
+            if host.free.as_deref_mut().is_some_and(|f| std::mem::take(&mut f.round_over)) {
+                for n in [&b"common"[..], b"mission"] {
+                    if let Some(si) = self.z.set_index(n, false) {
+                        self.z.stop_set(&mut host, si);
+                    }
+                }
+                host.ps.expire_all();
             }
             host.free.as_deref_mut().unwrap().lensfx = lf;
         }
