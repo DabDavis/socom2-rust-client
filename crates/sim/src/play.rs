@@ -559,6 +559,9 @@ pub struct Player {
     /// TeleportTo(BuildMTW(node)) of a SEAL that has not ticked between (the films' clean-ups) reads THIS: ToQuat of
     /// the rebuilt matrix rounds w otherwise (every record's quat rows at 121, SEALs 12-36).
     pub node_m: Option<[f32; 16]>,
+    /// (lane n36) The death's kit drop for this tick (`crate::pickup::KitDrop`: the owner's pickups and the SEAL's
+    /// online inputs), run where the death anim's callback lands; `None`: the owner runs it after the tick.
+    pub kit_drop: Option<crate::pickup::KitDrop>,
     /// (lane aiframe1) An AI body's m_animate_footsteps as the camera SEAL's UpdateLODFlags left it this frame (awake, within
     /// 500 of it and among the first `data_0064FC78`; `None` the body's own UpdateLODFlags': true). It gates
     /// ComputeNextPosition's foot pin (func_0054EA80) and PrePostTick's: the woken enemies far off turn in place
@@ -1147,6 +1150,7 @@ impl Player {
             cnp_last: None,
             gunner_last: None,
             node_m: None,
+            kit_drop: None,
             ai_steps: None,
             ctl_dead_ticks: false,
             cut: e.cut.clone().or(a.cut.clone()).or_else(|| ai.then(constructed_cut))?,
@@ -1325,6 +1329,7 @@ impl Player {
             cnp_last: None,
             gunner_last: None,
             node_m: None,
+            kit_drop: None,
             ai_steps: None,
             ctl_dead_ticks: false,
             cut: constructed_cut(),
@@ -2815,6 +2820,30 @@ impl Player {
             quat: self.quat.0,
         };
         crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
+        // (lane n36) func_005A2680's kit drop, crossed in this tick's anims: func_005A0040 before UpdateAimParams (the
+        // weapon's node handed to its pickup -- GetNodePos answers false from here: ckl1's joiner, the aim frozen at 1212)
+        if ps.parts.kit_drops.0 > 0
+            && let Some(k) = self.kit_drop.as_mut()
+        {
+            ps.parts.kit_drops.0 = 0;
+            let (pos, quat) = (self.pos, self.quat.0);
+            let parts = &mut ps.parts;
+            let mut place = |n: &'static str| crate::pickup::part_place(parts, vu0, n, pos, quat);
+            let d = crate::pickup::Dying {
+                id: k.id,
+                team: k.team,
+                remote: false,
+                online: k.online,
+                spectator: k.spectator,
+                ghost: k.ghost,
+                respawns: k.respawns,
+                pos,
+                quat,
+                place: &mut place,
+            };
+            let r = crate::pickup::death_drop(&mut k.pickups, &mut s.kit, d);
+            k.done.push(r);
+        }
         // UpdateAimParams (after func_00548090): the kit's item's aim and fire points through the
         // posed gear part and the node's new rotation -- m_curr_firepos for the next frame
         if let Some(pt) = &st.points {

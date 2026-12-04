@@ -105,7 +105,7 @@ fn run(lines: &[L], never_near: bool) -> (usize, usize, usize, usize) {
         let mut place = |_: &'static str| -> Result<Option<([f32; 3], [f32; 4])>, &'static str> { Ok(feed.next()) };
         // (the control: an empty list for the near tests -- never near -- the pickups made added to ours after)
         let mut pk2 = if never_near { Pickups { list: vec![], ..pk.clone() } } else { pk.clone() };
-        let s = Dying { id: *id, team: *team, remote: false, online: false, pos: *pos, quat: *q, place: &mut place };
+        let s = Dying { id: *id, team: *team, remote: false, online: false, spectator: false, ghost: false, respawns: false, pos: *pos, quat: *q, place: &mut place };
         let out = death_drop(&mut pk2, kit, s).expect("death_drop");
         if never_near {
             pk.list.extend(pk2.list);

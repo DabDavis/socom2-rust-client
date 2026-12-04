@@ -485,6 +485,13 @@ impl Aim {
             _ => return Err("UpdateAimParams with a fire class other than the rifle's, the pistol's or a node-less grenade's: not written"),
         };
         let id = crate::pose::named(parts, name).ok_or("the gear part's name")?;
+        // (lane n36) the part's node let go (DropItem: the weapon's node handed to its pickup) -- GetNodePos answers false
+        // and both positions stay as they were (the dead player's aim frozen where the weapon left the hand)
+        if parts.parts[id].as_ref().is_none_or(|p| p.node_t.is_none()) {
+            self.aimpt = aim.is_some();
+            self.firept = fire.is_some();
+            return Ok(());
+        }
         let mut m = gamez::chars::IDENTITY;
         gamez::chars::quat_to_matrix(&quat, &mut m);
         let place = |vu0: &mut Vu0, off: P| -> R<P> {

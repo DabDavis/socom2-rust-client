@@ -359,6 +359,8 @@ impl Play {
         (player.body.f60, player.body.f64, player.body.f68, player.body.f6c) = (old.f60, old.f64, old.f68, old.f6c);
         player.rand = self.player.rand;
         player.stream = self.player.stream.take();
+        // (lane n36) the owner's lent pickups (a kit drop armed for the tick) stay with the player
+        player.kit_drop = self.player.kit_drop.take();
         self.player = player;
         self.net_health = None;
         // ReCreate's constructor: CSealStats::Reset, m_netlife NETLIFE_UP

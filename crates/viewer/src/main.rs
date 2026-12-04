@@ -1206,6 +1206,32 @@ impl Scene {
         }
         self.lan_credit(p);
         self.lan_death();
+        // (lane n36) a dead player's kit drop runs in its own tick (func_005A2680's callback, before UpdateAimParams): its
+        // inputs armed here, before the frame's tick, the pickups lent (taken back after the tick)
+        if p.player.kit_drop.is_none()
+            && let Some(cb) = self.combat.as_mut()
+            && cb.player_dead
+        {
+            let team = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().find(|s| s.player)).map_or(1, |s| s.team);
+            match self.mz.as_ref().and_then(|m| netgame::valve(&m.z, b"mp_allow_respawn")) {
+                Some(v) => {
+                    p.player.kit_drop = Some(sim::pickup::KitDrop {
+                        pickups: std::mem::take(&mut cb.pickups),
+                        id: 2,
+                        team,
+                        online: true,
+                        spectator: false,
+                        ghost: false,
+                        respawns: v != 0,
+                        done: vec![],
+                    })
+                }
+                None => {
+                    let why = "the death's kit drop online: the game's respawns (mp_allow_respawn) not known";
+                    *cb.refused.entry(why.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
         // (lane n35) a client's RemoteGameUpdateCallback on each game object received in the updates numbered through
         // `tick` (sent before their numbers' closes), then CMission::Tick's client arm
         if let (Some(rx), Some(g), Some(m)) = (self.lan_game.as_ref(), self.net_game.as_mut(), self.mz.as_mut())
@@ -1825,6 +1851,18 @@ impl Scene {
             }
 
         }
+        // (lane n36) the kit drop the player's tick ran (a LAN round's): the pickups back, its answers told
+        if let Some(k) = p.player.kit_drop.take()
+            && let Some(cb) = self.combat.as_mut()
+        {
+            cb.pickups = k.pickups;
+            for r in k.done {
+                match r {
+                    Ok(made) => eprintln!("[combat] the player's kit dropped (in its tick): {made:?}"),
+                    Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),
+                }
+            }
+        }
         // (lane ai29) the player's death's kit drop: func_005A2680's callback crossed in the body's tick (the parts count
         // it), func_005A0040 here with the kit, the team and the place (sim::pickup::death_drop)
         if p.player.ps.parts.kit_drops.0 > 0
@@ -1832,11 +1870,31 @@ impl Scene {
         {
             p.player.ps.parts.kit_drops.0 = 0;
             let team = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().find(|s| s.player)).map_or(1, |s| s.team);
+            // (lane n36) a LAN round: online, this console a player (no spectator), the network Hit's death a bullet's (no
+            // ghost), the game's respawns the net game's (`mp_allow_respawn`, carried from the front end)
+            let online = self.lanr.is_some();
+            let respawns = self.mz.as_ref().and_then(|m| netgame::valve(&m.z, b"mp_allow_respawn"));
             let (pos, quat) = (p.player.pos, p.player.quat.0);
             let (parts, vu0) = (&mut p.player.ps.parts, &mut p.vu0);
             let mut place = |n: &'static str| sim::pickup::part_place(parts, vu0, n, pos, quat);
-            let s = sim::pickup::Dying { id: 2, team, remote: false, online: false, pos, quat, place: &mut place };
-            let r = sim::pickup::death_drop(&mut cb.pickups, &mut p.player.body.kit, s);
+            let r = match (online, respawns) {
+                (true, None) => Err("the death's kit drop online: the game's respawns (mp_allow_respawn) not known"),
+                _ => {
+                    let s = sim::pickup::Dying {
+                        id: 2,
+                        team,
+                        remote: false,
+                        online,
+                        spectator: false,
+                        ghost: false,
+                        respawns: respawns.is_some_and(|v| v != 0),
+                        pos,
+                        quat,
+                        place: &mut place,
+                    };
+                    sim::pickup::death_drop(&mut cb.pickups, &mut p.player.body.kit, s)
+                }
+            };
             match r {
                 Ok(made) => eprintln!("[combat] the player's kit dropped: {made:?}"),
                 Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),

@@ -98,6 +98,12 @@ pub struct Dying<'a> {
     pub team: u32,
     pub remote: bool,
     pub online: bool,
+    /// (lane n36) Online, the arms that keep the kit: func_002C2FD0 on the SEAL (the local player's: the lobby's
+    /// JoinAsSpectator), a ghost's death (`m_deathType == DEATH_GHOST`), the game's respawns (the net game's `m_dc`,
+    /// `mp_allow_respawn`). Unread offline.
+    pub spectator: bool,
+    pub ghost: bool,
+    pub respawns: bool,
     pub pos: [f32; 3],
     pub quat: [f32; 4],
     /// The item's gear part's world place by its name ("rifle", "pistol"), its node let go ([`part_place`] on the
@@ -114,14 +120,48 @@ pub enum Made {
     WaitOn,
 }
 
-/// `func_005A0040(seal)` offline.
+/// (lane n36) func_005A0040 run by the player's own tick where the death anim's callback (func_005A2680) lands -- before
+/// that tick's UpdateAimParams, which then finds the weapon's node gone -- from the inputs the owner armed it with (its
+/// pickups lent for the tick: `pickups` goes back after). Each drop's answer in `done`, the owner's to report.
+#[derive(Clone, Debug)]
+pub struct KitDrop {
+    pub pickups: Pickups,
+    pub id: u32,
+    pub team: u32,
+    pub online: bool,
+    pub spectator: bool,
+    pub ghost: bool,
+    pub respawns: bool,
+    pub done: Vec<R<Vec<Made>>>,
+}
+
+/// `func_005A0040(seal)`. (lane n36) Online: no drop for a spectator, a ghost's death or a game that respawns; the
+/// primary and the pistol dropped whatever lies near (no IsWeaponNear); a launcher (GetClass145Index, an item of class
+/// 145) refused -- its ammunition test (ItemHasAmmo of item 185 or 186) not written.
 pub fn death_drop(pk: &mut Pickups, kit: &mut Kit, mut s: Dying) -> R<Vec<Made>> {
     let mut out = vec![];
     if s.team & 2 != 0 || s.remote {
         return Ok(out);
     }
     if s.online {
-        return Err("the death's kit drop online (the launcher, the ghost / unfelt tests): not written");
+        if s.spectator || s.ghost || s.respawns {
+            return Ok(out);
+        }
+        let it = ids(kit);
+        if it.iter().flatten().any(|&id| crate::zoom::id_type(id) == 145) {
+            return Err("the death's kit drop online with a launcher (GetClass145Index: its ammunition's test and DropItem): not written");
+        }
+        let n = kit.items.len().min(it.len());
+        let primary = (0..n).find(|&i| it[i].is_some_and(is_primary));
+        let secondary = (0..n).find(|&i| it[i].is_some_and(is_secondary));
+        drop_ammo(pk, kit, &s, &mut out, [primary, secondary])?;
+        if let Some(i) = primary {
+            drop_item(pk, kit, &mut s, i, &mut out)?;
+        }
+        if let Some(i) = secondary {
+            drop_item(pk, kit, &mut s, i, &mut out)?;
+        }
+        return Ok(out);
     }
     if !pk.start_made {
         return Err("the death's kit drop: the mission's own pickups (ftsFixupAiMap) not listed -- IsWeaponNear and the ids unknown");
