@@ -538,6 +538,13 @@ that cannot fail will lie).
     lens effect set by CameraZoom::Tick runs in the NEXT walk (CCoreState::Tick: zTaskScheduler.Tick, then CameraZoom::Tick):
     the camera's handed-over zoom ticks are taken before the walk's scheduler. Search a nulled static's writers in the
     whole decomp before modelling the reader (`grep data_00408CD0`: Reset, ClearLensFx, HoldLensFx, MPExit's SetLensFxAnim).
+  - (lane n39) **The round's last frame walks no script**: OnMissionComplete's `_OnMissionComplete` (inside CMission::Tick,
+    ahead of the scripts) STOPS "common" and "mission" -- and ages every live particle past its life (func_00326FB0: a list
+    walk over `Instance::list`'s head, 0x48848C). Between rounds OnMissionStart starts them, then CMPExitState::UnInit stops,
+    RESETS and starts them again: Reset puts back the node states the sets' FIRST Start saved (`SaveNodeStates`: MP2's
+    action_reset rotations, door_slab and fan1 activity -- never modelled before this lane), and the lens effect LoadLensFx
+    activated is stopped with its set, so it runs a walk later. A frame with no `[fe] C` lines in a record is a real state,
+    not a gap: look for what stopped the sets. And a mission frame is `[sim] F`, not `[fe] F` (the lobby's frames).
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
