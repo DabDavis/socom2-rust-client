@@ -3636,6 +3636,14 @@ impl Zanim {
         self.stop_anim(host, a, false);
     }
 
+    /// `func_00270960(anim, false)`: the anim stopped, and the one it chains to (`m_sibling_anim`).
+    pub fn stop_sibling(&mut self, host: &mut dyn Host, a: usize) {
+        self.stop(host, a);
+        if let Some(s) = self.anims[a].sibling {
+            self.stop(host, s);
+        }
+    }
+
     /// How many of the scheduler's tasks run an anim of this name.
     pub fn task_count(&self, name: &str) -> usize {
         self.tasks.iter().filter(|t| !t.remove && self.anim_name(t.anim).is_some_and(|n| n == name.as_bytes())).count()

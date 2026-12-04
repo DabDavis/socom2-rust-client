@@ -916,6 +916,10 @@ impl Scene {
             // (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared)
             if cb.player_dead && p.player.body.alive {
                 p.on_death();
+                // (lane n38) OnDeath's lens effects: SetLensFx(1) and ResetLensColors, at the next walk
+                if let Some(f) = mz.free.as_mut() {
+                    f.lensfx.died = true;
+                }
                 // (lane n36) OnDeath's local arm: m_netlife NETLIFE_DOWN; the network's kill (func_00547AA0 ->
                 // HandleKiller) counts the victim's Death on its own console (StatCounts: the player)
                 p.net_life.life = 2;
@@ -923,7 +927,7 @@ impl Scene {
                 if cb.net_killer.is_some() {
                     p.net_life.deaths += 1;
                 }
-                eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1) (its lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
+                eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1), SetLensFx(1) (the kit's lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
             }
             if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
                 let cx = p.setup.ctx();
@@ -1097,6 +1101,8 @@ impl Scene {
             // (lane pworld10) a weapon's zoom state's lens by the kit's goggles, the night, the mission's overrides
             let night = self.world.as_ref().is_some_and(|w| w.night_mission);
             f.lensfx.weapon = client::mzfree::WeaponLens::from_kit(&p.player.body.kit, night, self.weapon_overrides);
+            // (lane n38) a LAN round is a network game: OnMissionStart's ReInit_Init resets the lens effects
+            f.lensfx.net = self.lanr.is_some();
             if let Some(c) = p.cam.as_mut() {
                 f.lensfx.zoom.extend(std::mem::take(&mut c.0.lens_zoom));
                 f.lensfx.pause.extend(std::mem::take(&mut c.0.lens_pause));
@@ -1837,6 +1843,9 @@ impl Scene {
         {
             cb.player_fell_dead(mz);
             p.on_death();
+            if let Some(f) = mz.free.as_mut() {
+                f.lensfx.died = true;
+            }
         }
         self.collide.counts.probe_chars += probe_n;
         self.collide.player_check = last_check;
@@ -5017,6 +5026,19 @@ fn main() {
                         let known: std::collections::HashSet<String> =
                             (0..m.z.anims.len()).filter_map(|a| m.z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned())).collect();
                         let rec: Vec<&String> = r.frames[k as usize].cmds.iter().filter(|c| c.split(' ').next().is_some_and(|a| known.contains(a))).collect();
+                        // (lane n38, lane-only) N38_WALK_DUMP=<file>: both sides' lines by frame
+                        if let Ok(path) = std::env::var("N38_WALK_DUMP") {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                for l in &ours {
+                                    let _ = writeln!(f, "{k} here {l}");
+                                }
+                                for l in &rec {
+                                    let _ = writeln!(f, "{k} rec {l}");
+                                }
+                                let _ = writeln!(f, "{k} state {:016x}", m.ps.rand.state);
+                            }
+                        }
                         if k == 0 {
                         } else if ours.len() == rec.len() && ours.iter().zip(&rec).all(|(a, b)| a == *b) {
                             walk_cmp.0 += 1;

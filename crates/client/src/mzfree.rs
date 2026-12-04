@@ -166,6 +166,11 @@ pub struct LensFx {
     /// Lane pworld10: what a weapon's zoom state picks its lens by (the caller's; `None`: those states refused)
     pub weapon: Option<WeaponLens>,
     pub refused: Option<String>,
+    /// (lane n38) a network game (`theNetwork.m_bNetwork`, the caller's): CMission::OnMissionStart then ends with
+    /// CHUD::ReInit_Init, whose CameraZoom::Reset runs after LoadLensFx (`reset`)
+    pub net: bool,
+    /// (lane n38) the player's OnDeath since the last walk (its local arm: SetLensFx(1), ResetLensColors)
+    pub died: bool,
 }
 
 impl Default for LensFx {
@@ -187,6 +192,8 @@ impl Default for LensFx {
             sets: vec![],
             weapon: None,
             refused: None,
+            net: false,
+            died: false,
         }
     }
 }
@@ -342,6 +349,32 @@ impl LensFx {
         }
         for b in self.blind.iter().flatten() {
             z.pause_chain(*b, true);
+        }
+    }
+
+    /// (lane n38) `CameraZoom::Reset`'s lens part (thezoom.cpp; CHUD::ReInit_Init, which a network game's
+    /// CMission::OnMissionStart calls after LoadLensFx): the effects before and now the third person's, SetLensFx(third
+    /// person), then the activation forgotten, the missing count and the hold cleared -- so the next HandleNewZoom finds
+    /// no activation and sets the third person's effect again (ckl1: `to_third_person_lens_fx` runs at frames 0 and 1).
+    /// SeeFarther's notes (`data_00408CD8`/`CE0`) are the camera's.
+    pub fn reset(&mut self, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        self.prev = 8;
+        self.cur = 8;
+        self.set(8, z, host);
+        self.activated = None;
+        self.missing = 0;
+        self.hold = 0;
+    }
+
+    /// (lane n38) The player's OnDeath (seal.cpp, its local arm): `CameraZoom::SetLensFx(1)` (no lens's effect), then
+    /// ResetLensColors' blindplayer anims stopped with their siblings (`func_00270960`). The colours, the tints and
+    /// thePipe's two words are the caller's.
+    pub fn death(&mut self, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        self.set(1, z, host);
+        for b in self.blind {
+            if let Some(b) = b {
+                z.stop_sibling(host, b);
+            }
         }
     }
 

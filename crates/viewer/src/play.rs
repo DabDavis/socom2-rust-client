@@ -1012,7 +1012,7 @@ impl Play {
     /// SetDeathState and UpdateDeathCamState are its): not while first person stays up (no camera: yes).
     /// (lane loop) CZSealBody::OnDeath for the local player, its parts this side keeps: CEntity::OnDeath's m_isAlive
     /// cleared; m_iszooming cleared, SetCurZoomState(0) (which sets it again: the player), appCamera->SetZoom(1). Not
-    /// modelled (said): the kit's lens effects / NVG / binoculars, SeeFarther(false), SetLensFx(1), the heartbeats, the
+    /// modelled (said): the kit's lens effects / NVG / binoculars, SeeFarther(false), the heartbeats, the
     /// rumble, the weapon timer, the headset, the unit's DEATH message and the cry (CSealCtrl::OnDeath), RefreshTeamValves.
     pub fn on_death(&mut self) {
         self.player.body.alive = false;

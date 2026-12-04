@@ -4158,6 +4158,42 @@ impl Mission {
             let mut lf = std::mem::take(&mut f.lensfx);
             if !lf.loaded {
                 lf.load(&mut self.z, &mut host);
+                // (lane n38) online, OnMissionStart's CHUD::ReInit_Init: CameraZoom::Reset after LoadLensFx
+                if lf.net {
+                    lf.reset(&mut self.z, &mut host);
+                }
+            }
+            // lane pworld9: CameraZoom::Tick -- HandleNewZoom's lens block on the zoom ticks the caller handed over
+            // (`LensFx::zoom`); a weapon's zoom refuses the lens state (TRUE_COLOR_SCALE / SCALE_COLOR after). (lane n38)
+            // Taken BEFORE the scheduler: they are the last frame's CameraZoom::Tick, which ran after that frame's walk
+            // (CCoreState::Tick: zTaskScheduler.Tick, then CameraZoom::Tick), so an effect it sets runs in THIS walk.
+            // After the scheduler they ran a walk late (ckl1: Reset's re-set at frame 2, the record's frame 1).
+            for (c, st) in std::mem::take(&mut lf.zoom) {
+                if lf.refused.is_none()
+                    && let Err(e) = lf.zoom_tick(c, st, &mut self.z, &mut host)
+                {
+                    lf.refused = Some(e);
+                }
+            }
+            if let Some(e) = &lf.refused
+                && let Some(l) = host.lens.as_deref_mut()
+                && !l.dropped
+            {
+                l.dropped = true;
+                if let Some(fr) = host.free.as_deref_mut() {
+                    *fr.refused.entry(format!("the lens anims: {e}")).or_default() += 1;
+                }
+            }
+            // (lane n38) the player's OnDeath since the last walk: SetLensFx(1), ResetLensColors (the blindplayer anims
+            // stopped, the lens colours white with no alpha, the tints white at once)
+            if std::mem::take(&mut lf.died) {
+                lf.death(&mut self.z, &mut host);
+                host.effect.color0.m_0 = 0;
+                host.effect.out[0] = 0;
+                if let Some(l) = host.lens.as_deref_mut() {
+                    l.color = crate::mzfree::Lens::default().color;
+                    l.set_light_tints([1.0, 1.0, 1.0, 0.0], 0.0);
+                }
             }
             // the pause menu's HoldLensFx(2) / ReleaseLensFx(2) (CHUD::Tick after the zoom; the walk did not run between):
             // the hold as the film's but no first-person anim; both reset the colours, the hold thePipe's two words
@@ -4418,28 +4454,6 @@ impl Mission {
             self.z.sched_tick_window(&mut host, rec.dt, f32::NEG_INFINITY, LATE_PRIORITY);
         } else {
             self.z.sched_tick(&mut host, rec.dt);
-        }
-        // lane pworld9: CameraZoom::Tick after the scheduler -- HandleNewZoom's lens block on the zoom ticks the caller
-        // handed over (`LensFx::zoom`); a weapon's zoom refuses the lens state (TRUE_COLOR_SCALE / SCALE_COLOR after)
-        if let Some(f) = host.free.as_deref_mut() {
-            let mut lf = std::mem::take(&mut f.lensfx);
-            for (c, st) in std::mem::take(&mut lf.zoom) {
-                if lf.refused.is_none()
-                    && let Err(e) = lf.zoom_tick(c, st, &mut self.z, &mut host)
-                {
-                    lf.refused = Some(e);
-                }
-            }
-            if let Some(e) = &lf.refused
-                && let Some(l) = host.lens.as_deref_mut()
-                && !l.dropped
-            {
-                l.dropped = true;
-                if let Some(fr) = host.free.as_deref_mut() {
-                    *fr.refused.entry(format!("the lens anims: {e}")).or_default() += 1;
-                }
-            }
-            host.free.as_deref_mut().unwrap().lensfx = lf;
         }
         host.task_prio = None;
         // the game's acts after the walk's last task
