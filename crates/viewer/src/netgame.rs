@@ -44,6 +44,11 @@ pub fn valve(z: &ui::exec::Zanim, name: &[u8]) -> Option<u16> {
 pub fn set_valve(z: &mut ui::exec::Zanim, name: &[u8], value: i32) {
     let v = z.valve_create(name, 2);
     z.set_valve(v, value);
+    // (lane n37) the value is the game object's now: on a client RefreshTeamValves returns at once (`m_bNetwork &&
+    // !m_bSessionMaster`), so aiteam_00 / aiteam_08 are RemoteGameUpdateCallback's alone and the load's "turrets and
+    // vehicles not counted" mark (`mzfree::load_valves`) no longer applies -- left, every script test of aiteam_08 on
+    // the joiner refused (ckl1: 1,537 frame-anims)
+    z.unknown_valves.retain(|u| u.0 != v);
 }
 
 impl NetGame {
