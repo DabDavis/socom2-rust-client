@@ -1370,7 +1370,17 @@ impl Scene {
                             r.major = 5;
                             replay = Some(r);
                         }
+                        // (lane n40) ReCreate's constructor: CBlink::CBlink's first wait, 2 + 6 r, on the mission's stream (a
+                        // making's draw at the round's start, taken before the stream begins there) -- the player's
+                        if let Some(mz) = self.mz.as_mut().filter(|m| m.free.is_some()) {
+                            let r = mz.draw();
+                            p.player.blink = Some(sim::pose::Blink::new(2.0f32 + 6.0f32 * (4.656_613e-10f32 * r as f32)));
+                        }
                         self.lan_respawn_remote(frame);
+                        // (lane n40) OnMissionStart's CHUD::ReInit_Init (online): StopShake
+                        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut().filter(|m| m.free.is_some())) {
+                            cb.hud_reinit(mz);
+                        }
                         if let (Some(g), Some(mz)) = (self.net_game.as_mut(), self.mz.as_mut()) {
                             // a client's round stays over until its game object's major state leaves 4 (`client_take`)
                             if master {
@@ -1436,6 +1446,10 @@ impl Scene {
                 Ok(m) => {
                     l.died = None;
                     l.respawned = true;
+                    // (lane n40) its CBlink's first wait drawn (the remote's blink clock is not modelled: the draw alone)
+                    if let Some(mz) = self.mz.as_mut().filter(|m| m.free.is_some()) {
+                        let _ = mz.draw();
+                    }
                     its_team = self.collide.lan.as_ref().map(|s| s.its_team);
                     eprintln!("[n35] frame {frame}: the remote SEAL {} respawned at {:?}", l.idx, [m[12], m[13], m[14]]);
                     // (lane n36) its ReCreate's fresh m_targets

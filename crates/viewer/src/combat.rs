@@ -595,6 +595,12 @@ impl Combat {
         }
     }
 
+    /// (lane n40) Online, the next round's OnMissionStart re-inits the HUD: CHUD::ReInit_Init's StopShake first (its two
+    /// draws, after every SEAL's RemoteRespawn: ckl1's host 2121, after the two CBlink draws).
+    pub fn hud_reinit(&mut self, mz: &mut client::mzanim::Mission) {
+        self.shake.stop(&mut || mz.draw());
+    }
+
     /// (lane n37) CAppCamera::Tick's TickCameraWiggle (appCamera_tick, 12.0) while the shake echoes: its decay, and
     /// StopShake's two draws when it ends.
     pub fn camera_tick(&mut self, mz: &mut client::mzanim::Mission, dt: f32) {
