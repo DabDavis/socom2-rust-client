@@ -3383,8 +3383,6 @@ pub struct Mission {
     pub zp_b: BTreeMap<String, u64>,
     pub zp_pending: BTreeMap<String, u64>,
     pub jukebox: Option<crate::jukebox::Jukebox>,
-    /// (lane n40, lane-only) the jukebox's draws and state this frame, for N40_WALK_DUMP
-    pub n40_jb: Vec<String>,
     pub zstats: ZStats,
     /// Lane M11: the ripple anims the SEALs hold (`[ms] Hw`: the anim's pointer, its SEAL and name),
     /// those bound to a `#seal` stand-in, and each SEAL's ripple node matrix (the latest HandleWater).
@@ -3631,7 +3629,6 @@ impl Mission {
             zp_b: BTreeMap::new(),
             zp_pending: BTreeMap::new(),
             jukebox: None,
-            n40_jb: vec![],
             playlists: None,
             cues: vec![],
             sound: None,

@@ -4357,12 +4357,6 @@ impl crate::mzanim::Mission {
         if let Err(e) = j.tick(dt, &mut draw) {
             *f.refused.entry(format!("the jukebox's tick: {e}")).or_default() += 1;
         }
-        // (lane n40, lane-only)
-        let sq = j.sequence.map(|(l, i)| {
-            let q = &j.playlists[l][i];
-            format!("{} {}/{} {:?} [{}]", q.name, q.current, q.entries.len(), q.current_entry(), q.entries.iter().map(|e| format!("{}:{}", e.sound.as_deref().unwrap_or("-"), e.pause)).collect::<Vec<_>>().join(","))
-        });
-        self.n40_jb.push(format!("jb draws {} current {} mode {} queued {} seq {} inst {} {:?}", self.ps.rand.draws, j.current, j.mode, j.queued_mode, j.sequence.is_some(), j.instance.is_some(), sq));
     }
 
     /// (lane rand1) Particle::Tick, the scheduler's "ParticleTick" task (zparticle.cpp, priority 0.2: the frame's FIRST

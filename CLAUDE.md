@@ -545,6 +545,14 @@ that cannot fail will lie).
     action_reset rotations, door_slab and fan1 activity -- never modelled before this lane), and the lens effect LoadLensFx
     activated is stopped with its set, so it runs a walk later. A frame with no `[fe] C` lines in a record is a real state,
     not a gap: look for what stopped the sets. And a mission frame is `[sim] F`, not `[fe] F` (the lobby's frames).
+  - (lane n40) **A "stray" draw in a LAN round is some SEAL's own, by caller and by `w<id + 1>`**: name each with
+    `addr2line` before modelling (the joiner's 1242 was the REMOTE's Tick_0 blink -- its eyes on only once UpdateLODFlags
+    found it rendered within 8 m, by the corpse -- not the player's). **The death anim's callback runs DropItem on the parts
+    BEFORE Tick_0 poses that tick** (the drop's PartInSpace reads the last tick's pose: `KitDrops` carries the parts as
+    the callback found them). **Every body a round can meet takes AddDIPolys' PERSON**: the world's render trees carry no
+    material (a corpse hit as metal); a dead, non-remote body hit by the remote's round still draws its death pick. And
+    **ftsGetAltitudeApprox falls back to the world** (CWorld::GetAltitude) where no AI map reaches: a refusal there
+    looked like an anim ending early (OBJECT_MOTION done at once), not a refusal -- check `[pw] refused` first.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A

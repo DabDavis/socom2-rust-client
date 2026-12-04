@@ -5092,22 +5092,6 @@ fn main() {
                                 &rec[lo.min(rec.len())..(i + 3).min(rec.len())]
                             ));
                         }
-                        // (lane n40, lane-only) N40_WALK_DUMP=<file>: both sides' lines by frame
-                        if let Ok(path) = std::env::var("N40_WALK_DUMP") {
-                            use std::io::Write;
-                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                                for l in &ours {
-                                    let _ = writeln!(f, "{k} here {l}");
-                                }
-                                for l in &rec {
-                                    let _ = writeln!(f, "{k} rec {l}");
-                                }
-                                let _ = writeln!(f, "{k} state {:016x}", m.ps.rand.state);
-                                for l in std::mem::take(&mut m.n40_jb) {
-                                    let _ = writeln!(f, "{k} jb {l}");
-                                }
-                            }
-                        }
                     }
                     if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_ref())
                         && let Some(t) = ms.report(mz, k as usize + 1, false)
