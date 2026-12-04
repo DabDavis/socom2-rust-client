@@ -2632,6 +2632,9 @@ impl Player {
         // (lane snd7) PostCheckDIDown's m_onMaterial (this frame's Tick: the held ground as the last PostTick left it), and
         // m_posW as HandleSealStep reads it (the step moves the node; PostTick's UpdatePosW moves m_posW)
         self.steps.pos_w = self.pos;
+        // (lane n40) m_posW and m_quat as the Tick's callbacks read them (func_005A0040's drop: PrePostTick's step and
+        // PostTick's UpdatePosW move them later)
+        let (tick_pos, tick_quat) = (self.pos, self.quat.0);
         if self.alt.flags != 0 {
             self.steps.on_material = st.mats.of_poly((self.alt.flags >> 10) & 0xFF);
         }
@@ -2839,6 +2842,49 @@ impl Player {
         }
         let mask = set_mask(self.alt.region);
         out.down = Some((tail, mask));
+        // (lane n36) func_005A2680's kit drop, crossed in this tick's anims: func_005A0040 before UpdateAimParams (the
+        // weapon's node handed to its pickup -- GetNodePos answers false from here: ckl1's joiner, the aim frozen at 1212).
+        // (lane n40) In the Tick's SealAnim, so before PrePostTick's OrientParts and func_00548090's tilt: the parts as the
+        // Tick posed them (DropItem's PartInSpace)
+        if ps.parts.kit_drops.0 > 0
+            && let Some(k) = self.kit_drop.as_mut()
+        {
+            ps.parts.kit_drops.0 = 0;
+            // (lane n40) the place as the Tick found it, not this tick's step's (ckl1's joiner: the drop's ammunition box
+            // at the record's 1212 start, 533.648 1244.848, where the step's place gave 1212's end)
+            let (pos, quat) = (tick_pos, tick_quat);
+            let mut before = ps.parts.kit_drops.1.take().map(|b| *b);
+            let parts = &mut ps.parts;
+            let mut place = |n: &'static str| match before.as_mut() {
+                // (lane n40) placed from the parts as the callback found them; the part's node let go on the body's own too
+                Some(b) => {
+                    let r = crate::pickup::part_place(b, vu0, n, pos, quat);
+                    if let Some(i) = crate::pose::named(parts, n)
+                        && let Some(p) = parts.parts[i].as_mut()
+                        && r.as_ref().is_ok_and(|x| x.is_some())
+                    {
+                        p.node_t = None;
+                        p.node_r = None;
+                    }
+                    r
+                }
+                None => crate::pickup::part_place(parts, vu0, n, pos, quat),
+            };
+            let d = crate::pickup::Dying {
+                id: k.id,
+                team: k.team,
+                remote: false,
+                online: k.online,
+                spectator: k.spectator,
+                ghost: k.ghost,
+                respawns: k.respawns,
+                pos,
+                quat,
+                place: &mut place,
+            };
+            let r = crate::pickup::death_drop(&mut k.pickups, &mut s.kit, d);
+            k.done.push(r);
+        }
         // OrientParts, func_00548090's tilt
         let up = ps.parts.root_up().ok_or("the root's node")?;
         if !(s.stack.interp1 > 0.0) {
@@ -2858,30 +2904,6 @@ impl Player {
             quat: self.quat.0,
         };
         crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
-        // (lane n36) func_005A2680's kit drop, crossed in this tick's anims: func_005A0040 before UpdateAimParams (the
-        // weapon's node handed to its pickup -- GetNodePos answers false from here: ckl1's joiner, the aim frozen at 1212)
-        if ps.parts.kit_drops.0 > 0
-            && let Some(k) = self.kit_drop.as_mut()
-        {
-            ps.parts.kit_drops.0 = 0;
-            let (pos, quat) = (self.pos, self.quat.0);
-            let parts = &mut ps.parts;
-            let mut place = |n: &'static str| crate::pickup::part_place(parts, vu0, n, pos, quat);
-            let d = crate::pickup::Dying {
-                id: k.id,
-                team: k.team,
-                remote: false,
-                online: k.online,
-                spectator: k.spectator,
-                ghost: k.ghost,
-                respawns: k.respawns,
-                pos,
-                quat,
-                place: &mut place,
-            };
-            let r = crate::pickup::death_drop(&mut k.pickups, &mut s.kit, d);
-            k.done.push(r);
-        }
         // UpdateAimParams (after func_00548090): the kit's item's aim and fire points through the
         // posed gear part and the node's new rotation -- m_curr_firepos for the next frame
         if let Some(pt) = &st.points {

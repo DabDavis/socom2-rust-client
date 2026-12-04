@@ -64,9 +64,11 @@ pub struct Parts {
     pub kit_drops: KitDrops,
 }
 
-/// (lane ai29) A count equal to any other (`Parts::kit_drops`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct KitDrops(pub u32);
+/// (lane ai29) A count equal to any other (`Parts::kit_drops`). (lane n40) With the parts as the callback found them
+/// (func_005A0040 runs inside it: DropItem's PartInSpace reads the pose before Tick_0's -- ckl1's joiner 1212, the rifle
+/// 0.57 low and 0.54 short from the pose after it).
+#[derive(Clone, Debug, Default)]
+pub struct KitDrops(pub u32, pub Option<Box<Parts>>);
 
 impl PartialEq for KitDrops {
     fn eq(&self, _: &KitDrops) -> bool {
@@ -148,7 +150,12 @@ impl Parts {
             NoWeapon => self.slots[WEAPON] = None,
             Unknown => return Err("a blend's callback taken from the record (its function not traced)"),
             // (lane ai29) func_005A0040 is the owner's (crate::pickup::death_drop): counted here
-            DropKit => self.kit_drops.0 += 1,
+            DropKit => {
+                self.kit_drops.0 += 1;
+                let mut at = self.clone();
+                at.kit_drops = KitDrops::default();
+                self.kit_drops.1 = Some(Box::new(at));
+            }
             FindPoints(_) => {}
             Hang(item, h) => {
                 let i = self.item_part(item)?;

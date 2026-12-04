@@ -39,7 +39,7 @@ impl Bodies {
         let mut v = vec![];
         for b in &mut self.seals {
             if b.parts.kit_drops.0 > 0 {
-                b.parts.kit_drops.0 = 0;
+                b.parts.kit_drops = Default::default();
                 v.push(b.name.clone());
             }
         }

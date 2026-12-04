@@ -1068,18 +1068,9 @@ impl Combat {
             _ => return,
         };
         let secondary = kind == sim::pickup::PU_WEAPON && gamez::chars::fire_class(item as u8) == 2;
-        self.pickups.list.push(sim::pickup::Pickup { owner: (id as u32) >> 16, kind, id: id as u16, item, pos, quat, secondary, stash });
-        let mut mtx = gamez::chars::IDENTITY;
-        gamez::chars::quat_to_matrix(&quat, &mut mtx);
-        mtx[12] = pos[0];
-        mtx[13] = pos[1];
-        mtx[14] = pos[2];
-        // the instance's box: the weapon's model's (CZWeapon::GetModelName) or the ammunition box's
-        let bb = model_box((kind == sim::pickup::PU_WEAPON).then_some(item as u8));
-        let node = mz.game_node(format!("#pickup{:08x}", id as u32).as_bytes(), mtx, bb);
-        if !mz.queue_anim("drop_item", Some(vec![ui::exec::Arg::Node(3, node)])) {
-            eprintln!("[combat] a network pickup's drop_item not run: no such anim or no free walk");
-        }
+        let p = sim::pickup::Pickup { owner: (id as u32) >> 16, kind, id: id as u16, item, pos, quat, secondary, stash };
+        pickup_anim(&p, mz, model_box);
+        self.pickups.list.push(p);
         eprintln!("[combat] a network pickup made: id {:#x} kind {kind} item {item} at {pos:?}", id as u32);
     }
 
@@ -1265,4 +1256,22 @@ fn make_yxz_rot(ry: f32, rx: f32, rz: f32) -> [f32; 4] {
     let y = sycx * cz - cysx * sz;
     let z = -sysx * cz + cycx * sz;
     [x, y, z, w]
+}
+
+/// A pickup's node made (its model's box: the weapon's, CZWeapon::GetModelName, or the ammunition box's) and ZAnim's
+/// `drop_item` (`data_0044D508`) run on it, `ActivateArg(1, 3, node)` -- queued for the next walk. The network's pickups
+/// (CreateNetWeaponPickup, CreateNetAmmoPickup: lane n37) and (lane n40) the player's own death's drop (func_005A0040's
+/// DropAmmo(-1), then DropItem(primary / pistol, quiet false): ckl1's joiner sends them at 1212, drop_item's draws in
+/// the next walk, 1213). Not modelled: the instance's world node (its drawing, its polygons).
+pub fn pickup_anim(p: &sim::pickup::Pickup, mz: &mut client::mzanim::Mission, model_box: &dyn Fn(Option<u8>) -> Option<[f32; 6]>) {
+    let mut mtx = gamez::chars::IDENTITY;
+    gamez::chars::quat_to_matrix(&p.quat, &mut mtx);
+    mtx[12] = p.pos[0];
+    mtx[13] = p.pos[1];
+    mtx[14] = p.pos[2];
+    let bb = model_box((p.kind == sim::pickup::PU_WEAPON).then_some(p.item as u8));
+    let node = mz.game_node(format!("#pickup{:08x}", (p.owner << 16) | p.id as u32).as_bytes(), mtx, bb);
+    if !mz.queue_anim("drop_item", Some(vec![ui::exec::Arg::Node(3, node)])) {
+        eprintln!("[combat] a pickup's drop_item not run: no such anim or no free walk");
+    }
 }

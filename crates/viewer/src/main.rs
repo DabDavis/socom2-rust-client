@@ -2011,6 +2011,14 @@ impl Scene {
         {
             cb.pickups = k.pickups;
             for r in k.done {
+                // (lane n40) DropAmmo's and DropItem's drop_item on each pickup's node
+                if let (Ok(made), Some(mz)) = (&r, self.mz.as_mut().filter(|m| m.free.is_some())) {
+                    for m in made {
+                        if let sim::pickup::Made::Ammo { pickup } | sim::pickup::Made::Weapon { pickup, .. } = m {
+                            combat::pickup_anim(pickup, mz, &|i| pickup_box(&self.engine.assets, self.chars.as_ref().map(|c| &c.cast.weapons[..]), i));
+                        }
+                    }
+                }
                 match r {
                     Ok(made) => eprintln!("[combat] the player's kit dropped (in its tick): {made:?}"),
                     Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),
@@ -2022,7 +2030,7 @@ impl Scene {
         if p.player.ps.parts.kit_drops.0 > 0
             && let Some(cb) = self.combat.as_mut()
         {
-            p.player.ps.parts.kit_drops.0 = 0;
+            p.player.ps.parts.kit_drops = Default::default();
             let team = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().find(|s| s.player)).map_or(1, |s| s.team);
             // (lane n36) a LAN round: online, this console a player (no spectator), the network Hit's death a bullet's (no
             // ghost), the game's respawns the net game's (`mp_allow_respawn`, carried from the front end)
@@ -2049,6 +2057,14 @@ impl Scene {
                     sim::pickup::death_drop(&mut cb.pickups, &mut p.player.body.kit, s)
                 }
             };
+            // (lane n40) DropAmmo's and DropItem's drop_item on each pickup's node
+            if let (Ok(made), Some(mz)) = (&r, self.mz.as_mut().filter(|m| m.free.is_some())) {
+                for m in made {
+                    if let sim::pickup::Made::Ammo { pickup } | sim::pickup::Made::Weapon { pickup, .. } = m {
+                        combat::pickup_anim(pickup, mz, &|i| pickup_box(&self.engine.assets, self.chars.as_ref().map(|c| &c.cast.weapons[..]), i));
+                    }
+                }
+            }
             match r {
                 Ok(made) => eprintln!("[combat] the player's kit dropped: {made:?}"),
                 Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),
