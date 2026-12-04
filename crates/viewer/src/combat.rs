@@ -549,6 +549,12 @@ impl Combat {
                 }
                 echo = imp.echo;
                 let Some(i) = owners[imp.hit] else {
+                    // (lane n37) the node's extension: CZAnimEx::OnWeaponHit (a breakable's damage, its anim's copy run
+                    // through its damage sequence and activated) is not modelled
+                    if let Some(x) = mz.z.weapon_hit_on(&h.0) {
+                        let why = format!("CZAnimEx::OnWeaponHit on {} (anim {}): a breakable's damage not modelled", String::from_utf8_lossy(&h.0), x.anim);
+                        self.refuse(&why);
+                    }
                     eprintln!(
                         "[combat] round {}: the world's {} at {:?} -> {}",
                         self.rounds,

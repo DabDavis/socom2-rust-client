@@ -294,6 +294,20 @@ pub struct Anim {
     sibling: Option<usize>,
     invalid: bool,
     in_cleanup: bool,
+    /// (lane n37) `m_health->m_health_node_index` (CZAnim::Load: Anim_Health's first byte, the root's when the key is
+    /// there but short); None: no `m_health`.
+    health_node: Option<u8>,
+    /// (lane n37) `m_animEx` made: OnWeaponHitInit put an extension on a node (Copy arms a copy only then).
+    armed: bool,
+}
+
+/// (lane n37) A node's `CZAnimEx` (OnWeaponHitInit): a weapon hit on exactly this node reaches the anim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeaponHitEx {
+    pub anim: usize,
+    pub node: NodeId,
+    /// the node's name (`Host::node_name`), for the impact's walk, which names the node it met
+    pub name: Option<Vec<u8>>,
 }
 
 /// A `CZAnimSet`.
@@ -339,6 +353,8 @@ pub struct Zanim {
     pub trace: Option<Vec<String>>,
     /// The first thing refused.
     pub refused: Option<String>,
+    /// (lane n37) the nodes OnWeaponHitInit extended (`node->m_nodeEx`), in the order made
+    pub weapon_hit: Vec<WeaponHitEx>,
     /// The UI command being run's whole record (a parsed command's own fields: CompareValues').
     pub ui_rec: Vec<u8>,
     /// Lane M16: GetAvailable's passes over an anim not running whose particle source still goes
@@ -689,6 +705,8 @@ impl Zanim {
                     paused: p.get(2).copied().unwrap_or(0) != 0,
                     state: 1,
                     activation: (bits & 7) as u8,
+                    health_node: a.health.as_ref().map(|h| h.first().copied().unwrap_or(p.get(1).copied().unwrap_or(0))),
+                    armed: false,
                     auto_copy: bits >> 7 & 1 != 0,
                     create_instance: bits >> 9 & 1 != 0,
                     copy_instance: bits >> 10 & 1 != 0,
@@ -868,8 +886,34 @@ impl Zanim {
         if (st == 1 || st == 5) && self.anims[a].activation == 1 {
             self.activate(host, a, None);
         } else if (st == 1 || st == 5) && self.anims[a].activation == 3 {
-            self.refuse("OnWeaponHitInit".into());
+            self.on_weapon_hit_init(host, a);
         }
+    }
+
+    /// (lane n37) `CZAnim::OnWeaponHitInit`: an extension on the health's node (else the root) unless that node has one
+    /// already -- a weapon hit on exactly that node then reaches the anim (`CZAnimEx::OnWeaponHit`, the caller's to
+    /// refuse: not modelled). Its health, armour and shield are not kept (nothing reads them before a hit).
+    fn on_weapon_hit_init(&mut self, host: &mut dyn Host, a: usize) {
+        let mut node = None;
+        if let Some(i) = self.anims[a].health_node {
+            node = self.get_node(host, a, i as usize, false);
+        }
+        if node.is_none() {
+            node = self.root_node(host, a, false);
+        }
+        let Some(n) = node else { return };
+        if self.weapon_hit.iter().any(|x| x.node == n) {
+            return;
+        }
+        let name = host.node_name(n);
+        self.weapon_hit.push(WeaponHitEx { anim: a, node: n, name });
+        self.anims[a].armed = true;
+    }
+
+    /// (lane n37) The extension a weapon hit on the node named `name` would reach (exact node in the game; by name here:
+    /// the impact names its node), if any.
+    pub fn weapon_hit_on(&self, name: &[u8]) -> Option<&WeaponHitEx> {
+        self.weapon_hit.iter().find(|x| x.name.as_deref() == Some(name))
     }
 
     /// `CZAnim::Refresh(false)` from the game's code (lane pworld8: CZHudMissionCams::PlayCamera's).
@@ -1145,8 +1189,13 @@ impl Zanim {
         let id = self.anims.len() - 1;
         let si = self.anims[id].set;
         let _ = si;
+        self.anims[id].armed = false;
         self.set_state(host, id, 1);
         self.create_instance_node(host, id);
+        // the health copied (made full: not kept here), then OnWeaponHitInit when the source made an extension
+        if self.anims[x].armed {
+            self.on_weapon_hit_init(host, id);
+        }
         id
     }
 

@@ -166,6 +166,8 @@ pub struct Anim {
     /// `Node_Ref_List`: each `_zanim_node_ref`'s bit word (its node pointer, the second word, is
     /// cleared at load).
     pub node_refs: Vec<u32>,
+    /// (lane n37) `Anim_Health`'s bytes (`CZAnimHealth`, 0x18: the health node's index first), when the anim has the key.
+    pub health: Option<Vec<u8>>,
 }
 
 /// A `CZAnimSet`: its names and anims.
@@ -341,12 +343,14 @@ pub fn load(files: &mut Files, path: &str) -> Option<Vec<Set>> {
                 } else {
                     vec![]
                 };
+                let health = fetch(&z, a, b"Anim_Health").map(<[u8]>::to_vec);
                 anims.push(Anim {
                     params,
                     name_index,
                     seq_data,
                     seqs,
                     node_refs,
+                    health,
                 });
             }
         }
