@@ -150,6 +150,13 @@ pub(crate) struct Live {
     pub idx: u16,
     pub pid: u32,
     pub off: Vec<f32>,
+    /// (lane n37) respawned in the pause between rounds (`lan_respawn_remote`, after the frame's tick): the next frame's
+    /// start has no record line -- the S line before it is the pause's start, the dead body -- so that frame is not
+    /// measured (`off_skipped` names it). Measured, it read as the respawn's jump (ckl1: joiner 2120 665.5, host 2121 8.75).
+    pub respawned: bool,
+    /// the frame each `off` was measured at
+    pub off_at: Vec<usize>,
+    pub off_skipped: Vec<usize>,
     /// (lane n33) the frame its health bytes killed it (SetHealth's OnDeath: RefreshTeamValves counts it no more)
     pub died: Option<usize>,
 }

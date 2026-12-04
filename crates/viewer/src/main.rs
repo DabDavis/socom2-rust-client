@@ -1407,6 +1407,7 @@ impl Scene {
             match res {
                 Ok(m) => {
                     l.died = None;
+                    l.respawned = true;
                     its_team = self.collide.lan.as_ref().map(|s| s.its_team);
                     eprintln!("[n35] frame {frame}: the remote SEAL {} respawned at {:?}", l.idx, [m[12], m[13], m[14]]);
                     // (lane n36) its ReCreate's fresh m_targets
@@ -4308,7 +4309,7 @@ fn main() {
                     let (objs, gone) = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx, &callers);
                     eprintln!("[n25] the remote SEAL {idx}'s object on {} of {} frames of the record", objs.iter().filter(|o| o.is_some()).count(), objs.len());
                     let pid = std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-                    s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, gone, vlan: None, idx, pid, off: vec![], died: None });
+                    s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, gone, vlan: None, idx, pid, off: vec![], respawned: false, off_at: vec![], off_skipped: vec![], died: None });
                 }
                 match r {
                     Ok((my_team, its_team)) => {
@@ -4834,8 +4835,13 @@ fn main() {
                     }
                     let rec_remote = k.checked_sub(1).and_then(|j| r.frames[j as usize].remote).or(r.frames[k as usize].remote);
                     let body_now = s.lanr.as_ref().and_then(|l| l.body.now());
-                    if let (Some((np, ..)), Some((rp, ..)), Some(l)) = (body_now, rec_remote, s.lanr.as_mut()) {
+                    if let Some(l) = s.lanr.as_mut()
+                        && std::mem::take(&mut l.respawned)
+                    {
+                        l.off_skipped.push(k as usize);
+                    } else if let (Some((np, ..)), Some((rp, ..)), Some(l)) = (body_now, rec_remote, s.lanr.as_mut()) {
                         l.off.push(((np[0] - rp[0]).powi(2) + (np[2] - rp[2]).powi(2)).sqrt());
+                        l.off_at.push(k as usize);
                     }
                     let remote_now = body_now.or(rec_remote);
                     // (lane n24) the same SEAL for the target lists and the player's sightings (`CollideState::lan`)
@@ -5137,7 +5143,9 @@ fn main() {
                 let (lan_off, lan_body) = (&mut l.off, &l.body);
                 // (lane n28) the first frame its place parts from the record's (over 0.01)
                 if let Some(k) = lan_off.iter().position(|&d| d > 0.01) {
-                    eprintln!("[n28] the remote SEAL's place first parts from the record's S line at frame {} ({:.3})", k + 1, lan_off[k]);
+                    eprintln!("[n28] the remote SEAL's place first parts from the record's S line at frame {} ({:.3})", l.off_at[k], lan_off[k]);
+                } else {
+                    eprintln!("[n28] the remote SEAL's place never parts from the record's S line (over 0.01; frames not measured, a respawn's: {:?})", l.off_skipped);
                 }
                 lan_off.sort_by(|a, b| a.total_cmp(b));
                 let n = lan_off.len();
