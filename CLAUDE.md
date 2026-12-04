@@ -553,6 +553,12 @@ that cannot fail will lie).
     material (a corpse hit as metal); a dead, non-remote body hit by the remote's round still draws its death pick. And
     **ftsGetAltitudeApprox falls back to the world** (CWorld::GetAltitude) where no AI map reaches: a refusal there
     looked like an anim ending early (OBJECT_MOTION done at once), not a refusal -- check `[pw] refused` first.
+  - (lane n41) **The record path is a second consumer of every network input**: a record replayed alone (`--pad-rec`
+    with PADREC_REMOTE, no `--vlan`) gets only what `lanremote::record_objects` pulls from the record's `[net]` lines.
+    Inputs fed only by the live harness's sinks (the game object, the Hits) were silently missing there: the client's
+    aiteam_08 stayed the load's unknown (1,537 refused frame-anims on ckl1's joiner) and its player was never hit. A new
+    sink in `vlan_join` needs its record-path twin, numbered the same way (an update before `[sim] F k` is frame k's).
+    The host's record path cannot show this (the master receives neither): run BOTH sides' record paths, not only rr.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
