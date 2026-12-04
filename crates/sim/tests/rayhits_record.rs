@@ -2,7 +2,11 @@
 //! every region, character hits off, the viewer's node ignored) put to the loaded world's delayed batch
 //! (`sim::collide::Collide::batch`), its hits held to the line's (point bit for bit, node, material byte), then
 //! func_0060B120's line left (`sim::vis::line_left` over OUR hits) held to the line's `b`. SOCOM_RAYHITS_RECS
-//! (default ~/.cache/socom-sense/sn3-meet6A, sn2-meet6E). The SEALs' bodies are not in the walk (SetCharacterHits
+//! (default ~/.cache/socom-sense/sn3-meet6A). (Lane n37) The batch is the record's own: the `[di] B` run holding the V
+//! ray (PLAT_DI_TRACE), every set in it -- probes, other rays -- asked together, since a cell prop is met once per cell
+//! ANY set marked; a record without `[di]` lines falls back to the pool's rays (`[sn] P a`) or the frame's V rays.
+//! sn2-meet6E (no `[di]`, no pool lines) is no longer a default: its frame 1769 ray needs the batch it cannot give
+//! (7,295/7,296 there; sn3-meet6A is the same run re-made with both traces). The SEALs' bodies are not in the walk (SetCharacterHits
 //! (false): no record's V hit names a SEAL's node). Negative control: the ray asked with characters' bit on is
 //! vacuous here (no bodies in the grid); instead the ray's tip moved 1 unit up -- its hits then differ.
 mod common;
@@ -12,7 +16,7 @@ use sim::{collide, vis};
 fn rayhits_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_RAYHITS_RECS")
-        .unwrap_or_else(|_| format!("{home}/.cache/socom-sense/sn3-meet6A:{home}/.cache/socom-sense/sn2-meet6E"));
+        .unwrap_or_else(|_| format!("{home}/.cache/socom-sense/sn3-meet6A"));
     common::require_records("rayhits_record", &recs);
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
@@ -108,6 +112,69 @@ fn rayhits_records() {
             }
         }
         println!("{dir}: rays from the pool's pre-tick lines {}", pooled.len());
+        // (lane n37) the record's own batches (`[di] B`, PLAT_DI_TRACE: a frame's consecutive B lines are one
+        // GetIntersectBatch) asked whole: the pool's rays share the walk with the probes, the down rays and the other
+        // systems' sets, and a cell prop is met once per cell ANY set marked (sn3-meet6A's 1769: oaktree_near three
+        // times in the record's batch, once in the pool's alone). Each V ray's hits are its set's in the batch holding it.
+        let mut recorded: std::collections::HashMap<(usize, [u32; 3], [u32; 3]), Vec<vis::Hit>> = Default::default();
+        let pool_batch = batch.clone();
+        if log.contains("[di] B ") {
+            let want: std::collections::HashSet<(usize, [u32; 3], [u32; 3])> =
+                calls.iter().filter_map(|c| c.ray.as_ref().map(|r| (c.frame, r.0.map(f32::to_bits), r.1.map(f32::to_bits)))).collect();
+            let (mut frame, mut group): (usize, Vec<collide::Set>) = (0, vec![]);
+            let mut run = |frame: usize, group: &mut Vec<collide::Set>, col: &mut collide::Collide, vu0: &mut sim::body::Vu0| {
+                if group.iter().any(|s| want.contains(&(frame, s.tail.map(f32::to_bits), s.tip.map(f32::to_bits)))) {
+                    for s in group.iter_mut() {
+                        s.ignore = None;
+                    }
+                    let ign = vec![std::ptr::null(); group.len()];
+                    col.batch(vu0, group, &ign);
+                    for s in group.iter() {
+                        let k = (frame, s.tail.map(f32::to_bits), s.tip.map(f32::to_bits));
+                        if want.contains(&k) {
+                            let h = s.hits.iter().map(|h| vis::Hit { pos: h.pos, material: h.material() as i32, node: String::from_utf8_lossy(&h.node).into_owned(), seal: 0, under: false }).collect();
+                            recorded.insert(k, h);
+                        }
+                    }
+                }
+                group.clear();
+            };
+            for l in log.lines() {
+                if let Some(r) = l.strip_prefix("[sim] F ") {
+                    run(frame, &mut group, &mut col, &mut vu0);
+                    frame = r.split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(frame);
+                    continue;
+                }
+                // a batch is a run of ADJACENT B lines: any other line ends it (1536 and 1769 have the delayed batch the
+                // pool's rays ride in and the down rays' batch ~100 lines apart; read as one, 1536's met the oak 5 times)
+                match l.strip_prefix("[di] ").and_then(|_| collide::parse_di(l, false)) {
+                    Some(d) if d.kind == b'B' => group.push(d.set),
+                    _ => run(frame, &mut group, &mut col, &mut vu0),
+                }
+            }
+            run(frame, &mut group, &mut col, &mut vu0);
+            for (k, c) in calls.iter().enumerate() {
+                if let Some((tail, tip, _)) = &c.ray
+                    && let Some(h) = recorded.get(&(c.frame, tail.map(f32::to_bits), tip.map(f32::to_bits)))
+                {
+                    batch[k] = Some(h.clone());
+                }
+            }
+        }
+        // control: the pool's batch alone (lane sense3's reading) -- sn3-meet6A's 1769 then meets the oak once
+        let pool_ok = calls
+            .iter()
+            .zip(&pool_batch)
+            .filter(|(c, h)| {
+                let (Some((_, _, want)), Some(h)) = (&c.ray, h) else { return false };
+                let k = |h: &vis::Hit| (h.pos.map(f32::to_bits), h.material, h.node.clone());
+                let (mut a, mut b): (Vec<_>, Vec<_>) = (h.iter().map(k).collect(), want.iter().map(k).collect());
+                a.sort();
+                b.sort();
+                a == b
+            })
+            .count();
+        println!("{dir}: V rays asked in the record's own batch {}; control: the pool's batch alone agrees on {pool_ok}", recorded.len());
         let mut alone = 0;
         let key = |h: &vis::Hit| (h.pos.map(f32::to_bits), h.material, h.node.clone());
         for (ci, c) in calls.iter().enumerate() {

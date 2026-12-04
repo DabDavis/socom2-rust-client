@@ -9,6 +9,8 @@ use sim::{body, collide};
 
 struct Q {
     frame: usize,
+    /// the log line's number: a batch is a run of ADJACENT B lines (lane n37)
+    line: usize,
     cam: bool,
     kind: u8,
     set: collide::Set,
@@ -19,7 +21,7 @@ fn parse(log: &str) -> Vec<Q> {
     let old = std::env::var("DI_FMT").as_deref() == Ok("old");
     let mut out = vec![];
     let mut frame = 0;
-    for l in log.lines() {
+    for (line, l) in log.lines().enumerate() {
         if let Some(r) = l.strip_prefix("[sim] F ") {
             frame = r.split(' ').next().unwrap().parse().unwrap();
             continue;
@@ -28,7 +30,7 @@ fn parse(log: &str) -> Vec<Q> {
             continue;
         }
         let d = collide::parse_di(l, old).unwrap_or_else(|| panic!("bad line {l}"));
-        out.push(Q { frame, cam: d.cam == Some(true), kind: d.kind, set: d.set, want: d.hits });
+        out.push(Q { frame, line, cam: d.cam == Some(true), kind: d.kind, set: d.set, want: d.hits });
     }
     out
 }
@@ -109,10 +111,12 @@ fn collision_records() {
         let mut by_kind = std::collections::BTreeMap::<u8, (usize, usize)>::new();
         let mut i = 0;
         while i < qs.len() {
-            // a batch: the frame's consecutive B lines
+            // a batch: a run of adjacent B lines (lane n37: any other line between ends it -- sn3-meet6A's frame 1536
+            // has the pool's delayed batch and the down rays' a hundred lines apart; read as one, the first's sets met
+            // oaktree_near once more, a cell the second marked)
             let mut j = i + 1;
             if qs[i].kind == b'B' {
-                while j < qs.len() && qs[j].kind == b'B' && qs[j].frame == qs[i].frame {
+                while j < qs.len() && qs[j].kind == b'B' && qs[j].line == qs[j - 1].line + 1 {
                     j += 1;
                 }
             }
