@@ -920,6 +920,8 @@ impl Scene {
                 if let Some(f) = mz.free.as_mut() {
                     f.lensfx.died = true;
                 }
+                // (lane n40) OnDeath's CSnd::OnListenerDeath: the jukebox's FadeOut
+                mz.listener_death();
                 // (lane n36) OnDeath's local arm: m_netlife NETLIFE_DOWN; the network's kill (func_00547AA0 ->
                 // HandleKiller) counts the victim's Death on its own console (StatCounts: the player)
                 p.net_life.life = 2;
@@ -1855,6 +1857,7 @@ impl Scene {
             if let Some(f) = mz.free.as_mut() {
                 f.lensfx.died = true;
             }
+            mz.listener_death();
         }
         self.collide.counts.probe_chars += probe_n;
         self.collide.player_check = last_check;
@@ -5053,6 +5056,22 @@ fn main() {
                                 &ours[lo.min(ours.len())..(i + 3).min(ours.len())],
                                 &rec[lo.min(rec.len())..(i + 3).min(rec.len())]
                             ));
+                        }
+                        // (lane n40, lane-only) N40_WALK_DUMP=<file>: both sides' lines by frame
+                        if let Ok(path) = std::env::var("N40_WALK_DUMP") {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                for l in &ours {
+                                    let _ = writeln!(f, "{k} here {l}");
+                                }
+                                for l in &rec {
+                                    let _ = writeln!(f, "{k} rec {l}");
+                                }
+                                let _ = writeln!(f, "{k} state {:016x}", m.ps.rand.state);
+                                for l in std::mem::take(&mut m.n40_jb) {
+                                    let _ = writeln!(f, "{k} jb {l}");
+                                }
+                            }
                         }
                     }
                     if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_ref())

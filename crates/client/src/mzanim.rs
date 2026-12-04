@@ -3360,6 +3360,8 @@ pub struct Mission {
     pub zp_b: BTreeMap<String, u64>,
     pub zp_pending: BTreeMap<String, u64>,
     pub jukebox: Option<crate::jukebox::Jukebox>,
+    /// (lane n40, lane-only) the jukebox's draws and state this frame, for N40_WALK_DUMP
+    pub n40_jb: Vec<String>,
     pub zstats: ZStats,
     /// Lane M11: the ripple anims the SEALs hold (`[ms] Hw`: the anim's pointer, its SEAL and name),
     /// those bound to a `#seal` stand-in, and each SEAL's ripple node matrix (the latest HandleWater).
@@ -3606,6 +3608,7 @@ impl Mission {
             zp_b: BTreeMap::new(),
             zp_pending: BTreeMap::new(),
             jukebox: None,
+            n40_jb: vec![],
             playlists: None,
             cues: vec![],
             sound: None,
@@ -4199,6 +4202,7 @@ impl Mission {
             // sets' starts; CameraZoom::Tick after it finds no effect activated and sets it: it runs in the next walk.
             // Not modelled: CNodeAction::Reset, the death camera, the mission fade, the sounds and the HUD's re-init.
             if host.free.as_deref_mut().is_some_and(|f| std::mem::take(&mut f.round_restart)) {
+                f_jb(&mut host, true);
                 host.ps.fill_pool(2000);
                 let sets: Vec<usize> = [&b"common"[..], b"mission"].iter().filter_map(|n| self.z.set_index(n, false)).collect();
                 for &si in &sets {
@@ -4254,6 +4258,7 @@ impl Mission {
             // its life (func_00326FB0). The rest of it (the sounds, the projectiles, the pickups, OnMissionEnd, the
             // camera's zoom) is the caller's or not modelled.
             if host.free.as_deref_mut().is_some_and(|f| std::mem::take(&mut f.round_over)) {
+                f_jb(&mut host, false);
                 for n in [&b"common"[..], b"mission"] {
                     if let Some(si) = self.z.set_index(n, false) {
                         self.z.stop_set(&mut host, si);
@@ -4650,6 +4655,15 @@ impl PStats {
         if self.first.len() < 30 {
             self.first.push(s);
         }
+    }
+}
+
+/// (lane n40) the jukebox at the round's end (_OnMissionComplete's CSndJukebox::Stop, before the scripts) or the next
+/// round's start (OnMissionStart's Start): taken by `jukebox_free_tick` before the walk's cues -- its Tick then finds the
+/// stopped sequence done and plays at random (ckl1: the joiner's 2120, the host's 2121).
+fn f_jb(host: &mut MHost, start: bool) {
+    if let Some(f) = host.free.as_deref_mut() {
+        f.jb_round.push(start);
     }
 }
 

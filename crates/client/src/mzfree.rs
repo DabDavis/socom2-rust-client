@@ -412,6 +412,8 @@ pub struct Free {
     /// (lane n39) The next round started between this walk and the last (CMPExitState::Tick's OnMissionStart, then its
     /// UnInit at the pop): the caller's.
     pub round_restart: bool,
+    /// (lane n40) the jukebox's Stop (false) and Start (true) since its last tick, in order (`jukebox_free_tick`)
+    pub jb_round: Vec<bool>,
     /// refusals by kind (the anim holds there)
     pub refused: BTreeMap<String, usize>,
     /// the game's activations queued for the next walk: the anim and its arguments
@@ -4308,6 +4310,19 @@ impl crate::mzanim::Mission {
         }
     }
 
+    /// (lane n40) `CSnd::OnListenerDeath` (OVL1 0x341A30, the player's OnDeath -- its local arm, after ResetLensColors):
+    /// CSndJukebox::FadeOut -- a sequence on a pause entry has its timer run out, so the next Tick ends it and plays at
+    /// random (ckl1's joiner 1157: PlayRandom's draw the frame its player died) --, then StopAllSounds(3) (the port's
+    /// voices are answered silent before every Tick: nothing more to stop here).
+    pub fn listener_death(&mut self) {
+        if self.free.is_none() {
+            return;
+        }
+        if let Some(j) = self.jukebox.as_mut() {
+            j.fade_out();
+        }
+    }
+
     /// (lane ai2) CSnd::PostTick's CSndJukebox::Tick (the scheduler's "sound_post_tick", 11.0: after the AIs, the walk and
     /// the entities, before RenderWorld and the overlay's noise) on a run without a record's `[ms] Jb` lines: the jukebox
     /// as CMission::Open's and OnMissionStart's Start leave it (playing, intensity 0, nothing current or queued), the
@@ -4323,6 +4338,13 @@ impl crate::mzanim::Mission {
             self.jukebox = Some(j);
         }
         let j = self.jukebox.as_mut().unwrap();
+        for start in std::mem::take(&mut f.jb_round) {
+            if start {
+                j.start();
+            } else {
+                j.stop();
+            }
+        }
         let rand = &mut self.ps.rand;
         let mut draws = 0u32;
         let mut draw = || Some(rand.next());
@@ -4335,6 +4357,12 @@ impl crate::mzanim::Mission {
         if let Err(e) = j.tick(dt, &mut draw) {
             *f.refused.entry(format!("the jukebox's tick: {e}")).or_default() += 1;
         }
+        // (lane n40, lane-only)
+        let sq = j.sequence.map(|(l, i)| {
+            let q = &j.playlists[l][i];
+            format!("{} {}/{} {:?} [{}]", q.name, q.current, q.entries.len(), q.current_entry(), q.entries.iter().map(|e| format!("{}:{}", e.sound.as_deref().unwrap_or("-"), e.pause)).collect::<Vec<_>>().join(","))
+        });
+        self.n40_jb.push(format!("jb draws {} current {} mode {} queued {} seq {} inst {} {:?}", self.ps.rand.draws, j.current, j.mode, j.queued_mode, j.sequence.is_some(), j.instance.is_some(), sq));
     }
 
     /// (lane rand1) Particle::Tick, the scheduler's "ParticleTick" task (zparticle.cpp, priority 0.2: the frame's FIRST

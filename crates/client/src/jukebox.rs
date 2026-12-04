@@ -303,6 +303,26 @@ impl Jukebox {
         self.queued_mode = -1;
     }
 
+    /// (lane n40) `Stop()` (OVL1 0x348860, an automatched draft; _OnMissionComplete's): stopped, the sequence's Stop
+    /// (its entry's voice let go, the sequence done -- `m_sequence` itself is KEPT: the next Tick after a Start finds
+    /// it done and plays at random), the instance stopped and released, the queue emptied.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        if let Some(s) = self.seq() {
+            s.stop();
+        }
+        if self.instance.take().is_some() {
+            self.events.push(JbEvent::Stop(None));
+        }
+        self.clear_queue();
+    }
+
+    /// (lane n40) `Start()` (CMission::Open's and OnMissionStart's): running again, the queue emptied.
+    pub fn start(&mut self) {
+        self.stopped = false;
+        self.clear_queue();
+    }
+
     /// `Play(mode, sound)`: `sound` the cue's sound by name (None: Play's null, PlayQueued's own).
     pub fn play(&mut self, m: i8, sound: Option<String>, draws: &mut u32, draw: Draw) -> Result<(), String> {
         if self.current < m {
