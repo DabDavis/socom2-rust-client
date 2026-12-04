@@ -127,6 +127,8 @@ pub struct Combat {
     /// (lane n37) the app camera's shake (`sim::shake`): begun by the player's fire, ticked at the camera's place
     /// ([`Combat::camera_tick`])
     pub shake: sim::shake::Shake,
+    /// (lane n37) theNetwork's m_bNetwork as the marks read it (func_005ACA10): set once a LAN round is seen
+    online: bool,
     scale: f32,
     last_shots: u32,
     key: u64,
@@ -281,6 +283,7 @@ impl Combat {
             // (StopShake ran before the mission's first frame -- CAppCamera's constructor, CHUD's ReInit: its angles are
             // the screen offsets', not modelled)
             shake: sim::shake::Shake::stopped([90.0, 0.0]),
+            online: false,
             flyouts: vec![],
             flyouts_made: 0,
             tracer_models: (false, false),
@@ -896,7 +899,9 @@ impl Combat {
                         Some(i) => self.victims[i].as_ref().is_some_and(|(v, _)| !v.health.alive),
                         None => false,
                     };
-                    let online = mz.free.as_ref().is_some_and(|f| f.lan_remote.is_some() || f.lan_client);
+                    // theNetwork's m_bNetwork: a LAN round's for good (the remote's death clears `lan_remote`, not the network)
+                    self.online |= self.remote.is_some() || mz.free.as_ref().is_some_and(|f| f.lan_remote.is_some() || f.lan_client);
+                    let online = self.online;
                     self.add_new_mark(item, rh.material, person, imp.echo, last_person, rh.pos, online && dead, p.setup.mats.list.len(), mz);
                     // the weapon's hit anim for the material (GetHitAnim: `<HitAnimName>_<GetWeaponAnimMaterialEx's name>`),
                     // ActivateArg(1, 5 the hit, 7 its normal, 6 the round's velocity, 3 the node): queued for the next walk
@@ -983,6 +988,49 @@ impl Combat {
     /// RemoteWeaponDamageVictim -- the damage at the part, UpdateHealth's flinch or death, the killer and the weapon kept
     /// (`net_killer`, UpdateLocalSeal's `m_76` / `m_89`); a hit on another SEAL (RemoteWeaponDamageNonVictim: the hit's
     /// effects only) is not drawn. HitPacketHandler's guard (the abort valve, major state 3) is the caller's.
+    /// (lane n37) Another console's pickup made here (WeaponPUPacketHandler -> CreateNetWeaponPickup, AmmoPUPacketHandler
+    /// -> CreateNetAmmoPickup, seal_env.cpp): with the pickups open, the weapon's model at the point turned by the packed
+    /// angles (MakeYXZRot of each 10 bits, 0.0061419215 a step from -pi), or the ammunition box (`fiftycal_box`) unturned,
+    /// a network pickup of the message's id (kind 8 / 9), and ZAnim's `drop_item` (`data_0044D508`) run on its node,
+    /// `ActivateArg(1, 3, node)` -- queued for the frame's walk (the update runs before the scripts: ckl1's host 1217,
+    /// 1219). Not modelled: the dying SEAL's kit losing the dropped items (CreateNetAmmoPickup's RemoveItemAndAmmo /
+    /// RemoveAmmo), the instance's world node (its drawing, its polygons -- the motion's ground is the world's), the stash's
+    /// item / ammunition unpacking (kept as the packet's words), and CreateNetWeaponPickup's IsPlayer test (the sender's
+    /// SEAL is never this console's player).
+    pub fn net_pickup(&mut self, m: &net::app::Msg, mz: &mut client::mzanim::Mission, model_box: &dyn Fn(Option<u8>) -> Option<[f32; 6]>) {
+        if !self.pickups.open {
+            return;
+        }
+        let f = |x: i32| f32::from_bits(x as u32);
+        let (id, kind, item, pos, quat, stash) = match m {
+            net::app::Msg::WepPu(p) => {
+                let a = p.m_4 as u32;
+                let ang = |sh: u32| 0.0061419215f32 * ((a >> sh) & 0x3ff) as f32 - std::f32::consts::PI;
+                (p.m_0, sim::pickup::PU_WEAPON, p.m_14 as i32, [f(p.m_8), f(p.m_c), f(p.m_10)], make_yxz_rot(ang(10), ang(20), ang(0)), vec![])
+            }
+            net::app::Msg::WepAmmoPu(p) => {
+                let n = (p.m_30 as usize).min(8);
+                let stash = (0..n).map(|i| (p.m_4[i] as i32, p.m_14[i] as i32)).collect();
+                (p.m_0, sim::pickup::PU_AMMO, -1, [f(p.m_24), f(p.m_28), f(p.m_2c)], make_yxz_rot(0.0, 0.0, 0.0), stash)
+            }
+            _ => return,
+        };
+        let secondary = kind == sim::pickup::PU_WEAPON && gamez::chars::fire_class(item as u8) == 2;
+        self.pickups.list.push(sim::pickup::Pickup { owner: (id as u32) >> 16, kind, id: id as u16, item, pos, quat, secondary, stash });
+        let mut mtx = gamez::chars::IDENTITY;
+        gamez::chars::quat_to_matrix(&quat, &mut mtx);
+        mtx[12] = pos[0];
+        mtx[13] = pos[1];
+        mtx[14] = pos[2];
+        // the instance's box: the weapon's model's (CZWeapon::GetModelName) or the ammunition box's
+        let bb = model_box((kind == sim::pickup::PU_WEAPON).then_some(item as u8));
+        let node = mz.game_node(format!("#pickup{:08x}", id as u32).as_bytes(), mtx, bb);
+        if !mz.queue_anim("drop_item", Some(vec![ui::exec::Arg::Node(3, node)])) {
+            eprintln!("[combat] a network pickup's drop_item not run: no such anim or no free walk");
+        }
+        eprintln!("[combat] a network pickup made: id {:#x} kind {kind} item {item} at {pos:?}", id as u32);
+    }
+
     pub fn net_hit(&mut self, hit: &net::app::Hit, me: u16, mz: &mut client::mzanim::Mission) {
         if hit.victim != me {
             return self.refuse("a Hit on a SEAL not this console's (RemoteWeaponDamageNonVictim's effects)");
@@ -1149,4 +1197,20 @@ fn flyout_matrix(rot: &[[f32; 3]; 3], pos: [f32; 3]) -> [f32; 16] {
     m[14] = pos[2];
     m[15] = 1.0;
     m
+}
+
+/// `CQuat::MakeYXZRot(ry, rx, rz)` (zmath_main.cpp), the quaternion as [x, y, z, w].
+fn make_yxz_rot(ry: f32, rx: f32, rz: f32) -> [f32; 4] {
+    let h = 0.5f32 * ry;
+    let (sy, cy) = (h.sin(), h.cos());
+    let h = 0.5f32 * rx;
+    let (sx, cx) = (h.sin(), h.cos());
+    let (cysx, cycx, sycx, sysx) = (cy * sx, cy * cx, sy * cx, sy * sx);
+    let h = 0.5f32 * rz;
+    let (sz, cz) = (h.sin(), h.cos());
+    let w = cycx * cz + sysx * sz;
+    let x = cysx * cz + sycx * sz;
+    let y = sycx * cz - cysx * sz;
+    let z = -sysx * cz + cycx * sz;
+    [x, y, z, w]
 }

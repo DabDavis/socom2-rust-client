@@ -26,6 +26,8 @@ pub(crate) struct RecObj {
     pub pose: Option<std::collections::BTreeMap<i32, PartBits>>,
     /// (lane n27) the camera SEAL's UpdateLODFlags on it this frame as the record's `[sn] D` line has it (the flags after)
     pub lod: Option<u8>,
+    /// (lane n37) the pickups the frame's update took (`Wep PU`, `Wep Ammo PU`), in order
+    pub pickups: Vec<net::app::Msg>,
 }
 
 /// (lane n27) A part as a pose line prints it.
@@ -68,7 +70,7 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
     feed.leaves = leaves;
     let mut gone = None;
     let mut out: Vec<Option<RecObj>> = vec![];
-    let (mut fields, mut blends) = (vec![], vec![]);
+    let (mut fields, mut blends, mut pickups) = (vec![], vec![], vec![]);
     let (mut draws, mut state) = (vec![], None::<u64>);
     let who = format!("w{}", index as u32 + 1);
     let pd = format!("[ai] {index} Pd ");
@@ -122,6 +124,7 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
                         }
                         Event::Update { index: i, field, .. } if i == index => fields.push(field),
                         Event::Msg(net::app::Msg::PushBlend(m)) if major == 3 && m.m_0 == index => blends.push(m),
+                        Event::Msg(m @ (net::app::Msg::WepPu(_) | net::app::Msg::WepAmmoPu(_))) => pickups.push(m),
                         _ => {}
                     }
                 }
@@ -131,7 +134,7 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
         } else if line.starts_with(&s_line)
             && let (Some(slot), Some(o)) = (out.last_mut(), feed.rx.objects.get(&index))
         {
-            *slot = Some(RecObj { fields: std::mem::take(&mut fields), blends: std::mem::take(&mut blends), obj: o.data.clone(), now: feed.rx.now, draws: std::mem::take(&mut draws), pose: pose.take(), lod: lod.take() });
+            *slot = Some(RecObj { fields: std::mem::take(&mut fields), blends: std::mem::take(&mut blends), obj: o.data.clone(), now: feed.rx.now, draws: std::mem::take(&mut draws), pose: pose.take(), lod: lod.take(), pickups: std::mem::take(&mut pickups) });
         }
     }
     (out, gone)

@@ -37,6 +37,18 @@ impl PartialEq for AiCtl {
     }
 }
 
+/// (lane n37) The ZAnims the body's archive callbacks started (CZBodyAnimBlend::CallbackTick: `ActivateArg(1, 2,
+/// root's parent node)`), by name, in the order the tick made them -- the caller's to start and drain. Not state the
+/// record holds: always equal.
+#[derive(Clone, Debug, Default)]
+pub struct ZCalls(pub Vec<Vec<u8>>);
+
+impl PartialEq for ZCalls {
+    fn eq(&self, _: &ZCalls) -> bool {
+        true
+    }
+}
+
 /// The body's machine state (`CZSealBody`'s fields the machine reads and writes) -- what the
 /// record's `k<phase>` line holds, plus the inputs the tick hands it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -44,6 +56,7 @@ pub struct Body {
     /// (lane aibody) the controller an AI's: SmoothXZThrottles leaves the throttles as they are, CanInterrupt
     /// refuses the AI's five anims and PistolStand2Prone
     pub ai: AiCtl,
+    pub zcalls: ZCalls,
     /// The blends, the interpolations and `m_state` (`stack.state`).
     pub stack: Stack,
     /// (lane pplayer9) `m_iszooming` (CanFire's test): the player's zoom's (`Player::zoom`), copied
@@ -3110,6 +3123,20 @@ impl Body {
             // then the callback cleared
             self.run_parenting(cb.func)?;
             self.top_mut()?.callback = None;
+        }
+        // (lane n37) the blend's CallbackTick: each anim's archive callbacks whose fraction the step passed
+        let top = self.top()?;
+        if top.flags & blend::flag::CALLBACKS != 0 {
+            let mut made = Vec::new();
+            for a in &top.anims {
+                let Some(c) = a.script.and_then(|s| s.get(cx.motion)) else { continue };
+                for (name, tf) in &c.tune.zcallbacks {
+                    if top.is_trigger_time(*tf, t0, t1) {
+                        made.push(name.clone());
+                    }
+                }
+            }
+            self.zcalls.0.extend(made);
         }
         // the overlay's callback (lane S16)
         self.overlay_callback_tick(cx)?;

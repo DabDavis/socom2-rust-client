@@ -144,8 +144,10 @@ pub type GameSink = Box<dyn FnMut(usize, Vec<u8>) + Send>;
 pub type HitSrc = Box<dyn FnMut(usize) -> Option<Vec<Vec<u8>>> + Send>;
 
 /// (lane n33) The Hits the receiving half handed HitPacketHandler in an update, numbered as [`RemoteSink`]'s call of
-/// that update (the frame whose tick sees them) -- sent before that call.
-pub type HitSink = Box<dyn FnMut(usize, Vec<net::app::Hit>) + Send>;
+/// that update (the frame whose tick sees them) -- sent before that call. (lane n37) With them, in arrival order, the
+/// update's pickups (`Wep PU`, `Wep Ammo PU`: the other side's dead SEAL's kit, CreateNetWeaponPickup /
+/// CreateNetAmmoPickup) -- every message a `Msg::Hit`, `Msg::WepPu` or `Msg::WepAmmoPu`.
+pub type HitSink = Box<dyn FnMut(usize, Vec<net::app::Msg>) + Send>;
 
 /// (lane n35) The Push Blends the receiving half took in an update (`PushBlendPacketHandler`'s input: the other side's SEAL's
 /// damage and death anims, WeaponHitAnim's message), numbered as [`HitSink`]'s -- the frame whose tick sees them.
@@ -193,7 +195,7 @@ struct Live {
     hit_src: Option<HitSrc>,
     hits_sent: usize,
     /// (lane n33) the Hits taken in since the last `time net`, and where they go
-    hits_in: Vec<net::app::Hit>,
+    hits_in: Vec<net::app::Msg>,
     hit_sink: Option<HitSink>,
     hits_handed: usize,
     /// (lane n35) the Push Blends taken in since the last `time net`, and where they go
@@ -222,7 +224,7 @@ impl Live {
                 self.rx_tally[0] += 1;
                 for e in self.rx.rx.datagram(d.peer(), &g) {
                     match e {
-                        net::recv::Event::Msg(net::app::Msg::Hit(h)) => self.hits_in.push(h),
+                        net::recv::Event::Msg(m @ (net::app::Msg::Hit(_) | net::app::Msg::WepPu(_) | net::app::Msg::WepAmmoPu(_))) => self.hits_in.push(m),
                         net::recv::Event::Msg(net::app::Msg::PushBlend(m)) => self.blends_in.push(m),
                         net::recv::Event::Update { index, field, .. } => self.fields_in.push((index, field)),
                         _ => {}

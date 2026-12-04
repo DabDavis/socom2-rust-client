@@ -4138,6 +4138,17 @@ impl crate::mzanim::Mission {
         self.nodes.id(Place::Named(name.to_vec()))
     }
 
+    /// (lane n37) A node the game makes (CNode::CreateInstance: a network pickup's), by name: its world matrix its own
+    /// (no parent chain), its box the model's (`None`: not known -- OBJECT_MOTION's ground then refuses).
+    pub fn game_node(&mut self, name: &[u8], m: [f32; 16], bbox: Option<[f32; 6]>) -> ui::exec::NodeId {
+        self.nodes.named.insert(name.to_vec(), m);
+        if let Some(b) = bbox {
+            self.nodes.bboxes.insert(name.to_vec(), b);
+        }
+        self.nodes.own_only.insert(name.to_vec());
+        self.nodes.id(Place::Named(name.to_vec()))
+    }
+
     /// (lane n37) An activation of the game's queued for the next walk (`Free::pending`); `false` when no anim has the
     /// name (the game's null) or there is no free walk.
     pub fn queue_anim(&mut self, name: &str, args: Option<Vec<Arg>>) -> bool {

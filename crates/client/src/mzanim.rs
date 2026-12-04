@@ -2755,6 +2755,11 @@ impl Host for MHost<'_> {
     }
     fn other(&mut self, z: &mut Zanim, ty: u16, pc: usize, dt: &mut f32) -> Option<bool> {
         let (name, seq, rel) = z.cur_cmd()?;
+        if ty == 0x3C && self.free.is_some() {
+            // (lane n37) BODY_FALL_ON_MATERIAL_SOUND (func_0059A8E0, the death anims' seal_thud callback): the fall sound of
+            // the material under the node's SEAL -- timeless, done at once whatever it finds. The sound is not played here
+            return Some(true);
+        }
         if ty == 0x1B && !self.feeds(z, ty) {
             // PARTICLE_SOURCE (zAnimParticleSourceTick): GetParticleSource (made on first use,
             // appended to Source::list), then the command onto the source
@@ -4102,8 +4107,9 @@ impl Mission {
             task_seen: BTreeMap::new(),
             queues,
             stats: &mut self.stats,
-            feed_types: &feed,
-            feed_anims: &fanims,
+            // (lane n37) a free walk feeds nothing: no record to feed from (drop_item's weights were answered done, no draw)
+            feed_types: if self.free.is_some() { &[] } else { &feed },
+            feed_anims: if self.free.is_some() { &[] } else { &fanims },
             ps: &mut self.ps,
             sources: &mut self.sources,
             new_sources: vec![],

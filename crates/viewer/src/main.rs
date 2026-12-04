@@ -208,7 +208,7 @@ struct Scene {
     lanr: Option<lanremote::Live>,
     /// (lane n33) the Hits the live harness's receiving half handed HitPacketHandler, by the frame that sees them
     /// (`vlan_join::HitSink`), and those numbered past the frame taken so far
-    lan_hits: Option<(std::sync::mpsc::Receiver<(usize, Vec<net::app::Hit>)>, Vec<(usize, Vec<net::app::Hit>)>)>,
+    lan_hits: Option<(std::sync::mpsc::Receiver<(usize, Vec<net::app::Msg>)>, Vec<(usize, Vec<net::app::Msg>)>)>,
     /// (lane n35) the Push Blends the live harness's receiving half took in (`vlan_join::BlendSink`), numbered as the Hits,
     /// and those numbered past the state the remote's frame took so far
     lan_blends: Option<(std::sync::mpsc::Receiver<(usize, Vec<net::app::PushBlend>)>, Vec<(usize, Vec<net::app::PushBlend>)>)>,
@@ -1261,9 +1261,14 @@ impl Scene {
         // the --play round is in play from its first frame (major state 3: the records' play starts there)
         let major = 3;
         if let (Some(cb), Some(mz), Some(me)) = (self.combat.as_mut(), self.mz.as_mut(), me) {
-            for h in now.into_iter().flat_map(|(_, h)| h) {
-                if lan::hit::handled(0, major) {
-                    cb.net_hit(&h, me, mz);
+            for m in now.into_iter().flat_map(|(_, h)| h) {
+                match m {
+                    net::app::Msg::Hit(h) => {
+                        if lan::hit::handled(0, major) {
+                            cb.net_hit(&h, me, mz);
+                        }
+                    }
+                    m => cb.net_pickup(&m, mz, &|i| pickup_box(&self.engine.assets, self.chars.as_ref().map(|c| &c.cast.weapons[..]), i)),
                 }
             }
             p.net_health = cb.player_net();
@@ -1493,10 +1498,19 @@ impl Scene {
                     }
                     // (lane n35) the update's fields were applied where RemoteSealUpdateCallback runs (`lan_hits`, before
                     // the frame's scripts): any left are a later state's
-                    v(n, true).0.map(|(obj, now, fields)| lanremote::RecObj { fields, blends, obj, now, draws, pose: None, lod: None })
+                    v(n, true).0.map(|(obj, now, fields)| lanremote::RecObj { fields, blends, obj, now, draws, pose: None, lod: None, pickups: vec![] })
                 }
                 None => l.objs.get_mut(k).and_then(|o| o.take()),
             };
+            // (lane n37) a record's pickups this frame's update took (the live harness's come with its Hits: `lan_hits`)
+            let mut o = o;
+            if let Some(o) = o.as_mut()
+                && let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut())
+            {
+                for m in std::mem::take(&mut o.pickups) {
+                    cb.net_pickup(&m, mz, &|i| pickup_box(&self.engine.assets, self.chars.as_ref().map(|c| &c.cast.weapons[..]), i));
+                }
+            }
             // (lane n29) destroyed (`lan_gone`, at the frame's start): ticked no more
             let o = o.filter(|_| l.body.gone.is_none());
             // (lane n27) the camera SEAL's UpdateLODFlags on it this frame (lod_frame ran in the player's PreTick)
@@ -1513,6 +1527,26 @@ impl Scene {
     /// (lane n26) A LAN round's remote SEAL's frame (`lanremote`): the frame's object -- the record's, or the live harness's
     /// (every field taken up) -- its body ticked with the local SEAL as its online CollidePlayers target (its node's place
     /// as the last frame ended, `local_pos`), then its posed body handed to the camera's reticle cast.
+    /// (lane n37) A body's archive callbacks this tick (`sim::machine::ZCalls`: CZBodyAnimBlend::CallbackTick's
+    /// `ActivateArg(1, 2, node)` on the root part's parent -- the SEAL's node, at its place and turn), queued for the next
+    /// walk: the entities tick at 4.6, past the anims' 3.0 (ckl1's dead remote's death anim: toss_radio at 1174).
+    fn body_zcalls(mz: Option<&mut client::mzanim::Mission>, key: &str, pl: &mut sim::play::Player) {
+        let calls = std::mem::take(&mut pl.body.zcalls.0);
+        let Some(mz) = mz.filter(|m| m.free.is_some()) else { return };
+        if calls.is_empty() {
+            return;
+        }
+        let mut m = gamez::chars::IDENTITY;
+        gamez::chars::quat_to_matrix(&pl.quat.0, &mut m);
+        m[12] = pl.pos[0];
+        m[13] = pl.pos[1];
+        m[14] = pl.pos[2];
+        let node = mz.host_node(key.as_bytes(), m);
+        for c in calls {
+            mz.queue_anim(&String::from_utf8_lossy(&c), Some(vec![ui::exec::Arg::Node(2, node)]));
+        }
+    }
+
     fn lan_frame(&mut self, p: &mut play::Play, local_pos: [f32; 3]) {
         let Some(mut l) = self.lanr.take() else { return };
         if self.collide.lan.is_some() {
@@ -1520,6 +1554,9 @@ impl Scene {
                 let me = p.player.collide_other(false);
                 let rand = self.mz.as_mut().filter(|m| m.free.is_some()).map(|m| &mut m.ps.rand);
                 l.body.tick_rest(w, &self.engine.assets, Some((l.pid, local_pos, me.state, me.weight)), rand);
+            }
+            if let Some(r) = l.body.remote.as_mut() {
+                Self::body_zcalls(self.mz.as_mut(), "#seal_remote", &mut r.player);
             }
             self.lanr = Some(l);
             self.lan_credit(p);
@@ -1760,6 +1797,7 @@ impl Scene {
             rand_in(p, &self.mz);
             p.resume_pre(w, &self.engine.assets, effects, &mut hook);
             rand_out(p, &mut self.mz, "Tick");
+            Self::body_zcalls(self.mz.as_mut(), "#seal_player", &mut p.player);
             // the window's further ticks of this frame (no record's dT): unsplit, as before
             if p.tick_dt.is_none() && p.parked.is_none() {
                 p.step_with(pad, 0.0, w, &self.engine.assets, effects, &mut hook);
@@ -4464,9 +4502,9 @@ fn main() {
                     let _ = otx.send((k, d));
                 });
                 // (lane n33) the port's Hits by the frame that sees them (`vlan_join::HitSink`)
-                let (itx, irx) = std::sync::mpsc::channel::<(usize, Vec<net::app::Hit>)>();
+                let (itx, irx) = std::sync::mpsc::channel::<(usize, Vec<net::app::Msg>)>();
                 s.lan_hits = Some((irx, vec![]));
-                let hit_sink: vlan_join::HitSink = Box::new(move |k: usize, h: Vec<net::app::Hit>| {
+                let hit_sink: vlan_join::HitSink = Box::new(move |k: usize, h: Vec<net::app::Msg>| {
                     if !h.is_empty() {
                         let _ = itx.send((k, h));
                     }
@@ -6452,4 +6490,15 @@ impl VlanRemote {
     fn gone(&self) -> bool {
         self.seen && self.last.as_ref().is_some_and(|m| m.1.is_none())
     }
+}
+
+/// (lane n37) A network pickup's instance box: CreateNetWeaponPickup's weapon model (zweapon.rdr's ModelName for the item)
+/// or CreateNetAmmoPickup's `fiftycal_box` (`None`), the model's node box as CreateInstance copies it.
+fn pickup_box(assets: &gamez::world::Assets, weapons: Option<&[(Vec<u8>, u8, Vec<u8>)]>, item: Option<u8>) -> Option<[f32; 6]> {
+    let name: Vec<u8> = match item {
+        None => b"fiftycal_box".to_vec(),
+        Some(i) => weapons?.iter().find(|w| w.1 == i)?.2.clone(),
+    };
+    let (l, m) = assets.find_model(&name)?;
+    Some(assets.libs[l].models[m].node.bbox())
 }

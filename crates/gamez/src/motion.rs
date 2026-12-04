@@ -95,6 +95,10 @@ pub struct Tuning {
     /// script motion.rdr does not name -- the death's callback time (func_005A2490's HangDeathCallback:
     /// hung below 1, the kit dropped there).
     pub drop_weapon: f32,
+    /// (lane n37) The archive callbacks (`m_callbacks.AddCallback`, the script's `SetCallbackIndex`): each
+    /// `zanim_callback`'s ZAnim name and fraction (a `time` past 1 divided by `LoopTime()`), at most the four
+    /// `GetCallbackIndex` reads. CZBodyAnimBlend::CallbackTick starts each when its fraction falls in a tick's step.
+    pub zcallbacks: Vec<(Vec<u8>, f32)>,
 }
 
 impl Default for Tuning {
@@ -117,6 +121,7 @@ impl Default for Tuning {
             lateral: false,
             normalize: Some((-1.0, -1.0)),
             drop_weapon: -1.0,
+            zcallbacks: Vec::new(),
         }
     }
 }
@@ -452,6 +457,35 @@ fn tuning(anim: &Value, c: &Common, id: i32, maxv: f32, real: &dyn Fn(&[u8]) -> 
     t.speed_a = real(b"transition_speed_A");
     t.speed_b = real(b"transition_speed_B");
     t.callbacks = rdr::findtag(anim, b"zanim_callback").is_some();
+    // zrdr_findtag then zrdr_nexttag: every tag in the depth-first walk, the value after it
+    fn walk<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+        let items = v.items();
+        for (i, it) in items.iter().enumerate() {
+            if it.ty == rdr::ARRAY {
+                walk(it, out);
+            } else if it.string().is_some_and(|s| s.starts_with(b"zanim_callback"))
+                && let Some(n) = items.get(i + 1)
+            {
+                out.push(n);
+            }
+        }
+    }
+    let mut cbs = Vec::new();
+    if anim.ty == rdr::ARRAY {
+        walk(anim, &mut cbs);
+    }
+    for cb in cbs {
+        let name = rdr::find_string(cb, b"name").flatten().unwrap_or_default().to_vec();
+        let mut tv = [0.0f32];
+        rdr::find_real(cb, b"time", &mut tv);
+        let mut tf = tv[0];
+        if tf > 1.0 {
+            tf /= c.loop_time();
+        }
+        if t.zcallbacks.len() < 4 {
+            t.zcallbacks.push((name, tf));
+        }
+    }
     t.vertical = rdr::findtag(anim, b"VerticalMotion").is_some();
     t.use_vel_y = rdr::findtag(anim, b"UseVelY").is_some();
     t.lateral = rdr::findtag(anim, b"Lateral").is_some();
