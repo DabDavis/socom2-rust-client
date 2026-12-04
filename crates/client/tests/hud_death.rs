@@ -177,7 +177,7 @@ fn read(path: &str, k: &DeathK, from: u32, to: u32) -> Rec {
                 dc_ok = false;
                 continue;
             }
-            let i = DcIn { bc, bc_state: st, last_hit_by: p.0.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+            let i = DcIn { bc, bc_state: st, last_hit_by: p.0.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0, online: false, bc_is_player: true };
             match c.update(k, &i, dt) {
                 Ok(evs) => {
                     for e in evs {

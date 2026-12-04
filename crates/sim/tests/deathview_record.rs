@@ -160,7 +160,7 @@ fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body
                 if b_bc != Some(*bc) {
                     err.get_or_insert(format!("the followed SEAL {:?}, ours {bc}", b_bc));
                 }
-                let i = DcIn { bc: Some(*bc), bc_state: b_st, last_hit_by: a.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+                let i = DcIn { bc: Some(*bc), bc_state: b_st, last_hit_by: a.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0, online: false, bc_is_player: true };
                 let (r0, a0) = (c.delta_rot, c.delta_aim);
                 let evs = c.update(k, &i, dt)?;
                 let mut refollowed = false;
@@ -181,7 +181,7 @@ fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body
                 {
                     fl.aim_pitch = a;
                 }
-                Ok(DeadLook { followed: fl, refollowed, euler })
+                Ok(DeadLook { followed: fl, refollowed, euler, watch: None })
             };
             if death { cam.tick_dead(vu0, &fl, &mut w, None, f.dt, 0.0, &mut tr, Some(&mut step)) } else { cam.tick(vu0, &fl, &mut w, None, f.dt, 0.0, &mut tr) }
         };

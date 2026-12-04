@@ -9,9 +9,11 @@
 //! blends 5 and 7) and FadeToEndMission(deathEndFadeTime). Without a killer: 5 s at 6 and blend 3.
 //!
 //! What it changes outside itself comes back as [`Ev`] (the HUD's Flash, the pipe's blend, Follow, the sounds,
-//! the rumble, the end of the mission, the head turned); the caller does each. Refused (never guessed): the
-//! online arms (`theNetwork.m_9`: state 3's watch of the killer, state 7's ease, the killed SEAL's controller)
-//! and the button that ends the mission early (func_002C64E0). The player's stick taking the camera over (state 7:
+//! the rumble, the end of the mission, the head turned); the caller does each. (lane n36) Online (`theNetwork.m_9`,
+//! [`DcIn::online`]): state 1 goes to 3 (another SEAL killed it: the killer watched -- [`DeathCam::look_watch`], the
+//! point raised and pushed out and the aim eased onto the killer in the camera's tick) or 6, with no timer, flash, pipe
+//! blend, end fade or head turn; a camera following a SEAL not a player's is 7. Refused (never guessed): online state
+//! 7's ease (`m_44`, the camera's tick) and the button that ends the mission early (func_002C64E0). The player's stick taking the camera over (state 7:
 //! the turn and pitch throttles of the camera's own player controller, [`DcIn::stick`]) is offline's (lane pplayer16).
 
 /// The camera's statics (camera.cpp's externs, OVL1 data).
@@ -83,6 +85,10 @@ pub struct DcIn {
     pub stick: [f32; 2],
     /// the killed SEAL's m_fwdlook.vec.x (the head turned while the camera watches it).
     pub fwdlook_x: f32,
+    /// (lane n36) `theNetwork.m_9`: a network game (state 1 goes to 3 or 6, no timer, flash, blend, end fade or head turn).
+    pub online: bool,
+    /// (lane n36) whether m_bc is a player's SEAL (online, a camera following another SEAL is state 7).
+    pub bc_is_player: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,11 +172,19 @@ impl DeathCam {
             if i.bc.is_some() {
                 self.killer = i.last_hit_by;
             }
-            self.flashcounter = 0;
-            self.next_rumble_time = 1.0;
-            self.state = 2;
-            self.timer = 2.5;
-            ev.push(Ev::FcHold(true));
+            if i.online {
+                // (lane n36) the killer watched (3) when another SEAL killed it, else the slow spin (6); no timer
+                self.state = if self.killer.is_some() && self.killer != self.killed { 3 } else { 6 };
+            } else {
+                self.flashcounter = 0;
+                self.next_rumble_time = 1.0;
+                self.state = 2;
+                self.timer = 2.5;
+                ev.push(Ev::FcHold(true));
+            }
+        }
+        if i.online && i.bc.is_some() && !i.bc_is_player {
+            self.state = 7;
         }
         if self.timer > 0.0 {
             self.timer -= dt;
@@ -180,11 +194,15 @@ impl DeathCam {
                         if let Some(killer) = self.killer {
                             match self.flashcounter {
                                 0 => {
-                                    ev.push(Ev::PipeBlend(1));
+                                    if !i.online {
+                                        ev.push(Ev::PipeBlend(1));
+                                    }
                                     self.flash(&mut ev, 0.2, 0.1, 0.2, 0.5);
                                 }
                                 1 => {
-                                    ev.push(Ev::PipeBlend(0));
+                                    if !i.online {
+                                        ev.push(Ev::PipeBlend(0));
+                                    }
                                     self.flashcounter = 0;
                                     self.timer = 3.0 + self.fade_in;
                                     self.state = 4;
@@ -196,13 +214,17 @@ impl DeathCam {
                         } else {
                             self.timer = 5.0;
                             self.state = 6;
-                            ev.push(Ev::PipeBlend(3));
+                            if !i.online {
+                                ev.push(Ev::PipeBlend(3));
+                            }
                         }
                     }
                     4 => match self.flashcounter {
                         0 => self.flash(&mut ev, 0.2, 0.1, 0.2, 0.5),
                         1 => {
-                            ev.push(Ev::PipeBlend(3));
+                            if !i.online {
+                                ev.push(Ev::PipeBlend(3));
+                            }
                             self.flashcounter = 0;
                             self.timer = 2.5 + (0.5 * self.faded + self.fade_in);
                             self.state = 6;
@@ -216,6 +238,8 @@ impl DeathCam {
                         }
                         _ => {}
                     },
+                    // online the slow spin's timer runs out with nothing done
+                    6 if i.online => {}
                     6 => match self.flashcounter {
                         0 => self.flash(&mut ev, k.flash_out1, k.flash_held1, k.flash_in1, 0.5),
                         1 => {
@@ -246,7 +270,8 @@ impl DeathCam {
         }
         // (lane pplayer16) state 7 (the stick's) has no timer arm: the rumble and the head turn below as any state's
         // the controller: the killed SEAL's (the button ending the mission after 5 s: refused, none pressed)
-        let controller = self.killed.is_some() && i.controller;
+        // (lane n36) online: the camera's own controller when a player's (the viewer's always is), else the killed SEAL's
+        let controller = if i.online { i.controller } else { self.killed.is_some() && i.controller };
         if controller && self.rumble_timer > 0.0 {
             self.rumble_timer -= dt;
             if self.rumble_timer <= 0.0 {
@@ -282,12 +307,14 @@ impl DeathCam {
             self.auto = false;
             self.state = 7;
             ev.push(Ev::FcHold(false));
-            ev.push(Ev::FadeToEndMission(5.0));
+            if !i.online {
+                ev.push(Ev::FadeToEndMission(5.0));
+            }
             self.timer = -1.0;
             self.next_rumble_time = -1.0;
             self.rumble_timer = -1.0;
         }
-        if self.killed.is_some() && i.bc == self.killed && controller && (self.state == 6 || self.state == 2) {
+        if !i.online && self.killed.is_some() && i.bc == self.killed && controller && (self.state == 6 || self.state == 2) {
             let x = i.fwdlook_x;
             if x > -0.2 {
                 ev.push(Ev::HeadTurn(-0.5));
@@ -312,13 +339,32 @@ impl DeathCam {
                 self.delta_aim += 2.0 * turn[1] * dt;
             }
             6 => self.delta_rot += 0.8725 * dt,
-            3 => return Err("the death camera's look in state 3 (online: the killer watched): not written"),
+            3 => return Err("the death camera's look in state 3: the camera's tick turns it (`Watch`)"),
             _ => {}
         }
+        Ok(self.held(pitch_low))
+    }
+
+    /// (lane n36) GetDeadCamPoints' state 3 (online: the killer watched), from the camera's own point: `cam_dir` the
+    /// point turned by DeltaRot and carried into the killed SEAL's space, less the SEAL's m_posW, flattened and
+    /// normalized; `shooter_dir` the SEAL's m_posW less the killer's, the same. DeltaRot turns at 1.5 x 0.8725 by the
+    /// right vector's part of the point's direction (the point carried about the SEAL to face the killer); then as
+    /// [`DeathCam::look`]'s end.
+    pub fn look_watch(&mut self, dt: f32, pitch_low: bool, cam_dir: [f32; 3], shooter_dir: [f32; 3]) -> [f32; 3] {
+        let speed_multiplier = 1.5f32;
+        let rate = 0.8725f32 * speed_multiplier;
+        let right = [shooter_dir[2], 0.0, -shooter_dir[0]];
+        let turn_x = -(cam_dir[0] * right[0] + cam_dir[2] * right[2]);
+        self.delta_rot += dt * (rate * turn_x);
+        self.held(pitch_low)
+    }
+
+    /// GetDeadCamPoints' end: DeltaRot wrapped, DeltaAim wrapped and held, the euler SetRotate takes.
+    fn held(&mut self, pitch_low: bool) -> [f32; 3] {
         self.delta_rot = wrap_pi(self.delta_rot);
         let aim = wrap_pi(self.delta_aim);
         self.delta_aim = if pitch_low { aim.clamp(-1.0, -0.2) } else { aim.clamp(-1.0, 1.0) };
-        Ok([self.delta_aim, self.delta_rot, 0.0])
+        [self.delta_aim, self.delta_rot, 0.0]
     }
 }
 

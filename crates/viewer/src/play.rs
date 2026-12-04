@@ -1022,7 +1022,7 @@ impl Play {
                 f.aim_pitch = pl_turn.ctrl.aim_pitch;
                 f
             });
-            Ok(sim::camera::DeadLook { followed, refollowed: d.refollowed, euler: d.euler })
+            Ok(sim::camera::DeadLook { followed, refollowed: d.refollowed, euler: d.euler, watch: d.watch })
         };
         match cam.tick_dead(a, &f, &mut w, effects, dt, dt, &mut tr, Some(&mut step)) {
             Ok(m) => {
@@ -1077,6 +1077,8 @@ pub struct DeadView {
     /// (lane pplayer16) UpdateDeathCamState's head turns of the killed player (func_00594600: TickAimPitch(dT, rate)),
     /// made inside the camera's tick -- after GetThirdPersonCamPos read the head, before the look reads it.
     pub head_turns: Vec<f32>,
+    /// (lane n36) Online state 3: GetDeadCamPoints' watch of the killer, turned in the camera's tick.
+    pub watch: Option<sim::camera::Watch>,
 }
 
 /// The SEAL in the world as a player's state stands: its node's matrix, each part's node turned and placed as

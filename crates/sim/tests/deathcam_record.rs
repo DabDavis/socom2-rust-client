@@ -99,7 +99,7 @@ fn run(lines: &[(DeathCam, Option<u32>, i32, f32, DeathCam)], k: &DeathK, ctl: C
             break;
         }
         // state 1 reads the killed SEAL's m_lastHitBy: the record's answer (the return's killer)
-        let i = DcIn { bc: *bc, bc_state: *bc_state, last_hit_by: after.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+        let i = DcIn { bc: *bc, bc_state: *bc_state, last_hit_by: after.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0, online: false, bc_is_player: true };
         let mut c = ours.clone();
         let t0 = c.timer;
         match c.update(k, &i, *dt) {

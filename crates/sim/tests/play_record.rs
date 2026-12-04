@@ -1205,6 +1205,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                                 controller: true,
                                 stick: [pl.ctrl.throttle[2], pl.ctrl.throttle[3]],
                                 fwdlook_x: pl.fwdlook_x(),
+                                online: false,
+                                bc_is_player: true,
                             };
                             let mut refollowed = false;
                             for e in c.update(&k, &i, dt)? {
@@ -1219,7 +1221,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                             let euler = c.look(dt, !pl.body.alive, [pl.ctrl.throttle[2], pl.ctrl.throttle[3]])?;
                             let mut followed = fl0.clone();
                             followed.aim_pitch = pl.ctrl.aim_pitch;
-                            Ok(sim::camera::DeadLook { followed, refollowed, euler })
+                            Ok(sim::camera::DeadLook { followed, refollowed, euler, watch: None })
                         };
                         c.tick_dead(va, &fl, &mut w, None, f.dt, f.dt, &mut tr, Some(&mut step))
                     };

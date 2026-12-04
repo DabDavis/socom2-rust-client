@@ -950,7 +950,19 @@ impl Scene {
     /// with the rounds landed after the walk the camera found the player dead and no step, and was dropped)
     fn death_cam_step(&mut self, p: &mut play::Play, dt: f32) {
         let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
+        // (lane n36) a LAN round is a network game (`theNetwork.m_9`); its killer is the remote SEAL (state 3 watches its
+        // m_posW)
+        let online = self.lanr.is_some();
+        let remote_pos = self.lanr.as_ref().and_then(|l| l.body.remote.as_ref()).map(|r| r.player.pos);
         let Some(cb) = self.combat.as_mut() else { return };
+        // (lane n36) the camera's tick turned state 3's DeltaRot: taken back before the state machine runs again
+        if let Some((c, _, _)) = p.cam.as_mut() {
+            c.online = online;
+            if let (Some(w), Some(dc)) = (c.watched.take(), cb.death_cam.as_mut()) {
+                dc.delta_rot = w.delta_rot;
+                dc.delta_aim = w.delta_aim;
+            }
+        }
         // the killer's world child: the victims' (FreeSeal's `child` is never filled)
         let killer_child = cb.killer_idx.and_then(|i| cb.child_of(i));
         // (lane loop) held while the camera stays in first person (the player down zoomed: the tether, and with it
@@ -972,7 +984,16 @@ impl Scene {
                 if dead { 8 } else { 0 }
             };
             let stick = [p.player.ctrl.throttle[2], p.player.ctrl.throttle[3]];
-            let i = sim::deathcam::DcIn { bc, bc_state, last_hit_by: cb.killer, controller: true, stick, fwdlook_x: p.player.fwdlook_x() };
+            let i = sim::deathcam::DcIn {
+                bc,
+                bc_state,
+                last_hit_by: cb.killer,
+                controller: true,
+                stick,
+                fwdlook_x: p.player.fwdlook_x(),
+                online,
+                bc_is_player: cb.dc_follow.is_none(),
+            };
             let mut refollowed = false;
             let mut head_turns = vec![];
             let r = dc.update(&k, &i, dt).and_then(|evs| {
@@ -1033,8 +1054,16 @@ impl Scene {
                     }
                 };
                 let low = other.as_ref().is_none_or(|o| !o.alive);
-                let euler = dc.look(dt, low, stick)?;
-                p.dead_view = Some(play::DeadView { other, refollowed, euler, head_turns });
+                // (lane n36) online: state 3's look is the camera tick's (from its point); state 7's ease is refused
+                let (euler, watch) = match dc.state {
+                    3 => {
+                        let killer_pos = remote_pos.ok_or("the death camera's watch: the killer's m_posW (no remote SEAL)")?;
+                        ([0.0; 3], Some(sim::camera::Watch { dc: dc.clone(), killer_pos, pitch_low: low }))
+                    }
+                    7 if online => return Err("the death camera online in state 7: GetTetherCamPoints' ease (m_44) not written"),
+                    _ => (dc.look(dt, low, stick)?, None),
+                };
+                p.dead_view = Some(play::DeadView { other, refollowed, euler, head_turns, watch });
                 Ok(())
             });
             if let Err(e) = r {

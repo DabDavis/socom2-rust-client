@@ -128,6 +128,13 @@ pub struct Camera {
     /// (lane ai30) `m_cam_death_state != 0` as the tick last left it: the clip chords then meet characters
     /// (ClipChord's and ClipCameraChord's `flag`).
     pub death_on: bool,
+    /// (lane n36) `data_00416218`: how far the death camera's watch of the killer has eased (GetTetherCamPoints adds dT
+    /// while watching, held to 1; ResetDeathCam's 0).
+    pub watch_t: f32,
+    /// (lane n36) The death camera as state 3's look left it (DeltaRot turned in the tick): the caller takes it back.
+    pub watched: Option<crate::deathcam::DeathCam>,
+    /// (lane n36) `theNetwork.m_9` (the caller's): APTeatherCam's dead player's aim lowered (-5 y, +5 z) offline only.
+    pub online: bool,
     /// `zdb::CCamera`'s matrix (the last SetMatrix).
     pub matrix: M44,
     /// `m_wPos` (LookAt's eye).
@@ -265,8 +272,19 @@ pub struct DeadLook {
     pub followed: Followed,
     /// Whether UpdateDeathCamState called Follow (m_45 cleared: the ease stops).
     pub refollowed: bool,
-    /// The euler SetRotate takes: (DeltaAim, DeltaRot, 0).
+    /// The euler SetRotate takes: (DeltaAim, DeltaRot, 0). Unread when `watch` is given (state 3's is the tick's).
     pub euler: P,
+    /// (lane n36) Online state 3, the killer watched: the death camera (its DeltaRot turned from the tick's point), the
+    /// killer's m_posW, `pitch_low` as [`crate::deathcam::DeathCam::look`]'s. The followed SEAL is the killed one.
+    pub watch: Option<Watch>,
+}
+
+/// (lane n36) GetDeadCamPoints' state 3 inputs.
+#[derive(Clone, Debug)]
+pub struct Watch {
+    pub dc: crate::deathcam::DeathCam,
+    pub killer_pos: P,
+    pub pitch_low: bool,
 }
 
 /// `CMatrix::SetRotate(e)` (zmath_matrix.cpp): the rotation part, row by row, the rest the unit's (the tick's
@@ -391,6 +409,9 @@ impl Camera {
     pub fn new(peek_decay: f32, kind_rule: KindRule) -> Camera {
         Camera {
             death_on: false,
+            watch_t: 0.0,
+            watched: None,
+            online: false,
             matrix: UNIT,
             w_pos: [0.0; 3],
             peek_cur: 0.0,
@@ -1049,6 +1070,7 @@ impl Camera {
     /// state machine's own words are `deathcam::DeathCam::reset_death_cam`'s) and the short tether's saved length long.
     pub fn reset_death_cam(&mut self) {
         self.death_on = false;
+        self.watch_t = 0.0;
         self.save_short = 10000.0;
     }
 
@@ -1134,11 +1156,40 @@ impl Camera {
         // DeltaAim/DeltaRot, the SEAL now followed carrying it), else the SEAL's state 8 turns the view
         let owned: Followed;
         let mut dead_rot: Option<M44> = None;
+        let mut watching: Option<P> = None;
         let f = if dying {
             self.death_on = true;
             let d = (dead.unwrap())()?;
-            let rot = set_rotate(d.euler);
+            let euler = match d.watch {
+                // (lane n36) GetDeadCamPoints' state 3: the point turned by DeltaRot (the tick's fresh CMatrix, the
+                // unit, turned about y in place) and carried into the killed SEAL's space; its direction from the SEAL
+                // and the SEAL's from the killer, flat; the aim point the killer's m_posW
+                Some(mut w) => {
+                    let r0 = rot_y(&UNIT, w.dc.delta_rot);
+                    let cam_pos = transform(&d.followed.node, rotate(&r0, pos));
+                    let ent = d.followed.pos_w;
+                    let shooter = w.killer_pos;
+                    let mut cam_dir = [cam_pos[0] - ent[0], 0.0, cam_pos[2] - ent[2]];
+                    let mut shooter_dir = [ent[0] - shooter[0], 0.0, ent[2] - shooter[2]];
+                    normalize(&mut cam_dir);
+                    normalize(&mut shooter_dir);
+                    let e = w.dc.look_watch(dt, w.pitch_low, cam_dir, shooter_dir);
+                    watching = Some(shooter);
+                    self.watched = Some(w.dc);
+                    e
+                }
+                None => d.euler,
+            };
+            let rot = set_rotate(euler);
             pos = rotate(&rot, pos);
+            if watching.is_some() {
+                // the point raised toward 20 as the watch eases in, and pushed out when close
+                pos[1] += (20.0 - pos[1]) * self.watch_t;
+                if (pos[0] * pos[0] + pos[2] * pos[2]).sqrt() < 56.0 {
+                    pos[0] += 1.05 * pos[0];
+                    pos[2] += 1.05 * pos[2];
+                }
+            }
             tr.dead = Some((pos, rot));
             if d.refollowed {
                 self.ease_on = false;
@@ -1167,36 +1218,49 @@ impl Camera {
         look = rotate(&rot, look);
         look = add(look, off);
         look = transform(&f.node, look);
-        let mut aim = look;
-        let mut dir = sub(aim, pos);
-        normalize(&mut dir);
-        aim = add(pos, scale(dir, tether));
-        if f.is_player && !f.alive && !f.inwater {
-            aim[1] -= 5.0;
-            aim[2] += 5.0;
-        }
-        if self.ease_on {
-            if self.ease_46 {
-                self.ease_t += dt;
-                if !(self.ease_t < 1.0) {
-                    self.ease_on = false;
-                }
-            } else {
-                self.ease_t = 6.0 * dt;
+        // GetTetherCamPoints' end: watching, the aim eased from the look onto the killer (EaseBy: look + (killer - look) t)
+        // and APTeatherCam's watching arm: the point's chord clipped from the SEAL's m_posW 10 up -- no tether, no ease
+        let (pos, aim) = if let Some(k) = watching {
+            self.watch_t += dt;
+            if self.watch_t > 1.0 {
+                self.watch_t = 1.0;
             }
-            if self.ease_t > 1.0 {
-                self.ease_t = 1.0;
-            }
-            let t = self.ease_t;
-            aim = add(self.ease_aim, scale(sub(aim, self.ease_aim), t));
-            self.ease_aim = aim;
-            pos = add(self.ease_pos, scale(sub(pos, self.ease_pos), t));
-            self.ease_pos = pos;
+            let aim = add(look, scale(sub(k, look), self.watch_t));
+            let mut from = f.pos_w;
+            from[1] += 10.0;
+            (self.clip_camera_chord(dt, from, pos, w, tr), aim)
         } else {
-            self.ease_aim = aim;
-            self.ease_pos = pos;
-        }
-        let pos = self.clip_camera_chord(dt, aim, pos, w, tr);
+            let mut aim = look;
+            let mut dir = sub(aim, pos);
+            normalize(&mut dir);
+            aim = add(pos, scale(dir, tether));
+            if f.is_player && !self.online && !f.alive && !f.inwater {
+                aim[1] -= 5.0;
+                aim[2] += 5.0;
+            }
+            if self.ease_on {
+                if self.ease_46 {
+                    self.ease_t += dt;
+                    if !(self.ease_t < 1.0) {
+                        self.ease_on = false;
+                    }
+                } else {
+                    self.ease_t = 6.0 * dt;
+                }
+                if self.ease_t > 1.0 {
+                    self.ease_t = 1.0;
+                }
+                let t = self.ease_t;
+                aim = add(self.ease_aim, scale(sub(aim, self.ease_aim), t));
+                self.ease_aim = aim;
+                pos = add(self.ease_pos, scale(sub(pos, self.ease_pos), t));
+                self.ease_pos = pos;
+            } else {
+                self.ease_aim = aim;
+                self.ease_pos = pos;
+            }
+            (self.clip_camera_chord(dt, aim, pos, w, tr), aim)
+        };
         let mut m = self.look_at(pos, aim);
         tr.region_probe = Some(self.update_regions(w));
         tr.aim = aim;
