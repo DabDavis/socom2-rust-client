@@ -169,6 +169,8 @@ struct Scene {
     /// (lane n35) the player as made at the round's start and the spawn's matrix: what RemoteRespawn makes again
     respawn_c: Option<(sim::play::Created, Option<[f32; 16]>)>,
     lan_game: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
+    /// (lane n41) the record path's game object by the frame that reads it (`lanremote::record_objects`), oldest first
+    rec_game: std::collections::VecDeque<(usize, Vec<u8>)>,
     /// (lane loop2) CCoreState::Tick's `hide`: the camera's entity (the player) taken out of RenderWorld while the
     /// camera is in first person (`m_camera_mode == 3`) -- the world child to hide, set by each play frame.
     hide_child: Option<usize>,
@@ -356,6 +358,7 @@ impl Scene {
             lan_client: false,
             net_game: None,
             lan_game: None,
+            rec_game: Default::default(),
             ai_trig: Default::default(),
             census_quat: Default::default(),
             blink_made: Default::default(),
@@ -1249,11 +1252,19 @@ impl Scene {
         }
         // (lane n35) a client's RemoteGameUpdateCallback on each game object received in the updates numbered through
         // `tick` (sent before their numbers' closes), then CMission::Tick's client arm
-        if let (Some(rx), Some(g), Some(m)) = (self.lan_game.as_ref(), self.net_game.as_mut(), self.mz.as_mut())
+        // (lane n41) on the record path the record's own (`rec_game`): the updates numbered through this frame
+        if let (Some(g), Some(m)) = (self.net_game.as_mut(), self.mz.as_mut())
             && !g.master
         {
             let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
-            for (_, d) in rx.try_iter() {
+            let taken: Vec<Vec<u8>> = match self.lan_game.as_ref() {
+                Some(rx) => rx.try_iter().map(|(_, d)| d).collect(),
+                None => {
+                    let n = self.rec_game.iter().take_while(|(f, _)| *f <= k).count();
+                    self.rec_game.drain(..n).map(|(_, d)| d).collect()
+                }
+            };
+            for d in taken {
                 // (lane n36) OnMissionComplete's every entity told (CSealCtrl::OnMissionEnd: m_input_enabled cleared): the
                 // frame's tick puts the weapon away (ControlTick's menu arm, SetWeaponState(2): field 13 = 2)
                 if g.client_take(&mut m.z, &d, k) {
@@ -4470,7 +4481,11 @@ fn main() {
                         .lines()
                         .filter_map(|l| l.split_once(' ').map(|(a, f)| (a.to_string(), f.to_string())))
                         .collect();
-                    let (objs, gone) = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx, &callers);
+                    let (objs, gone, game, hits) = lanremote::record_objects(&String::from_utf8_lossy(&b), k, idx, &callers);
+                    eprintln!("[n41] the record's game object: {} updates received; {} Hits in {} updates", game.len(), hits.iter().map(|h| h.1.len()).sum::<usize>(), hits.len());
+                    s.rec_game = game.into();
+                    // (lane n41) the record's Hits held for `lan_hits` (the live path's arrive by its channel: replaced there)
+                    s.lan_hits = Some((std::sync::mpsc::channel().1, hits));
                     eprintln!("[n25] the remote SEAL {idx}'s object on {} of {} frames of the record", objs.iter().filter(|o| o.is_some()).count(), objs.len());
                     let pid = std::env::var("PADREC_PLAYER_ID").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
                     s.lanr = Some(lanremote::Live { body: lanremote::Body::default(), objs, gone, vlan: None, idx, pid, off: vec![], respawned: false, off_at: vec![], off_skipped: vec![], died: None });

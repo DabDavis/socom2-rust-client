@@ -63,7 +63,20 @@ fn pose_parts(line: &str) -> Option<std::collections::BTreeMap<i32, PartBits>> {
 /// NetClientLeaves frees its objects -- the SEAL's deletion callback, RemoteSealDeletionCallback); the first frame
 /// after is the first that finds it gone (ctc4/1: 16856's update, frame 3638 -- the record's `[sn]` lines' SEAL
 /// 4294967295 from there). None from that frame on.
-pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, callers: &std::collections::HashMap<String, String>) -> (Vec<Option<RecObj>>, Option<usize>) {
+///
+/// (lane n41) And the game object a client received (class 4, the session master's), whole as each update left it,
+/// numbered by the frame that reads it -- the update's `time net` prints before its frame's `[sim] F` line, so an update
+/// before `[sim] F k` is frame k's: RemoteGameUpdateCallback's input (`NetGame::client_take`), as the live harness's
+/// `GameSink` hands it. Without it the record path's client never learnt aiteam_00 / aiteam_08 (RefreshTeamValves
+/// returns at once on a client) and every script test of aiteam_08 was refused (ckl1's joiner: 1,537 frame-anims).
+///
+/// (lane n41) With it the Hits each update handed HitPacketHandler (the shooter's reports: this side's damage, flinch
+/// and death), numbered the same way -- the live harness's `HitSink` numbering, so `lan_hits` takes them as it does
+/// the harness's. Without them the record path's player was never hit (ckl1's joiner: alive through its death at 1157).
+pub(crate) type RecGame = Vec<(usize, Vec<u8>)>;
+pub(crate) type RecHits = Vec<(usize, Vec<net::app::Msg>)>;
+
+pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, callers: &std::collections::HashMap<String, String>) -> (Vec<Option<RecObj>>, Option<usize>, RecGame, RecHits) {
     use net::recv::Event;
     let leaves = ui::netclock::silence(log, Some(&key)).map(|s| s.leaves()).unwrap_or_default();
     let mut feed = net::recv::Feed::new(key);
@@ -79,6 +92,8 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
     let id = index.to_string();
     let mut major = 0u8;
     let s_line = format!("[sim] S {index} ");
+    let mut game: RecGame = vec![];
+    let mut hits: RecHits = vec![];
     for line in log.lines() {
         if let Some(r) = line.strip_prefix("[rand] ") {
             if let Some(h) = r.strip_prefix("state ") {
@@ -115,6 +130,12 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
                 major = m;
             }
             if let Some((f, evs)) = feed.line(line) {
+                let game_now = evs.iter().any(|e| matches!(e, Event::Update { index: i, .. } if feed.rx.objects.get(i).is_some_and(|o| o.class == 4)));
+                if game_now
+                    && let Some(o) = feed.rx.objects.values().find(|o| o.class == 4)
+                {
+                    game.push((out.len(), o.data.clone()));
+                }
                 for e in evs {
                     match e {
                         Event::Master { .. } | Event::ClientLeaves { .. } => eprintln!("[n29] the record's update {f}: {e:?}"),
@@ -125,6 +146,10 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
                         Event::Update { index: i, field, .. } if i == index => fields.push(field),
                         Event::Msg(net::app::Msg::PushBlend(m)) if major == 3 && m.m_0 == index => blends.push(m),
                         Event::Msg(m @ (net::app::Msg::WepPu(_) | net::app::Msg::WepAmmoPu(_))) => pickups.push(m),
+                        Event::Msg(m @ net::app::Msg::Hit(_)) => match hits.last_mut() {
+                            Some((k, v)) if *k == out.len() => v.push(m),
+                            _ => hits.push((out.len(), vec![m])),
+                        },
                         _ => {}
                     }
                 }
@@ -137,7 +162,7 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
             *slot = Some(RecObj { fields: std::mem::take(&mut fields), blends: std::mem::take(&mut blends), obj: o.data.clone(), now: feed.rx.now, draws: std::mem::take(&mut draws), pose: pose.take(), lod: lod.take(), pickups: std::mem::take(&mut pickups) });
         }
     }
-    (out, gone)
+    (out, gone, game, hits)
 }
 
 /// (lane n26) The LAN round's remote SEAL in the scene: its body, the record's objects by frame or the live harness's
