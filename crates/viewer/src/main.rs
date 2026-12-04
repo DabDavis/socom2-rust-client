@@ -1520,6 +1520,22 @@ impl Scene {
                 let rand = self.mz.as_mut().filter(|m| m.free.is_some()).map(|m| &mut m.ps.rand);
                 l.body.tick_pre(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &o, dt, rand);
             }
+            // (lane n37) the shots its PreTick played (CRemoteCtrl::PreTick's FireCur): the rounds, the fire anims
+            if let Some(r) = l.body.remote.as_mut()
+                && let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut())
+            {
+                let shots = std::mem::take(&mut r.shots);
+                let a = &r.player.aim;
+                let q = r.player.quat.mul(&sim::body::Quat(a.fire_rot)).normalize().0;
+                let mut fm = gamez::chars::IDENTITY;
+                gamez::chars::quat_to_matrix(&q, &mut fm);
+                for k in 0..3 {
+                    fm[12 + k] = a.fire_node[k] + r.player.pos[k];
+                }
+                for s in &shots {
+                    cb.remote_shot(s, l.pid, fm, a.fire_local, mz);
+                }
+            }
         }
         self.lanr = Some(l);
     }

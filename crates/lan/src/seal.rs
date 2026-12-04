@@ -127,6 +127,26 @@ pub struct Remote {
     /// (4.6), and a remote's first PreTick draws (ckl1's joiner, frame 0: SEAL 3's three PickVariants before the walk's
     /// firey_flames WAIT)
     pub parked: Option<(Input, Result<Box<sim::play::PreMid>, sim::play::Frame>)>,
+    /// (lane n37) `m_220` (the shot counter as last received: field 32, the object's `m_8b`) and `m_224` (the shots told
+    /// and not yet played: IncrementalUpdateRemoteSeal adds the counter's change, kept within 1..10; ReCreate's 0).
+    pub m220: i32,
+    pub m224: i32,
+    /// (lane n37) The shots CRemoteCtrl::PreTick played since the caller last took them (one a PreTick): FireCur's
+    /// inputs, the caller's to fire (the projectile, its effects, the fire anim).
+    pub shots: Vec<Shot>,
+}
+
+/// (lane n37) A remote SEAL's shot as CRemoteCtrl::PreTick hands it to `CZKit::FireCur(fp, aim, &m_velW)`: GetFP's place
+/// (`m_curr_firepos + m_posW`), the aim (the node's forward row by the net pitch), the body's m_velW, the kit's
+/// current item and its class, and the kit's m_tracercount as Fire leaves it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot {
+    pub from: [f32; 3],
+    pub dir: [f32; 3],
+    pub vel: [f32; 3],
+    pub item: u8,
+    pub id_type: u8,
+    pub tracer: i32,
 }
 
 /// (lane n29) `CEntity::invalidId`: the id a destroyed SEAL keeps (the records' 4294967295).
@@ -214,7 +234,7 @@ impl Remote {
         let vu0 = sim::body::Vu0::new(&ovl.ftscore).ok_or("the VU0 microcode")?;
         let p = cast.chars.types[ty].health;
         let health = sim::damage::Health { ffc: p[0], armor: p[1], max: p[2], health: 1.0, alive: true };
-        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made, destroyed: false, fc4: 255, credited: None, parked: None })
+        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made, destroyed: false, fc4: 255, credited: None, parked: None, m220: 0, m224: 0, shots: vec![] })
     }
 
     /// (lane n5) `IncrementalUpdateRemoteSeal(field)` for the fields the body keeps apart from the object (`field` -1:
@@ -244,6 +264,19 @@ impl Remote {
             if killer != 255 && killer != self.fc4 {
                 self.fc4 = killer;
                 self.credited = Some(killer);
+            }
+        }
+        // (lane n37) field 32, the shot counter (`m_8b`): the shots not yet played moved by its change, within 1..10
+        if field == 32 || field == -1 {
+            let c = data[0x8b] as i32;
+            if self.m220 != c {
+                self.m224 += c - self.m220;
+                if self.m224 > 10 {
+                    self.m224 = 10;
+                } else if self.m224 <= 0 {
+                    self.m224 = 1;
+                }
+                self.m220 = c;
             }
         }
         // SetHealth's OnDeath: m_isAlive cleared
@@ -458,6 +491,32 @@ impl Remote {
             let item = p.body.item as u8;
             p.aim.aim_weapon(&mut self.vu0, &p.ps.parts, item)?;
             p.ai_aim_dir_r(&st, &mut self.vu0, [0.0, pitch, -c], false)?;
+            // (lane n37) the shots told: one played a PreTick -- FireCur from GetFP (m_curr_firept's place: the last
+            // UpdateAimParams' offset at m_posW as this PreTick left it) along the node's forward row (its turn as the
+            // last tick left it: SetPosition moved only the place) scaled by the pitch's cosine, y the pitch
+            if self.m224 > 0 {
+                self.m224 -= 1;
+                if !p.aim.firept {
+                    return Err("a remote shot with no m_curr_firept (GetFirepointPos(\"firepoint\")): not written".into());
+                }
+                let m = match p.node_m {
+                    Some(m) => m,
+                    None => {
+                        let mut m = gamez::chars::IDENTITY;
+                        gamez::chars::quat_to_matrix(&p.node_quat.unwrap_or(p.quat).0, &mut m);
+                        m
+                    }
+                };
+                let dir = [-m[8] * c, pitch, -m[10] * c];
+                let from = [p.aim.firepos[0] + p.pos[0], p.aim.firepos[1] + p.pos[1], p.aim.firepos[2] + p.pos[2]];
+                let k = &mut p.body.kit;
+                let w = usize::try_from(k.selected).ok().and_then(|i| k.weapons.get(i).copied().flatten()).ok_or("a remote shot with no current item")?;
+                // CZKit::Fire's tracer count: an unsilenced automatic
+                if matches!(w.id_type, 31 | 51 | 91 | 141 | 205) && !matches!(w.id, 67 | 33 | 105 | 62 | 16 | 255) {
+                    k.tracer_count += 1;
+                }
+                self.shots.push(Shot { from, dir, vel: p.vel_w, item: w.id, id_type: w.id_type, tracer: k.tracer_count });
+            }
         }
         let mut col = sim::collide::Collide::new(world, assets);
         col.materials = Some(&self.setup.mats);

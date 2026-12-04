@@ -51,6 +51,9 @@ struct Queued {
     owner: Option<usize>,
     /// (lane n37) `m_tracer_count` (CZKit::Fire's copy of the kit's m_tracercount; 0 for a round the kit did not count)
     tracer: i32,
+    /// (lane n37) a LAN round's remote SEAL's round (CRemoteCtrl::PreTick's FireCur): its hits are its own console's
+    /// (the Hit message), so its impacts here damage nothing -- the noise, the marks, the hit anims and the tracer only
+    net: bool,
 }
 
 /// (lane pplayer13) a round's ray as PreTick registered it: the round, its hits against the bodies as they stood, each
@@ -462,7 +465,7 @@ impl Combat {
                 self.stats.seals[pi].stats.round_fired(ui::equip::is_primary(w.id), ui::equip::is_secondary(w.id), w.id_type);
             }
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
-                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player, tracer }),
+                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player, tracer, net: false }),
                 Err(e) => self.refuse(e),
             }
         }
@@ -598,6 +601,45 @@ impl Combat {
         self.shake.tick(dt, &mut || mz.draw());
     }
 
+    /// (lane n37) A LAN round's remote SEAL's shot (`lan::seal::Shot`: CRemoteCtrl::PreTick's FireCur, before the walk):
+    /// CZKit::Fire's projectile from the shot's place along its aim with the body's m_velW -- the remote its owner (its
+    /// own body not hit), no damage where it lands (`Queued::net`) -- Fire's noise, and the fire anim on the remote's
+    /// GetFirepointNode(0) (`fire`: the gear node's world matrix; `local` the firepoint's translation), carrier
+    /// velocity the shot's. Not here: the threat arrows, the stats (the remote's are its console's), the kick.
+    pub fn remote_shot(&mut self, s: &lan::seal::Shot, shooter: u32, fire: [f32; 16], local: [f32; 3], mz: &mut client::mzanim::Mission) {
+        let k = match (self.weapons.get(&s.item), &self.wr) {
+            (Some(k), _) => *k,
+            (None, Some(wr)) => {
+                let k = WeaponK::read(wr, s.item, self.scale).map(|k| k.with_class(s.id_type));
+                self.weapons.insert(s.item, k);
+                k
+            }
+            (None, None) => None,
+        };
+        let Some(k) = k.filter(|k| k.direct() == Some(true)) else {
+            return self.refuse("the remote SEAL's round's weapon (no ZWEAPON entry, or not direct fire)");
+        };
+        if k.sound_radius > 1.0 {
+            self.noises.push(Noise { kind: 7, pos: s.from, range_sq: k.sound_radius * k.sound_radius, owner: shooter });
+        }
+        let rk = sim::round::RoundK {
+            muzzle: k.muzzle,
+            max_range: k.max_range,
+            pierce: k.pierce,
+            arming_distance: k.arming_distance,
+            explosion_radius: k.radius,
+            launcher: k.launcher(),
+        };
+        match sim::round::Round::launch(&rk, s.from, s.dir, s.vel) {
+            Ok(round) => self.pending.push(Queued { round, item: s.item, id_type: s.id_type, k, shooter, owner: Some(REMOTE), tracer: s.tracer, net: true }),
+            Err(e) => return self.refuse(e),
+        }
+        // the fire anim (GetFireAnim(m_200 > 0): a remote's zoom not kept -- unzoomed)
+        if let Some(we) = self.equip.as_ref().and_then(|e| e.get(s.item)) {
+            mz.fire_anim(usize::MAX, &we.fire_anim, false, fire, Some(local), s.vel);
+        }
+    }
+
     /// (lane combat2) an AI SEAL's round through the same path (CZKit::Fire's direction already perturbed by the
     /// caller -- CSealCtrlAi::PerturbAimVector's, the AI lanes'): `shooter` its entity id, `owner` its free-walk
     /// index. Which AI fires and when is the AI's (its sightings, lane sense3; its shoot state, lane ai): no caller in
@@ -633,7 +675,7 @@ impl Combat {
         self.stats.seals[owner].stats.round_fired(ui::equip::is_primary(item), ui::equip::is_secondary(item), id_type);
         match sim::round::Round::launch(&rk, from, dir, carrier) {
             // (lane n37) an AI's kit's tracer count is not kept: its rounds take none (no flyout)
-            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner), tracer: 0 }),
+            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner), tracer: 0, net: false }),
             Err(e) => self.refuse(e),
         }
     }
@@ -709,7 +751,7 @@ impl Combat {
     pub fn land(&mut self, p: &mut crate::play::Play, mz: &mut client::mzanim::Mission) {
         let person = p.setup.mats.resolve(&self.person_name);
         for Landing { q, hits, owners, nodes } in std::mem::take(&mut self.landing) {
-            let Queued { mut round, item, id_type, k, shooter, owner: own, tracer } = q;
+            let Queued { mut round, item, id_type, k, shooter, owner: own, tracer, net } = q;
             self.rounds += 1;
             let imps = round.walk(&hits, &p.setup.mats, person, k.pierce);
             // (lane aibody10) HandleIntersections' end: MakeWeaponEventCallbacks(1) with m_framestartpos the fire position
@@ -765,6 +807,10 @@ impl Combat {
                         );
                         break 'body;
                     };
+                    // (lane n37) the remote's round: OnWeaponHit's damage is its own console's (the Hit it sends)
+                    if net {
+                        break 'body;
+                    }
                     if i == REMOTE {
                         self.remote_hit(&round, item, id_type, &k, shooter, &h.0, &mut first, p.ticks);
                         break 'body;
