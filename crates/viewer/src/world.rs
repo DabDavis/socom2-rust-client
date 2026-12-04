@@ -110,6 +110,25 @@ impl Scene {
                 rand
             }
         };
+        // (lane n37) the record's last [ms] Zr before the mission (a LAN record's): the stream at the first frame is the
+        // Zr's after its RandomizeOverlay -- the lobby's and the load's draws after LoadVehicles are wall-clock paced
+        let rand = match self.pre_zr {
+            Some((d, st, px)) => {
+                let at = client::tick::lcg_jump(st, px);
+                let mut s = rand;
+                let n = (0..50_000_000u64).find(|_| {
+                    let hit = s == at;
+                    s = s.wrapping_mul(client::tick::LCG_A).wrapping_add(1);
+                    hit
+                });
+                match n {
+                    Some(n) => eprintln!("[n37] the stream at the mission's first frame from the record's [ms] Zr ({d} draws, {px} pixels): {n} draws on from the seed's walk (LoadVehicles' and the fills')"),
+                    None => eprintln!("[n37] the record's [ms] Zr is not ahead of the seed's walk within 50 M draws: taken anyway"),
+                }
+                at
+            }
+            None => rand,
+        };
         m.start_free(free, maps, rand);
         m.noise_pixels = noise;
         // lane pworld12: CMission::LoadVehicles' CTurret::LoadTurrets and CVehicle::LoadVehicles (ai_turrets.rdr's and

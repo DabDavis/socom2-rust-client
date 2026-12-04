@@ -43,6 +43,9 @@ pub struct Frame {
     pub variants: Vec<sim::record::Variant>,
     /// (the recording suite) every SEAL's `[sim] S` line after the frame (`diverge::Seal`)
     pub seals: Vec<crate::diverge::Seal>,
+    /// (lane n37) the ZAnim commands ticked in the frame (`[fe] C`, PLAT_ZANIM_TRACE=4) as exec's trace writes them --
+    /// `anim seq pc ty done`, the command's name dropped -- every set's (the caller keeps the mission walk's)
+    pub cmds: Vec<String>,
 }
 
 /// A hit: (frame, victim id, shooter id, the victim alive after it).
@@ -79,6 +82,9 @@ struct Pending {
     vb_other: bool,
     held: Option<f32>,
     landing_rand: Vec<i32>,
+    /// (lane n37) the frame's `[fe] C` lines: its block is `[sim] F k`, the walk, then `[sim] I` -- the frame is pushed at
+    /// the I line, so they wait for it (put on the frame before, the walk of k was held to k - 1's)
+    cmds: Vec<String>,
 }
 
 fn hexf(s: &str) -> Option<f32> {
@@ -116,6 +122,38 @@ pub fn pre_draws(dir: &std::path::Path) -> Result<Vec<(u32, i32)>, String> {
         }
     }
     Ok(v)
+}
+
+/// (lane n37) The record's last `[ms] Zr` before its mission's first frame (`[sim] F 0`): rand's draws since the seed,
+/// the stream's state as CPipe::RandomizeOverlay begins, and its pixel count -- the stream exactly where the frame before
+/// the mission's first left it, whatever the front end drew (a LAN record traces only the PickVariant brackets' draws, so
+/// `pre_draws` cannot place it).
+pub fn pre_zr(dir: &std::path::Path) -> Result<Option<(u64, u64, u64)>, String> {
+    use std::io::BufRead;
+    let mut r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut last = None;
+    let mut buf = vec![];
+    loop {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let l = String::from_utf8_lossy(&buf);
+        let l = l.trim_end_matches(['\n', '\r']);
+        if l.starts_with("[sim] F ") {
+            break;
+        }
+        if let Some(x) = l.strip_prefix("[ms] Zr ") {
+            let w: Vec<&str> = x.split(' ').collect();
+            let d = w.get(1).and_then(|x| x.split_once(':')).and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
+            let st = w.get(2).and_then(|x| u64::from_str_radix(x, 16).ok());
+            let px = w.get(3).and_then(|x| x.parse().ok());
+            if let (Some(d), Some(st), Some(px)) = (d, st, px) {
+                last = Some((d, st, px));
+            }
+        }
+    }
+    Ok(last)
 }
 
 impl PadRec {
@@ -168,10 +206,16 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, remote: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, remote: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![], cmds: vec![] });
                 let p = std::mem::take(&mut pr.pending);
                 if let Some(f) = pr.frames.last_mut() {
                     (f.cam, f.aps, f.e_seen, f.top, f.variants, f.held, f.landing_rand) = (p.cam, p.aps, p.e_seen, p.top, p.variants, p.held, p.landing_rand);
+                    f.cmds = p.cmds;
+                }
+            } else if let Some(x) = l.strip_prefix("[fe] C ") {
+                let w: Vec<&str> = x.split(' ').collect();
+                if w.len() >= 6 && in_mission {
+                    pr.pending.cmds.push(format!("{} {} {} {} {}", w[0], w[1], w[2], w[3], w[5]));
                 }
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)

@@ -3319,6 +3319,9 @@ pub struct Mission {
     pub sound: Option<Box<ui::sound::Sounds>>,
     pub cues: Vec<(i8, Option<String>)>,
     pub cue_at: usize,
+    /// (lane n37) the record-free walk's trace lines (exec's `anim seq pc ty done`), kept when `Some` for the caller to
+    /// take (the viewer holds them to a record's `[fe] C` lines); None: dropped as the walk ends
+    pub walk_lines: Option<Vec<String>>,
     /// Lane M12: the frame the particles, the rand stream and the jukebox stop being held (the
     /// record's first shot: `first_shot`), and the frames past it.
     pub hold_until: Option<u32>,
@@ -3508,6 +3511,7 @@ impl Mission {
             }
         }
         let mut m = Mission {
+            walk_lines: None,
             z,
             nodes: Nodes::default(),
             effect: PipeEffect::default(),
@@ -4314,6 +4318,9 @@ impl Mission {
                 *f.refused.entry(r).or_default() += 1;
             }
             self.stats.computed += mine.len();
+            if let Some(w) = self.walk_lines.as_mut() {
+                w.extend(mine);
+            }
             self.after_jb = 0;
             return self.particle_free(tree, rec);
         }

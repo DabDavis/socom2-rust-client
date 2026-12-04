@@ -224,6 +224,10 @@ struct Scene {
     /// before LoadVehicles' first (the front end's): the mission's start takes the stream from there
     pre_draws: Option<Vec<(u32, i32)>>,
     seed_skip: Option<usize>,
+    /// (lane n37) `--pad-rec`'s last `[ms] Zr` before the mission (`padrec::pre_zr`, a LAN record's: none in the suite's):
+    /// the mission's first frame takes the stream from it (`world_start`) -- what the front end, the lobby and the load
+    /// drew after LoadVehicles is wall-clock paced (ckl1: 17,071 draws more than the seed's walk)
+    pre_zr: Option<(u64, u64, u64)>,
     /// (lane ai28) each AI's look after InitAiBrain's ClearLook (mstart_made's draws), by name
     ai_brain: std::collections::HashMap<Vec<u8>, Result<sim::goal::Look, String>>,
     /// lane sense5: the AI event pool and the AIs' hearing
@@ -357,6 +361,7 @@ impl Scene {
             blink_made: Default::default(),
             pre_draws: None,
             seed_skip: None,
+            pre_zr: None,
             ai_brain: Default::default(),
             hear: Default::default(),
             sn4_far: None,
@@ -4022,6 +4027,7 @@ fn main() {
                         Ok(v) => s.pre_draws = Some(v),
                         Err(e) => eprintln!("[pw] the record's draws before the mission not read: {e}"),
                     }
+                    s.pre_zr = padrec::pre_zr(std::path::Path::new(d)).ok().flatten();
                 }
                 match s.computed_start(&db, seed) {
                     Ok((seals, aim, _, teams, rand)) => {
@@ -4217,6 +4223,7 @@ fn main() {
                 Ok(v) => s.pre_draws = Some(v),
                 Err(e) => eprintln!("[pw] the record's draws before the mission not read: {e}"),
             }
+            s.pre_zr = padrec::pre_zr(std::path::Path::new(d)).ok().flatten();
         }
         if let Some((_, l)) = &fe_deploy {
             // as the headless DEPLOY: LoadThreadEntry's doSetupBuffers reads no dyntex.rdr
@@ -4464,6 +4471,10 @@ fn main() {
             }
             let mut rec_hits: Vec<padrec::Hit> = vec![];
             let mut rec_cast_parted = 0u32;
+            // (lane n37) the mission walk's commands against the record's `[fe] C` lines, frame by frame: frames compared,
+            // equal, the first that differs (its frame and what each side ran there)
+            // (frame 0 is not compared: the record's holds the mission start's walk, run before the first play frame)
+            let mut walk_cmp: (usize, usize, Vec<String>) = (0, 0, vec![]);
             let mut rec_parted = 0u32;
             let mut rec_ran = 0u32;
             let mut ms_agreed = true;
@@ -4881,6 +4892,12 @@ fn main() {
                     pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
                     pad.raw[2] = std::env::var("AI9_TURN_RAW").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
                 }
+                if padrec.is_some()
+                    && let Some(m) = s.mz.as_mut()
+                    && m.walk_lines.is_none()
+                {
+                    m.walk_lines = Some(vec![]);
+                }
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, frame_dt);
                 sim_s += t0.elapsed().as_secs_f64();
@@ -4888,6 +4905,46 @@ fn main() {
                 s.state_dump(&p, k, &mut dump);
                 if let Some(r) = padrec.as_ref() {
                     rec_ran = k + 1;
+                    // (lane n37) the walk's commands this frame against the record's, the mission's anims only (the
+                    // record's trace holds the HUD's and menus' sets too)
+                    if let Some(m) = s.mz.as_mut()
+                        && let Some(w) = m.walk_lines.as_mut()
+                    {
+                        // the walk's, then what ran after it this frame (the game's code activating anims)
+                        let mut ours = std::mem::take(w);
+                        ours.extend(m.z.trace.as_mut().map(std::mem::take).unwrap_or_default());
+                        let known: std::collections::HashSet<String> =
+                            (0..m.z.anims.len()).filter_map(|a| m.z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned())).collect();
+                        let rec: Vec<&String> = r.frames[k as usize].cmds.iter().filter(|c| c.split(' ').next().is_some_and(|a| known.contains(a))).collect();
+                        // (lane n37, lane-only) N37_WALK_DUMP=<file>: both sides' lines by frame
+                        if let Ok(path) = std::env::var("N37_WALK_DUMP") {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                for l in &ours {
+                                    let _ = writeln!(f, "{k} here {l}");
+                                }
+                                for l in &rec {
+                                    let _ = writeln!(f, "{k} rec {l}");
+                                }
+                                let _ = writeln!(f, "{k} state {:016x}", m.ps.rand.state);
+                            }
+                        }
+                        if k == 0 {
+                        } else if ours.len() == rec.len() && ours.iter().zip(&rec).all(|(a, b)| a == *b) {
+                            walk_cmp.0 += 1;
+                            walk_cmp.1 += 1;
+                        } else if { walk_cmp.0 += 1; walk_cmp.2.len() < 4 } {
+                            let i = ours.iter().zip(&rec).position(|(a, b)| a != *b).unwrap_or(ours.len().min(rec.len()));
+                            let lo = i.saturating_sub(2);
+                            walk_cmp.2.push(format!(
+                                "frame {k}: command {i} of ours {} / the record's {}; ours {:?}, the record's {:?}",
+                                ours.len(),
+                                rec.len(),
+                                &ours[lo.min(ours.len())..(i + 3).min(ours.len())],
+                                &rec[lo.min(rec.len())..(i + 3).min(rec.len())]
+                            ));
+                        }
+                    }
                     if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_ref())
                         && let Some(t) = ms.report(mz, k as usize + 1, false)
                     {
@@ -5135,6 +5192,14 @@ fn main() {
                 eprintln!("[vlan] the player's ticks done; waiting for the harness");
                 let _ = h.join();
                 eprintln!("[vlan] the harness ended");
+            }
+            if walk_cmp.0 > 0 {
+                eprintln!(
+                    "[n37] the mission walk's commands against the record's [fe] C lines (frames 1 on): {} of {} frames equal; the first differences:{}",
+                    walk_cmp.1,
+                    walk_cmp.0,
+                    walk_cmp.2.iter().map(|d| format!("\n  {d}")).collect::<String>()
+                );
             }
             // (lane n25) the remote SEAL's body against the record's S line (where each frame started)
             if let Some(l) = s.lanr.as_mut()
@@ -6251,7 +6316,16 @@ fn mstart_offset(entries: &[sim::mstart::Entry], maps: &sim::aimap::AiMaps, lcg:
         if r.is_some_and(|r| site.iter().any(|(k, c)| *k != u32::MAX && c == r)) {
             continue;
         }
-        if site.get(&0x200) == site.get(&0x201) || site.get(&0x100).is_some_and(|a| Some(a) == site.get(&0x101)) {
+        if site.get(&0x200).is_some_and(|a| Some(a) == site.get(&0x201)) || site.get(&0x100).is_some_and(|a| Some(a) == site.get(&0x101)) {
+            continue;
+        }
+        // (lane n37) no AI role (an MP map's LAN round: the player's making alone, three draws): any three distinct sites
+        // fit it (ckl1's CAppCamera StopShake pair after a CPad draw, offset 3). The round's other SEAL is made at once
+        // after with the same three sites (ckl1 17066-17068 the host's, 17069-17071 the joiner's: the first's CBlink, 2 +
+        // 6 x 0.6054 s, is the record's first blink at frame 223) -- the match must be followed by its repeat
+        if !site.contains_key(&0x200)
+            && (pre.len() < off + 2 * n || pre[off..off + n].iter().zip(&pre[off + n..off + 2 * n]).any(|(a, b)| a.0 != b.0))
+        {
             continue;
         }
         return Some(off);
