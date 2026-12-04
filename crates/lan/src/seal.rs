@@ -122,6 +122,11 @@ pub struct Remote {
     /// `func_00547AA0(body, m_76, 0)`). The killer's stats are the caller's (`CSealStats::Kill` counts on the killer's
     /// own console only: StatCounts, `seal == ftsGetPlayer()` online).
     pub credited: Option<u32>,
+    /// (lane n37) The frame parked after the body's PreTick ([`Remote::frame_pre`]): the input and PreTick's half, for
+    /// [`Remote::frame_rest`] -- the scheduler runs every entity's PreTick (1.0) before the scripts (3.0) and the Ticks
+    /// (4.6), and a remote's first PreTick draws (ckl1's joiner, frame 0: SEAL 3's three PickVariants before the walk's
+    /// firey_flames WAIT)
+    pub parked: Option<(Input, Result<Box<sim::play::PreMid>, sim::play::Frame>)>,
 }
 
 /// (lane n29) `CEntity::invalidId`: the id a destroyed SEAL keeps (the records' 4294967295).
@@ -209,7 +214,7 @@ impl Remote {
         let vu0 = sim::body::Vu0::new(&ovl.ftscore).ok_or("the VU0 microcode")?;
         let p = cast.chars.types[ty].health;
         let health = sim::damage::Health { ffc: p[0], armor: p[1], max: p[2], health: 1.0, alive: true };
-        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made, destroyed: false, fc4: 255, credited: None })
+        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat, made, destroyed: false, fc4: 255, credited: None, parked: None })
     }
 
     /// (lane n5) `IncrementalUpdateRemoteSeal(field)` for the fields the body keeps apart from the object (`field` -1:
@@ -404,6 +409,15 @@ impl Remote {
     /// One frame of the receiving game: the object's fields, CRemoteCtrl::PreTick's ease (`ease`: the factor of
     /// the frame's net time, [`remote::Ease`]), then the body's tick.
     pub fn frame(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, data: &[u8], ease: f32, dt: f32) -> R<sim::play::Frame> {
+        self.frame_pre(world, assets, data, ease, dt)?;
+        self.frame_rest(world, assets)
+    }
+
+    /// (lane n37) [`Remote::frame`] up to the end of the body's PreTick (the object's fields, CRemoteCtrl::PreTick's ease
+    /// and aim, the body's PreTick): parked for [`Remote::frame_rest`]. PreTick's draws are kept on `player.rand` (the
+    /// Tick half runs on a new context, as the local player's `resume_pre`).
+    pub fn frame_pre(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, data: &[u8], ease: f32, dt: f32) -> R<()> {
+        self.parked = None;
         self.update(data)?;
         let mut tg = Target::of(data);
         tg.pos = self.net_pos;
@@ -451,7 +465,48 @@ impl Remote {
         inp.options = None;
         inp.ai = Some(([tg.throttle[0], tg.throttle[1], tg.throttle[2], 0.0], Some(data[0x7f] as i32), [0.0; 3], [0.0; 3]));
         p.body.fall_health = Some(self.health);
-        let r = p.tick(&st, &mut col, &mut self.vu0, &inp);
+        let r = p.tick_first_pre(&st, &mut col, &mut self.vu0, &inp);
+        if let Some(d) = st.cx.draws.borrow_mut().take() {
+            match d.live {
+                Some(l) => p.rand = l,
+                None => {
+                    for _ in 0..d.taken {
+                        p.rand.rand();
+                    }
+                }
+            }
+        }
+        let half = match r {
+            Ok(sim::play::PreHalf::Pre(pm)) => Ok(pm),
+            Ok(sim::play::PreHalf::Done(o)) => Err(o),
+            Err(e) => {
+                if let Some(h) = p.body.fall_health.take() {
+                    self.health = h;
+                }
+                return Err(e.to_string());
+            }
+        };
+        self.parked = Some((inp, half));
+        Ok(())
+    }
+
+    /// (lane n37) The rest of the frame [`Remote::frame_pre`] parked: the body's Tick, CollidePlayers (its online
+    /// targets as `player.online` holds them now) and the post ticks.
+    pub fn frame_rest(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets) -> R<sim::play::Frame> {
+        let (inp, half) = self.parked.take().ok_or("the remote SEAL's Tick with no PreTick parked")?;
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut col = sim::collide::Collide::new(world, assets);
+        col.materials = Some(&self.setup.mats);
+        let p = &mut self.player;
+        let r = match half {
+            Err(o) => Ok(o),
+            Ok(pm) => match p.tick_first_rest(&st, &mut col, &mut self.vu0, &inp, *pm) {
+                Ok(sim::play::Half::Done(o)) => Ok(o),
+                Ok(sim::play::Half::Mid(m)) => p.tick_second(&st, &mut col, &mut self.vu0, &inp, *m),
+                Err(e) => Err(e),
+            },
+        };
         if let Some(h) = p.body.fall_health.take() {
             self.health = h;
         }

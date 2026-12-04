@@ -190,15 +190,18 @@ pub(crate) struct Body {
     pub gone: Option<usize>,
     /// (lane n35) the object as the last frame took it (RemoteRespawn's ReCreate makes the SEAL over from it)
     pub last_obj: Option<Vec<u8>>,
+    /// (lane n37) the frame's record pose lines, held from [`Body::tick_pre`] to [`Body::tick_rest`] (Some: a PreTick ran)
+    pub pending_pose: Option<Option<std::collections::BTreeMap<i32, PartBits>>>,
 }
 
 impl Body {
-    /// One frame of the remote SEAL: made on the object's first state (CreateRemoteSeal, its fields), else the frame's
-    /// field updates and Push Blends taken up, then CRemoteCtrl::PreTick's ease (the frame's net time) and the body's
-    /// tick with the local SEAL in its online CollidePlayers targets (`local`: its id, its node's place as the last
-    /// frame ended, its state and weapon weight after its own Tick this frame).
+    /// One frame of the remote SEAL, its PreTick half: made on the object's first state (CreateRemoteSeal, its fields),
+    /// else the frame's field updates and Push Blends taken up, then CRemoteCtrl::PreTick's ease (the frame's net time)
+    /// and the body's PreTick -- at the entities' PreTick (1.0), before the frame's scripts (lane n37: a remote's first
+    /// PreTick draws). [`Body::tick_rest`] runs its Tick after the local SEAL's. `rand`: the game's one stream (the
+    /// mission's), drawn from where no record's draws are queued.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn tick(
+    pub(crate) fn tick_pre(
         &mut self,
         files: &mut gamez::files::Files,
         ovl: &overlay::Overlays,
@@ -208,8 +211,9 @@ impl Body {
         index: u16,
         o: &RecObj,
         dt: f32,
-        local: Option<(u32, [f32; 3], i32, f32)>,
+        rand: Option<&mut client::particles::Rand>,
     ) {
+        self.pending_pose = None;
         if self.refused.is_some() {
             return;
         }
@@ -240,16 +244,6 @@ impl Body {
                 r.player.stream = Some(st);
             }
             let e = self.ease.take(o.now, dt);
-            r.player.online = local.map(|(id, pos, state, weight)| {
-                let me = r.player.pos;
-                let d = [pos[0] - me[0], pos[1] - me[1], pos[2] - me[2]];
-                let other = sim::players::Other { active: true, state, weight, pos, ai: false, carries_me: false, carried_by_me: false };
-                sim::play::OnlineTargets {
-                    targets: vec![sim::players::Target { id, ty: 2, dist_sq: d[0] * d[0] + d[1] * d[1] + d[2] * d[2], seal: Some(other) }],
-                    check: true,
-                    meet: 0.65,
-                }
-            });
             if let Some(rf) = o.lod {
                 let ours = self.lod.map(|(i, l, rc)| (i as u8) << 1 | (l as u8) << 2 | (rc as u8) << 3);
                 let same = ours == Some(rf & 0xE);
@@ -266,8 +260,58 @@ impl Body {
                 }
                 None => self.lod_frames.1 += 1,
             }
-            r.frame(world, assets, &o.obj, e, dt)?;
-            if let Some(rp) = o.pose.as_ref() {
+            let shared = self.stream.is_none().then_some(rand).flatten();
+            Self::drawn(r, shared, |r| r.frame_pre(world, assets, &o.obj, e, dt))
+        })();
+        match r {
+            Ok(()) => self.pending_pose = Some(o.pose.clone()),
+            Err(e) => {
+                eprintln!("[n25] the remote SEAL's body refused after {} frames: {e} -- its place from the record's S line from here", self.frames);
+                self.refused = Some(e);
+            }
+        }
+    }
+
+    /// (lane n37) `f` on the remote with its PickVariant drawing the game's one stream `g` (when given): the stream in,
+    /// then out with its draws counted.
+    fn drawn<T>(r: &mut lan::seal::Remote, g: Option<&mut client::particles::Rand>, f: impl FnOnce(&mut lan::seal::Remote) -> Result<T, String>) -> Result<T, String> {
+        let Some(g) = g else { return f(r) };
+        r.player.rand = sim::ai::Lcg(g.state);
+        let out = f(r);
+        let mut n = 0u64;
+        let mut x = sim::ai::Lcg(g.state);
+        while x.0 != r.player.rand.0 && n < 4096 {
+            x.rand();
+            n += 1;
+        }
+        g.state = r.player.rand.0;
+        g.draws += n;
+        out
+    }
+
+    /// The remote SEAL's Tick half (after the local SEAL's Tick): its online CollidePlayers target the local SEAL
+    /// (`local`: its id, its node's place as the last frame ended, its state and weapon weight after its own Tick this
+    /// frame), then the body's Tick and post ticks; its parts checked against the record's pose lines.
+    pub(crate) fn tick_rest(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, local: Option<(u32, [f32; 3], i32, f32)>, rand: Option<&mut client::particles::Rand>) {
+        let Some(pose) = self.pending_pose.take() else { return };
+        if self.refused.is_some() {
+            return;
+        }
+        let r = (|| -> Result<(), String> {
+            let r = self.remote.as_mut().ok_or("no remote SEAL")?;
+            r.player.online = local.map(|(id, pos, state, weight)| {
+                let me = r.player.pos;
+                let d = [pos[0] - me[0], pos[1] - me[1], pos[2] - me[2]];
+                let other = sim::players::Other { active: true, state, weight, pos, ai: false, carries_me: false, carried_by_me: false };
+                sim::play::OnlineTargets {
+                    targets: vec![sim::players::Target { id, ty: 2, dist_sq: d[0] * d[0] + d[1] * d[1] + d[2] * d[2], seal: Some(other) }],
+                    check: true,
+                    meet: 0.65,
+                }
+            });
+            let shared = self.stream.is_none().then_some(rand).flatten();
+            Self::drawn(r, shared, |r| r.frame_rest(world, assets))?;
+            if let Some(rp) = pose.as_ref() {
                 let mut whole = true;
                 for (id, (pos, rot, nt)) in rp {
                     let Some(q) = r.player.ps.parts.part(*id as usize) else { continue };

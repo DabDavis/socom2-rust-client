@@ -1469,10 +1469,10 @@ impl Scene {
         );
     }
 
-    /// (lane n26) A LAN round's remote SEAL's frame (`lanremote`): the frame's object -- the record's, or the live harness's
-    /// (every field taken up) -- its body ticked with the local SEAL as its online CollidePlayers target (its node's place
-    /// as the last frame ended, `local_pos`), then its posed body handed to the camera's reticle cast.
-    fn lan_frame(&mut self, p: &mut play::Play, local_pos: [f32; 3], dt: f32) {
+    /// (lane n37) A LAN round's remote SEAL's PreTick (`lanremote::Body::tick_pre`), at the entities' PreTick after the
+    /// local SEAL's and before the frame's scripts: the frame's object -- the record's, or the live harness's (every
+    /// field taken up; the state numbered `ticks`, the frame not yet counted) -- taken up and the body's PreTick run.
+    fn lan_pre(&mut self, p: &mut play::Play, dt: f32) {
         let Some(mut l) = self.lanr.take() else { return };
         if self.collide.lan.is_some() {
             let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
@@ -1480,7 +1480,7 @@ impl Scene {
                 // (lane n28) its PickVariant draws the record's for the frame, as the player's are live (`rec_draws`)
                 Some(v) => {
                     let draws = l.objs.get(k).and_then(|o| o.as_ref()).map(|o| o.draws.clone()).unwrap_or_default();
-                    let n = p.ticks.saturating_sub(1) as usize;
+                    let n = p.ticks as usize;
                     // (lane n35) the Push Blends of the updates through this state: PushBlendPacketHandler on the other
                     // side's SEAL (its flinch, WeaponHitAnim's message), as the record's path takes them
                     let mut blends = vec![];
@@ -1502,8 +1502,23 @@ impl Scene {
             l.body.lod = self.lod.remote.map(|f| (f & sim::tlist::LOD_INTERP != 0, f & sim::tlist::LOD_LEAN != 0, f & sim::tlist::LOD_RECOIL != 0));
             if let (Some(o), Some(w)) = (o, self.world.as_ref()) {
                 let db = self.hud.db.clone().unwrap_or_default();
+                let rand = self.mz.as_mut().filter(|m| m.free.is_some()).map(|m| &mut m.ps.rand);
+                l.body.tick_pre(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &o, dt, rand);
+            }
+        }
+        self.lanr = Some(l);
+    }
+
+    /// (lane n26) A LAN round's remote SEAL's frame (`lanremote`): the frame's object -- the record's, or the live harness's
+    /// (every field taken up) -- its body ticked with the local SEAL as its online CollidePlayers target (its node's place
+    /// as the last frame ended, `local_pos`), then its posed body handed to the camera's reticle cast.
+    fn lan_frame(&mut self, p: &mut play::Play, local_pos: [f32; 3]) {
+        let Some(mut l) = self.lanr.take() else { return };
+        if self.collide.lan.is_some() {
+            if let Some(w) = self.world.as_ref() {
                 let me = p.player.collide_other(false);
-                l.body.tick(&mut self.files, &self.ovl, &mut self.engine.assets, w, &db, l.idx, &o, dt, Some((l.pid, local_pos, me.state, me.weight)));
+                let rand = self.mz.as_mut().filter(|m| m.free.is_some()).map(|m| &mut m.ps.rand);
+                l.body.tick_rest(w, &self.engine.assets, Some((l.pid, local_pos, me.state, me.weight)), rand);
             }
             self.lanr = Some(l);
             self.lan_credit(p);
@@ -1720,6 +1735,8 @@ impl Scene {
             p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
         }
         rand_out(p, &mut self.mz, "PreTick");
+        // (lane n37) the remote SEAL's PreTick after the local SEAL's (the entities' order), before the scripts
+        self.lan_pre(p, dt);
         p.split_pre = false;
         let walked = p.parked_pre.is_some();
         if walked {
@@ -2041,7 +2058,7 @@ impl Scene {
         // AI deaths' falls
         // (lane n26) a LAN round's remote SEAL ticked after the frame's SEALs (made after the local one), before the camera
         // casts its reticle (CAppCamera's CheckDIShoot meets its body)
-        self.lan_frame(p, local_pos, dt);
+        self.lan_frame(p, local_pos);
         self.combat_land(p);
         // (lane n33) the Hits this frame's rounds reported on the remote SEAL: to the live harness (sent in the update
         // after the frame's last tick), else dropped
