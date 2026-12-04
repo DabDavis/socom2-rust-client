@@ -1804,6 +1804,9 @@ pub struct MHost<'a> {
     /// Lane M15: the world's collision (OBJECT_MOTION's walls), and the walk's `[rand]` / `[di] I`
     /// lines taken so far by the walk's line they precede.
     pub walls: Option<&'a mut WallsFn>,
+    /// (lane n40) the world's altitude probe (CGrid::GetAltitude over the world's collision): OBJECT_MOTION's ground where
+    /// the AI maps have none (ftsGetAltitudeApprox's CWorld::GetAltitude)
+    pub world_alt: Option<&'a mut AltFn>,
     /// Lane pworld6: the world camera's parameters CAMERA_PARAMS runs on (`None`: the command fed).
     pub campar: Option<&'a mut crate::camparams::CamPar>,
     /// Lane pworld6: PlayMPEG's toggle (`None`: the UI command fed or refused).
@@ -2276,10 +2279,30 @@ impl Host for MHost<'_> {
                 }
                 Ok(Some(([pos[0], alt, pos[2]], [0.0, 1.0, 0.0], liquid, material as u32)))
             }
-            // the world's own altitude (CWorld::GetAltitude, LowestGround): not here
+            // (lane n40) ftsGetAltitudeApprox's fallback: CWorld::GetAltitude(pos, h, true) -- the vertical through the point
+            // over the world's collision (characters not hit: SetIntersectCharacters(false)), GetHighestAltitude(pos, h):
+            // the highest hit no more than h over it, or none. ckl1's host 2162: a shell bounced off a wall where no AI
+            // map reaches (refused there, its motion ended 21 frames early)
             None => {
-                self.stats.ground.1 += 1;
-                Err(format!("the world's altitude at {pos:?} (the AI maps have none)"))
+                let Some(alt) = self.world_alt.as_mut() else {
+                    self.stats.ground.1 += 1;
+                    return Err(format!("the world's altitude at {pos:?} (the AI maps have none, the world's probe not given)"));
+                };
+                let hits = alt(pos)?;
+                let set = sim::collide::Set { word0: 2, tail: pos, tip: pos, buf: 256, mask: u32::MAX, ignore: None, hits };
+                match set.highest(pos, h) {
+                    Some(hit) => {
+                        let material = mats.of_poly((hit.flags >> 10) & 0xFF);
+                        let liquid = mats.ex(material).liquid;
+                        if liquid {
+                            self.stats.ground.2 += 1;
+                        } else {
+                            self.stats.ground.0 += 1;
+                        }
+                        Ok(Some((hit.pos, hit.norm, liquid, material as u32)))
+                    }
+                    None => Ok(None),
+                }
             }
         }
     }
@@ -3685,6 +3708,7 @@ impl Mission {
             aimaps: None,
             materials: None,
             walls: None,
+            world_alt: None,
             rand_used: BTreeMap::new(),
             seed: None,
             di_used: BTreeMap::new(),
@@ -3755,6 +3779,7 @@ impl Mission {
             aimaps: self.aimaps.as_mut(),
             materials: self.materials.as_ref(),
             walls: self.walls.as_deref_mut(),
+            world_alt: self.altitude.as_deref_mut(),
             rand_used: BTreeMap::new(),
             seed: self.seed,
             di_used: BTreeMap::new(),
@@ -4126,6 +4151,7 @@ impl Mission {
             aimaps: self.aimaps.as_mut(),
             materials: self.materials.as_ref(),
             walls: self.walls.as_deref_mut(),
+            world_alt: self.altitude.as_deref_mut(),
             rand_used: BTreeMap::new(),
             seed: self.seed,
             di_used: BTreeMap::new(),
