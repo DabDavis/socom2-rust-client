@@ -559,6 +559,11 @@ that cannot fail will lie).
     aiteam_08 stayed the load's unknown (1,537 refused frame-anims on ckl1's joiner) and its player was never hit. A new
     sink in `vlan_join` needs its record-path twin, numbered the same way (an update before `[sim] F k` is frame k's).
     The host's record path cannot show this (the master receives neither): run BOTH sides' record paths, not only rr.
+  - (lane n42) **A record's traced draws are a check, never a second stream**: queuing a SEAL's draws on a stream of its
+    own (re-seeded to the record's state each time) keeps its picks right and silently leaves the game's ONE stream
+    unmoved -- every later caller in the frame then takes the wrong draw (ctc4's joiner: firey_flames' random WAIT
+    54 frames late, read as a script bug). When an effect's timing is off, recompute the frame's draws from the record's
+    `[ms] Zr` state and match its `[rand]`/`[ms] Zc` callers (addr2line on n13's clock7) to see whose draw it took.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
