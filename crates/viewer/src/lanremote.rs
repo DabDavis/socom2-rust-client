@@ -225,6 +225,10 @@ pub(crate) struct Body {
     pub last_obj: Option<Vec<u8>>,
     /// (lane n37) the frame's record pose lines, held from [`Body::tick_pre`] to [`Body::tick_rest`] (Some: a PreTick ran)
     pub pending_pose: Option<Option<std::collections::BTreeMap<i32, PartBits>>>,
+    /// (lane n43) its place as the frame began, before CRemoteCtrl::PreTick's ease: the m_posW UpdateTargetList left for
+    /// the online CollidePlayers' m_distSq (`tick_rest`). Measured after the ease, the distance parted from the game's at
+    /// the first contact and ctc4's joiner pushed the remote off a wall a frame early (1458: 0.467).
+    pub start_pos: Option<[f32; 3]>,
 }
 
 impl Body {
@@ -304,6 +308,7 @@ impl Body {
                 }
                 None => self.lod_frames.1 += 1,
             }
+            self.start_pos = Some(r.player.pos);
             let shared = Self::shares(&self.stream).then_some(rand).flatten();
             Self::drawn(r, shared, |r| r.frame_pre(world, assets, &o.obj, e, dt))
         })();
@@ -348,8 +353,8 @@ impl Body {
         }
         let r = (|| -> Result<(), String> {
             let r = self.remote.as_mut().ok_or("no remote SEAL")?;
+            let me = self.start_pos.take().unwrap_or(r.player.pos);
             r.player.online = local.map(|(id, pos, state, weight)| {
-                let me = r.player.pos;
                 let d = [pos[0] - me[0], pos[1] - me[1], pos[2] - me[2]];
                 let other = sim::players::Other { active: true, state, weight, pos, ai: false, carries_me: false, carried_by_me: false };
                 sim::play::OnlineTargets {
