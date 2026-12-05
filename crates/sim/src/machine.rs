@@ -571,6 +571,9 @@ pub struct Stream {
     /// Draws made past the queue (none in the record): from the stream as it stood.
     pub past: usize,
     pub first_diff: Option<String>,
+    /// (lane n42) The draws come from the stream as it stands (the game's one stream, shared with every other caller);
+    /// the queue's states are not taken, its values only checked.
+    pub check_only: bool,
 }
 
 impl Stream {
@@ -583,7 +586,9 @@ impl Stream {
             }
             return l.rand();
         };
-        *l = crate::ai::Lcg(st);
+        if !self.check_only {
+            *l = crate::ai::Lcg(st);
+        }
         let r = l.rand();
         self.made += 1;
         if r == v {

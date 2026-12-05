@@ -275,9 +275,13 @@ impl Body {
             }
             let r = self.remote.as_mut().unwrap();
             // (lane n27) the frame's draws on the body's stream (re-seeded to the record's state before each, checked)
+            // (lane n42) with the game's one stream given they are drawn from it, the record's only checked: the remote's
+            // PickVariant draws are the mission stream's (ctc4's joiner: its three picks at frame 0 come before the scripts'
+            // WAIT -- re-seeded on a stream of its own they moved nothing, and firey_flames' wait took the picks' draw)
             if !o.draws.is_empty() || self.stream.is_some() {
                 let st = self.stream.get_or_insert_with(Default::default).clone();
                 st.borrow_mut().queue.extend(o.draws.iter().copied());
+                st.borrow_mut().check_only = rand.is_some();
                 r.player.stream = Some(st);
             }
             let e = self.ease.take(o.now, dt);
@@ -300,7 +304,7 @@ impl Body {
                 }
                 None => self.lod_frames.1 += 1,
             }
-            let shared = self.stream.is_none().then_some(rand).flatten();
+            let shared = Self::shares(&self.stream).then_some(rand).flatten();
             Self::drawn(r, shared, |r| r.frame_pre(world, assets, &o.obj, e, dt))
         })();
         match r {
@@ -310,6 +314,11 @@ impl Body {
                 self.refused = Some(e);
             }
         }
+    }
+
+    /// (lane n42) The remote draws on the game's one stream: no record's draws queued, or queued only to be checked.
+    fn shares(stream: &Option<std::rc::Rc<std::cell::RefCell<sim::machine::Stream>>>) -> bool {
+        stream.as_ref().is_none_or(|s| s.borrow().check_only)
     }
 
     /// (lane n37) `f` on the remote with its PickVariant drawing the game's one stream `g` (when given): the stream in,
@@ -349,7 +358,7 @@ impl Body {
                     meet: 0.65,
                 }
             });
-            let shared = self.stream.is_none().then_some(rand).flatten();
+            let shared = Self::shares(&self.stream).then_some(rand).flatten();
             Self::drawn(r, shared, |r| r.frame_rest(world, assets))?;
             if let Some(rp) = pose.as_ref() {
                 let mut whole = true;
