@@ -569,6 +569,10 @@ that cannot fail will lie).
     per-frame dump in it, run under both, named the difference at once (the online CollidePlayers' m_distSq measured
     after PreTick's ease; the game's is the frame start's m_posW, `Body::start_pos`). A wrong input can sit unseen for
     hundreds of frames until a threshold (the wall push) turns it into a place.
+  - (lane n44) **A check's queue must widen with the model**: when a lane models a new draw (n40's remote blink), the
+    filter that queues the record's values for checking (`record_objects`' callers) needs that caller too -- otherwise the
+    check reports the right draw as 'not in the record' and reads as a stream bug. Count the record's draws for that SEAL
+    by caller (`w<id + 1>`, callers.txt) and match the model's list before chasing one.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
