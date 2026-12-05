@@ -564,6 +564,11 @@ that cannot fail will lie).
     unmoved -- every later caller in the frame then takes the wrong draw (ctc4's joiner: firey_flames' random WAIT
     54 frames late, read as a script bug). When an effect's timing is off, recompute the frame's draws from the record's
     `[ms] Zr` state and match its `[rand]`/`[ms] Zc` callers (addr2line on n13's clock7) to see whose draw it took.
+  - (lane n43) **When a held model and the viewer disagree, diff their INPUTS, not their outputs**: `lan`'s tests/seal.rs
+    held the remote's body bit-exact on ctc4 while the viewer parted at 1458 -- the same `lan::seal::Remote`, so one
+    per-frame dump in it, run under both, named the difference at once (the online CollidePlayers' m_distSq measured
+    after PreTick's ease; the game's is the frame start's m_posW, `Body::start_pos`). A wrong input can sit unseen for
+    hundreds of frames until a threshold (the wall push) turns it into a place.
 - **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
   - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
     makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
