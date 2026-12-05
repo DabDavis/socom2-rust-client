@@ -55,8 +55,9 @@ fn pose_parts(line: &str) -> Option<std::collections::BTreeMap<i32, PartBits>> {
 /// SEAL's `[sim] S` line; None before the object is made).
 ///
 /// (lane n27) `callers`: the record's `callers.txt` (each draw's ra0 named): the draws the remote SEAL's tick made
-/// (`w<index + 1>`) by PickVariant are its frame's `draws`; another caller's (the blink clock: Tick_0's, the LOD's) are
-/// not this body's to make.
+/// (`w<index + 1>`) by PickVariant are its frame's `draws`; (lane n44) and Tick_0's blink clock (`CZSealBody::Tick_0`),
+/// the body's since lane n40 -- left out, every blink went through the check as "a draw the record does not make"
+/// (ctc4's joiner from 1242: 18 of them; its host's 9 never checked at all).
 ///
 /// (lane n29) And the frame the object is gone at: rt_udp's silence over the record's own clock (`ui::netclock::silence`)
 /// closes the connection in an update, the remote client leaves there (`net::recv::Receiver::client_leaves`:
@@ -101,7 +102,7 @@ pub(crate) fn record_objects(log: &str, key: net::crypt::KeyPair, index: u16, ca
             } else {
                 let w: Vec<&str> = r.split(' ').collect();
                 let st = state.take();
-                let pick = w.first().and_then(|a| callers.get(*a)).is_some_and(|f| f.starts_with("CAnimTypeRec::PickVariant"));
+                let pick = w.first().and_then(|a| callers.get(*a)).is_some_and(|f| f.starts_with("CAnimTypeRec::PickVariant") || f.starts_with("CZSealBody::Tick_0"));
                 if let (true, Some(st), Some(v)) = (pick && w.get(3) == Some(&who.as_str()), st, w.get(4).and_then(|x| x.parse::<i32>().ok())) {
                     draws.push((st, v));
                 }

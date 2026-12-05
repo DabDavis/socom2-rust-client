@@ -1526,7 +1526,7 @@ impl Scene {
         if self.collide.lan.is_some() {
             let k = play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as usize;
             let o = match l.vlan.as_mut() {
-                // (lane n28) its PickVariant draws the record's for the frame, as the player's are live (`rec_draws`)
+                // (lane n28) its draws (PickVariant, the blink: lane n44) the record's for the frame, as the player's are live (`rec_draws`)
                 Some(v) => {
                     let draws = l.objs.get(k).and_then(|o| o.as_ref()).map(|o| o.draws.clone()).unwrap_or_default();
                     let n = p.ticks as usize;
@@ -5378,7 +5378,7 @@ fn main() {
                 lan_off.sort_by(|a, b| a.total_cmp(b));
                 let n = lan_off.len();
                 eprintln!(
-                    "[n25] the remote SEAL's body ({} frames ticked{}; its PickVariant draws {} made, {} equal{}) against the record's S lines (x z): {n} frames, median {:.3} p90 {:.3} max {:.3}",
+                    "[n25] the remote SEAL's body ({} frames ticked{}; its draws (PickVariant, the blink) {} made, {} equal{}) against the record's S lines (x z): {n} frames, median {:.3} p90 {:.3} max {:.3}",
                     lan_body.frames,
                     lan_body.refused.as_ref().map_or(String::new(), |e| format!(", refused: {e}")),
                     lan_body.draws.0,
