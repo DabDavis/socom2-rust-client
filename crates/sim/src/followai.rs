@@ -554,9 +554,13 @@ pub(crate) fn alert_tick(
     let fudge_w: Option<[f32; 3]> = None;
     if o.way {
         let w = way.ok_or("func_00557190 with no cause")?;
-        // SetThrottle(0, t * 0.95) and SetFudgeVelW (m_fudge_velW: ComputeNextPosition adds it to m_next_velw)
+        // SetThrottle(0, t * 0.95) and SetFudgeVelW (m_fudge_velW: ComputeNextPosition adds it to m_next_velw).
+        // (lane n46) SetThrottle writes the GOAL (`thg`), not the throttle the pulls read: cb-shoot-3's SEAL 4 at 1020,
+        // the record's `t` line after this tick thr 0.99988 / thg 0.94989, then PathFollowTick's PullAlong from
+        // m_throttle[0] 0.99988 (the `g` line 0.99991) and its own SetThrottle over the goal. Written into the throttle,
+        // the leg pulled from 0.94989 (0.96331) and the SEAL ran 3.6% slow.
         if let Some(t) = w.thg0 {
-            f.thr[0] = t;
+            f.thg[0] = t;
         }
         // (lane ai8) but CSealCtrlAi::Tick, at the head of the body's Tick (before ComputeNextPosition), sets m_fudge_velW
         // = m_780 (FudgeDecay's; no writer of m_780 on these paths: zero) unless m_3f4 is 5 -- the follow's mode is 6, a
@@ -1090,5 +1094,14 @@ pub fn frame(
             f.posttick_stance = Some(s);
         }
     }
-    Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: fudge, fudge_w: fudge_w.unwrap_or([0.0; 3]) })
+    Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: tick_fudge(6, fudge), fudge_w: fudge_w.unwrap_or([0.0; 3]) })
+}
+
+/// (lane n46) The fudge velocity the body's ComputeNextPosition reads: CSealCtrlAi::Tick, at the head of the body's
+/// Tick, runs FudgeDecay on m_780/m_78c/m_798 and sets `m_fudge_velM = m_78c` (and velW, velR) unless the AI mode
+/// `m_3f4` is 5 -- and nothing on these paths writes m_78c (zero), so what PreTick's SetFudgeVelM left (PathFollowTick's
+/// push back onto the leg) never reaches the body outside mode 5. cb-shoot-3's SEAL 4 at 1039: the record's `g` line
+/// fv (5, 0, 0), its `b` line velM.x -4.8678 with none of it (ours 0.1322 with it). Lane ai8 settled the velW twin.
+pub(crate) fn tick_fudge(mode: u8, pushed: [f32; 3]) -> [f32; 3] {
+    if mode == 5 { pushed } else { [0.0; 3] }
 }

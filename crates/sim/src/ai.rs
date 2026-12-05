@@ -64,6 +64,11 @@ pub struct Consts {
     /// 006501C8 (the pull's cone and reach), 006501D0 (the facing-away cap), 00650138 (PullTo's k),
     /// 0064FDA8 (the fudge push's cap), 0064FDC0 (a Navy SEAL's slow speed)
     pub leg_near: f32,
+    /// (lane n46) the push's own near: PathFollowTick's function-local `static float near = 0.5f + data_006501B0`
+    /// (5.5: the target's guarded init at 0x66B1E0, `lui 0x3f00` + `add.s`), NOT `leg_near` -- the leg's end test
+    /// reads data_006501B0 bare, the push this static. With 5.0 a SEAL 5.0-5.5 off its leg was pushed back at the
+    /// cap (cb-shoot-3's SEAL 4 at 1019: t 5.02, our fv.x -5, the record's `g` line fv 0)
+    pub push_near: f32,
     /// lane S13: the side step's limits (func_005698A0: data_00650180 the leg left under which it stops,
     /// 00650188 the time between picks, 00650190 / 00650198 its least and greatest size)
     pub strafe_end: f32,
@@ -112,6 +117,7 @@ impl Consts {
             bands: f32s(zsealetc, 0x0065_C700)?,
             timer_infinite: one(0x0065_A858)?,
             leg_near: one(0x0065_01B0)?,
+            push_near: 0.5f32 + one(0x0065_01B0)?,
             strafe_end: one(0x0065_0180)?,
             strafe_wait: one(0x0065_0188)?,
             strafe_lo: one(0x0065_0190)?,
@@ -591,7 +597,7 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         if dt_dot < i.dot_limit {
             thr[0] = saturate(thr[0], -c.away_cap, c.away_cap);
         }
-        if on_leg && !(t <= c.leg_near) {
+        if on_leg && !(t <= c.push_near) {
             let dir = sub(proj, i.pos);
             let (dx, dz) = normalize_xz(dir[0], dir[2]);
             let p = inv_dt * (dot(right, [dx, 0.0, dz]) * t);

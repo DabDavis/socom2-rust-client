@@ -316,7 +316,8 @@ fn finish(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al
             stance = Some(s);
         }
     }
-    Ok(Out { thr: f.thr, stance, step: 0, fudge_m, fudge_w })
+    // (lane n46) CSealCtrlAi::Tick's head wipes the pushed fudge outside mode 5 (`followai::tick_fudge`)
+    Ok(Out { thr: f.thr, stance, step: 0, fudge_m: followai::tick_fudge(mode, fudge_m), fudge_w })
 }
 
 /// CSealCtrl::CreepTick(dT, walk) as the controller's goal has it: none, StopThrottles(false) (the goals zero);
