@@ -36,8 +36,9 @@ pub const STEP_2: i32 = 2;
 pub const STEP_3: i32 = 3;
 pub const STEP_4: i32 = 4;
 pub const STEP_5: i32 = 5;
-/// GOAL_AVOID (ai_states.h's GOAL_TYPE)
-pub const GOAL_AVOID: i32 = 3;
+/// GOAL_AVOID (ai_states.h's GOAL_TYPE: NONE 0, SCAN 1, LOOK 2, MOVE 3, SHOOT 4, AVOID 5, RECOVER 6). (lane n47) 5,
+/// not 3 (GOAL_MOVE): Begin's SetGoalPos and Tick's ClearGoal name GOAL_AVOID -- unread until a follower's avoid ran.
+pub const GOAL_AVOID: i32 = 5;
 
 /// The state's own words: m_58 (the SEAL stepped away from, by id), m_phase, m_time, m_flags (bit 2: a goal
 /// direction kept), m_78 / m_goal / m_84 (the goal it displaced), m_6c (step 3's direction: set by nothing on the

@@ -59,6 +59,8 @@ pub const fn push_mask(kind: i32) -> u32 {
 
 pub const SCRIPT: i32 = 1;
 pub const HOLD: i32 = 2;
+/// (lane n47) AI_STATE_AVOID
+pub const AVOID: i32 = 3;
 pub const DEPLOY: i32 = 4;
 pub const SURRENDER: i32 = 6;
 pub const USEVEHICLE: i32 = 7;

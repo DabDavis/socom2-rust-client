@@ -2046,14 +2046,51 @@ impl Free {
                         rand,
                         k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)),
                         Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) }),
+                        None,
+                        None,
                     ) {
                         k.refused.get_or_insert(e);
                     }
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
+                    // (lane n47) CanPushAiState(AI_STATE_AVOID, 0) on the stack as the alert tick finds it (asked only by a push)
+                    let can = avoid_can_push(k);
                     let cg = Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) });
-                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg) {
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg, Some(&can), None) {
                         k.refused.get_or_insert(e);
+                    } else {
+                        // (lane n47) the push took: the stack's, the follow's SIGNAL_2, CAiSAvoid::Begin and its first Tick
+                        let top = on_top_of(&self.follow, i);
+                        if let Err(e) = avoid_push(k, &mut self.follow, &self.seals, maps, i, &c, top, dt, &mut *rand) {
+                            k.refused.get_or_insert(format!("PushAiState(AVOID): {e}"));
+                        }
+                    }
+                }
+                // (lane n47) the avoidance over a follow (CAiStateStack::Tick: its Tick, running or done -- the pop, the
+                // follow back on top and its dispatch; running, mode 1's frame: func_00567690 and CreepTick)
+                Some(sim::stack::AVOID) => {
+                    let r = (|| -> Result<(), String> {
+                        if am.is_some() || !self.follow.bodies.contains_key(&i) {
+                            return Err("over a follow behind an AI master, or no body: not carried".into());
+                        }
+                        let stack_before = k.stack.as_ref().map(|s| s.kinds.clone()).ok_or("the state stack")?;
+                        if avoid_tick(k, &mut self.follow, &self.seals, i, dt)? {
+                            let top = on_top_of(&self.follow, i);
+                            avoid_pop(k, &mut self.follow, i, &c, top, &mut *rand)?;
+                            if k.stack.as_ref().map(|s| s.top()) != Some(sim::stack::FOLLOW) {
+                                return Err("the pop left no follow on top".into());
+                            }
+                            let cg = Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) });
+                            follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg, None, Some((sim::stack::AVOID, &stack_before)))?;
+                        } else {
+                            let av = aware.map(|a| a.1);
+                            let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                            goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, target(i).map(|v| v.valid), dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        k.refused.get_or_insert(format!("CAiSAvoid: {e}"));
                     }
                 }
                 Some(sim::stack::FOLLOW) => {
@@ -2868,6 +2905,8 @@ fn follow_frame(
     rand: &mut dyn FnMut() -> i32,
     look: Option<(&mut sim::goal::Look, &sim::goal::LookConsts)>,
     ctl_goal: Option<sim::followai::CtlGoal<'_>>,
+    can_push_avoid: Option<&dyn Fn() -> Result<bool, &'static str>>,
+    covered: Option<(i32, &[i32])>,
 ) -> Result<(), String> {
     let maps = maps.ok_or("the follow: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
@@ -2991,13 +3030,14 @@ fn follow_frame(
         stack_m10,
         target_seen: Some(false),
         vehicles: f.vehicles,
+        can_push_avoid,
     };
     let fo = f.followers.get_mut(&i).unwrap();
     let snake = match ai_master {
         None => &mut f.snake,
         Some((a, _)) => &mut f.ai_masters.get_mut(&a.idx).ok_or("the AI master's words not made")?.snake,
     };
-    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt, look, ctl_goal);
+    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt, look, ctl_goal, covered);
     match r {
         Ok(o) => {
             f.outs.insert(i, o);
@@ -3170,7 +3210,7 @@ fn goto_frame(
             sim::followai::WhoIs { pos: k.1, vel: k.2, loc: k.3.map_or(u32::MAX, |c| c.word()), player, ai: !player, thr0: thr0(j) }
         })
     };
-    let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false), vehicles: f.vehicles };
+    let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false), vehicles: f.vehicles, can_push_avoid: None };
     let rc = std::cell::RefCell::new(rand);
     let draw = || (rc.borrow_mut())();
     let occ_w = f.occupied.clone();
@@ -3694,6 +3734,251 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
     });
     if let Some(e) = err {
         k.refused.get_or_insert(e);
+    }
+}
+
+/// (lane n47) CanPushAiState(AI_STATE_AVOID, 0) (`sim::stack::can_push`) over the controller's stack as it stands, for
+/// func_00556370's push: the controller awake (bits 8, 9 its sleep and doze), alive (no death in the free loop), m_14's held-
+/// script bit from its script, no stun; the follow's own answer the base's true. Asked lazily: only a push reads it.
+fn avoid_can_push(k: &sim::aitask::Ctl) -> impl Fn() -> Result<bool, &'static str> + 'static {
+    let st = k.stack.clone();
+    let held = k.script.as_ref().is_some_and(|s| s.f.w.hold);
+    let script = k.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, k.aware.band() as i32));
+    let bits = (k.asleep as u32) << 8 | (k.snoozing as u32) << 9;
+    move || {
+        let st = st.as_ref().ok_or("CanPushAiState(AVOID): the state stack not computed")?;
+        let held = held && st.kinds.contains(&sim::stack::SCRIPT);
+        let pi = sim::stack::PushIn { bits, alive: true, m14: (held as u32) << 2, stun: false, script: None, own_rec: None };
+        sim::stack::can_push(sim::stack::AVOID, 0, st, &pi, || sim::stack::own_can_push(st.top(), sim::stack::AVOID, script))
+    }
+}
+
+/// (lane n47) What CAiSAvoid's Begin and Tick ask beyond the state: the game's stream, the AI maps' cells; the goal's
+/// clears applied after. The side step (CanTravelLine, its SetGoalPos), FindDetour, step 3's free cell and step 1's
+/// mode are not carried: each refuses by name where reached.
+struct AvoidHost<'a> {
+    rand: Option<&'a mut dyn FnMut() -> i32>,
+    maps: &'a sim::aimap::AiMaps,
+    clears: Vec<i32>,
+    err: Option<&'static str>,
+}
+
+impl sim::avoid::Host for AvoidHost<'_> {
+    fn rand(&mut self) -> i32 {
+        match self.rand.as_mut() {
+            Some(r) => r(),
+            None => {
+                self.err.get_or_insert("CAiSAvoid: a draw where none was expected");
+                0
+            }
+        }
+    }
+    fn location(&self, p: [f32; 3]) -> Option<sim::aimap::Loc> {
+        self.maps.location(p)
+    }
+    fn can_travel_line(&self, _: sim::aimap::Loc, _: sim::aimap::Loc) -> Result<bool, &'static str> {
+        Err("CAiSAvoid::Begin's side step: AiMaps.CanTravelLine not carried here")
+    }
+    fn find_detour(&mut self, _: sim::aimap::Loc, _: [f32; 3], _: sim::aimap::Loc) -> Result<bool, &'static str> {
+        Err("CAiSAvoid::Begin: CAiPath::FindDetour not written")
+    }
+    fn set_goal_pos(&mut self, _: i32, _: [f32; 3], _: f32) {
+        self.err.get_or_insert("CAiSAvoid: SetGoalPos (the side step's goal) not carried here");
+    }
+    fn set_goal_dir(&mut self, _: i32, _: [f32; 3]) {
+        self.err.get_or_insert("CAiSAvoid: SetGoalDir not carried here");
+    }
+    fn set_ai_mode(&mut self, _: i32) {
+        self.err.get_or_insert("CAiSAvoid's step 1: SetAiMode(4) not carried here");
+    }
+    fn clear_goal(&mut self, kind: i32) {
+        self.clears.push(kind);
+    }
+    fn free_cell(&mut self, _: [f32; 3]) -> Result<Option<sim::aimap::Loc>, &'static str> {
+        Err("CAiSAvoid's step 3: func_00559580 not written")
+    }
+    fn set_goal_cell(&mut self, _: i32, _: sim::aimap::Loc, _: f32) {
+        self.err.get_or_insert("CAiSAvoid's step 3: SetGoalPos(cell) not carried here");
+    }
+}
+
+/// (lane n47) func_00556370's `PushAiState(AI_STATE_AVOID, 0)` once it took on a follower (`Follower::avoid_pushed`, its
+/// frame having run the rest of PreTick: the follow's Tick skipped, mode 4's CreepTick): CAiStateStack::Push --
+/// [`sim::aitask::Ctl::stack_push`]: SIGNAL_2 to the follow (func_005F6350(2)'s saves, the stance and bit 2 from the
+/// follower's words, CAiSFollow::OnSignal(2)'s host part at once), the avoidance on and SIGNAL_0 (SetAiMode(1) -- m_3f5 the
+/// follow's 6 --, func_00570F90(1.0), ClearGoal; the stack's clock 0); CAiSAvoid::OnSignal(0)'s stand-up (refused for a
+/// prone SEAL); then `s->Begin(seal, m_who, 20)` and SetActive(true) (`sim::avoid::Avoid::begin`: its one draw on the
+/// game's stream when the SEALs move together), and StateTick's first Tick of it ([`avoid_tick`]; done, the pop at once).
+#[allow(clippy::too_many_arguments)]
+fn avoid_push(
+    k: &mut sim::aitask::Ctl,
+    follow: &mut FollowFree,
+    seals: &[FreeSeal],
+    maps: Option<&sim::aimap::AiMaps>,
+    i: usize,
+    c: &sim::aitask::Consts,
+    top: Option<bool>,
+    dt: f32,
+    rand: &mut dyn FnMut() -> i32,
+) -> Result<(), String> {
+    let Some(other) = follow.followers.get_mut(&i).and_then(|f| f.avoid_pushed.take()) else { return Ok(()) };
+    let maps = maps.ok_or("no AI maps")?;
+    // func_005F6350(2)'s saves, taken before SIGNAL_0's SetAiBit2(false)
+    let bits = stance_bits(follow, i);
+    if !k.stack_push(c, sim::stack::AVOID, top).ok_or_else(|| k.refused.clone().unwrap_or_default())? {
+        return Err("CAiStateStack::Push did not take".into());
+    }
+    let cv = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()).ok_or("the follow's SIGNAL_2 saves not made")?;
+    cv.stance = bits.map(|b| b.0);
+    cv.bit2 = bits.and_then(|b| b.1);
+    suspend_effects(k, follow, i, rand);
+    if let Some(e) = &k.refused {
+        return Err(e.clone());
+    }
+    let fo = follow.followers.get(&i).ok_or("the follower's words")?;
+    if fo.stance == 2 {
+        return Err("CAiSAvoid::OnSignal(0): SetStance(CROUCH) for a prone SEAL not carried".into());
+    }
+    let body = follow.bodies.get(&i).ok_or("the follower's body")?;
+    // the ids are the census places + 1 (followai's AlertIn); the player's place is the master's words
+    let j = (other as usize).checked_sub(1).ok_or("CAiSAvoid::Begin: no SEAL to step away from")?;
+    let (opos, ovel) = if seals.get(j).is_some_and(|s| s.player) {
+        follow.master.map(|p| (p.0, p.1))
+    } else {
+        follow.bodies.get(&j).map(|b| (b.pos, b.vel))
+    }
+    .ok_or("CAiSAvoid::Begin: the SEAL stepped away from not ticked")?;
+    let bi = sim::avoid::BeginIn {
+        other,
+        sv: body.vel,
+        pos: body.pos,
+        row2: body.row2,
+        ov: ovel,
+        opos,
+        // its m_mapLoc: the cell under it now (read only by FindDetour, refused)
+        theirs: maps.location(opos),
+        mine: fo.here,
+        mode: k.mode_prev as i32,
+        follow: Some((fo.st.m7c, fo.st.m7d)),
+        path_points: !fo.path.points.is_empty(),
+        goal_pos: k.goal.pos_valid.then_some(k.goal.pos),
+        goal_type: k.goal.kind,
+        goal_dir: k.goal.dir_valid.then_some(k.goal.dir),
+    };
+    let mut h = AvoidHost { rand: Some(rand), maps, clears: vec![], err: None };
+    let mut s = sim::avoid::Avoid::begin(&bi, &mut h)?;
+    if let Some(e) = h.err {
+        return Err(e.into());
+    }
+    for kind in h.clears {
+        sim::goal::clear_goal(&mut k.goal, kind);
+    }
+    s.active = true;
+    k.savoid = Some(s);
+    if let Some(fo) = follow.followers.get_mut(&i) {
+        fo.timer = 0.0;
+    }
+    if avoid_tick(k, follow, seals, i, dt)? {
+        avoid_pop(k, follow, i, c, top, &mut || 0)?;
+    }
+    Ok(())
+}
+
+/// (lane n47) CAiStateStack::Tick of the avoidance on top: inactive, done; else CAiSAvoid::Tick (`sim::avoid::Avoid::tick`:
+/// the SEAL stepped away from alive, the goal's valid bits, the stamp byte -- the alert record's level -- and the stack's
+/// dT); running, the stack's clock (the follower's `timer`). Answers done (the caller pops). Step 5 (the other's AI state)
+/// is refused: nothing here sets it.
+fn avoid_tick(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, seals: &[FreeSeal], i: usize, dt: f32) -> Result<bool, String> {
+    let mut s = k.savoid.take().ok_or("the avoidance's words (pushed before this side kept them)")?;
+    if s.phase == sim::avoid::STEP_5 {
+        return Err("CAiSAvoid::Tick's step 5: the other SEAL's AI state not carried".into());
+    }
+    let fo = follow.followers.get_mut(&i).ok_or("the follower's words")?;
+    let other_alive = (s.other as usize).checked_sub(1).and_then(|j| seals.get(j)).is_some_and(|x| x.alive);
+    let goal_valid = k.goal.pos_valid || k.goal.dir_valid;
+    let stamp8 = fo.alert.level as u32;
+    let done = if s.active {
+        let mut h = AvoidTickHost { clears: vec![], err: None };
+        let d = s.tick(&mut h, other_alive, None, goal_valid, stamp8, dt)?;
+        if let Some(e) = h.err {
+            return Err(e.into());
+        }
+        for kind in h.clears {
+            sim::goal::clear_goal(&mut k.goal, kind);
+        }
+        d
+    } else {
+        true
+    };
+    if !done {
+        k.savoid = Some(s);
+        fo.timer += dt;
+    }
+    Ok(done)
+}
+
+/// (lane n47) CAiStateStack::Pop of the avoidance: SIGNAL_1 -- CAiSAvoid::OnSignal(1)'s ClearGoal(GOAL_AVOID) (the own
+/// part's ClearGoal(GOAL_NONE) clears every kind) and m_stamp.Reset() (the alert record: cb-shoot-3's SEAL 5 at 1132, level
+/// 0 timed at 1131's clock, its tick count running on) --, then SIGNAL_3 to the follow ([`sim::aitask::Ctl::pop_target`]:
+/// func_005F6350(3) from the push's saves, SetAiMode(6), CAiSFollow::OnSignal(3)'s host part -- the path flag, UpdatePhase(0),
+/// the collision off). The saved stance's SetStanceDelayed draws when it asks.
+fn avoid_pop(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, c: &sim::aitask::Consts, top: Option<bool>, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+    let clock = follow.clock;
+    k.savoid = None;
+    let fo = follow.followers.get_mut(&i).ok_or("the follower's words")?;
+    fo.alert.reset(clock);
+    if let Some((stance, bit2)) = k.pop_target(c, top)? {
+        if fo.asked != stance {
+            let r = 4.656_613e-10f32 * rand() as f32;
+            fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+            fo.asked = stance;
+        }
+        fo.bit2 = Some(bit2);
+    }
+    suspend_effects(k, follow, i, rand);
+    if let Some(e) = &k.refused {
+        return Err(e.clone());
+    }
+    Ok(())
+}
+
+/// (lane n47) CAiSAvoid::Tick's host: the goal's clears; the rest refused where reached (see [`AvoidHost`]).
+struct AvoidTickHost {
+    clears: Vec<i32>,
+    err: Option<&'static str>,
+}
+
+impl sim::avoid::Host for AvoidTickHost {
+    fn rand(&mut self) -> i32 {
+        self.err.get_or_insert("CAiSAvoid::Tick: a draw");
+        0
+    }
+    fn location(&self, _: [f32; 3]) -> Option<sim::aimap::Loc> {
+        None
+    }
+    fn can_travel_line(&self, _: sim::aimap::Loc, _: sim::aimap::Loc) -> Result<bool, &'static str> {
+        Err("CAiSAvoid::Tick: CanTravelLine")
+    }
+    fn find_detour(&mut self, _: sim::aimap::Loc, _: [f32; 3], _: sim::aimap::Loc) -> Result<bool, &'static str> {
+        Err("CAiSAvoid::Tick: FindDetour")
+    }
+    fn set_goal_pos(&mut self, _: i32, _: [f32; 3], _: f32) {
+        self.err.get_or_insert("CAiSAvoid's step 1: SetGoalPos (the goal it displaced) not carried here");
+    }
+    fn set_goal_dir(&mut self, _: i32, _: [f32; 3]) {
+        self.err.get_or_insert("CAiSAvoid's step 1: SetGoalDir not carried here");
+    }
+    fn set_ai_mode(&mut self, _: i32) {
+        self.err.get_or_insert("CAiSAvoid's step 1: SetAiMode(4) not carried here");
+    }
+    fn clear_goal(&mut self, kind: i32) {
+        self.clears.push(kind);
+    }
+    fn free_cell(&mut self, _: [f32; 3]) -> Result<Option<sim::aimap::Loc>, &'static str> {
+        Err("CAiSAvoid's step 3: func_00559580 not written")
+    }
+    fn set_goal_cell(&mut self, _: i32, _: sim::aimap::Loc, _: f32) {
+        self.err.get_or_insert("CAiSAvoid's step 3: SetGoalPos(cell) not carried here");
     }
 }
 

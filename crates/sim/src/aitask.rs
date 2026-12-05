@@ -493,6 +493,8 @@ pub struct Ctl {
     pub sreload: Option<crate::sreload::SReload>,
     /// (lane aibody14) CAiSShotAt's words once CSealCtrlAi::Tick pushed it (`sim::shotat`)
     pub sshotat: Option<crate::shotat::ShotAt>,
+    /// (lane n47) AI_STATE_AVOID's words (`crate::avoid::Avoid`): a follower's func_00556370 push over its follow
+    pub savoid: Option<crate::avoid::Avoid>,
     /// (lane aibody15) m_sound, m_sound_time, m_sound_priority (0x75C-0x764): the anim func_00571010 made, read by
     /// func_005712F0 (the ramp's hold at PreTick's end)
     pub sound: crate::hold::Word,
@@ -623,6 +625,7 @@ impl Default for Ctl {
             rush_covered: None,
             sreload: None,
             sshotat: None,
+            savoid: None,
             sound: crate::hold::Word::default(),
             tp_covered: None,
             covered_plan: None,
@@ -1067,7 +1070,8 @@ impl Ctl {
             }
         }
         // (lane aibody14) SHOTAT's OnSignal(0) is the caller's (`sim::shotat::ShotAt::begin` on its host, mzfree's push)
-        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH && state != stack::RELOAD && state != stack::SHOTAT {
+        // (lane n47) AVOID's OnSignal(0) -- a prone SEAL stood to a crouch -- is the caller's, and its Begin (mzfree's push)
+        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH && state != stack::RELOAD && state != stack::SHOTAT && state != stack::AVOID {
             self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
             return None;
         }
@@ -1094,6 +1098,8 @@ impl Ctl {
             // (lane aibody12) CAiSReload::OnSignal: empty
         } else if state == stack::SHOTAT {
             // (lane aibody14) CAiSShotAt::OnSignal(0): the caller's (`shotat::ShotAt::begin`: the stance, the wait, the order anim)
+        } else if state == stack::AVOID {
+            // (lane n47) CAiSAvoid::OnSignal(0): SetStance(CROUCH) for a prone SEAL, the caller's
         } else {
             self.set_ai_mode(c, 6, None);
             self.effects.push(Effect::RouteEnd);
@@ -1545,7 +1551,8 @@ impl Ctl {
         // (lane ai27) the rush's too: its OnSignal(1) (the count, func_005628F0) is the caller's, before
         // (lane aibody12) the reload's too: CAiSReload::OnSignal(1) is empty (its plan's leave the caller's)
         // (lane aibody15) the shot-at state's: its OnSignal(1) (`ShotAt::end`) the caller's, before
-        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE) | Some(&crate::stack::RUSH) | Some(&crate::stack::RELOAD) | Some(&crate::stack::SHOTAT))) {
+        // (lane n47) the avoidance's too: its OnSignal(1) (ClearGoal(GOAL_AVOID), m_stamp.Reset()) the caller's, before
+        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE) | Some(&crate::stack::RUSH) | Some(&crate::stack::RELOAD) | Some(&crate::stack::SHOTAT) | Some(&crate::stack::AVOID))) {
             self.refuse("CAiStateStack::Pop: the target / pursuit state not on top".into());
             return Err(self.refused.clone().unwrap_or_default());
         }
