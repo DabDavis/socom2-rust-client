@@ -594,7 +594,12 @@ impl Live {
     /// (lane aibody3) target_pretick: the pool's first six live requests registered, each ray answered by `answer` (the
     /// world's delayed batch, character hits off, in index order).
     pub(crate) fn rays_pre_tick(&mut self, dt: f32, answer: &mut dyn FnMut(&[sim::dipool::Ray]) -> Vec<Vec<sim::vis::Hit>>) {
+        // N48 TEMP: the pool's list before the walk (N48_PS=1)
+        let n48_list: Vec<(usize, u8, u32, u32, f32)> = self.pool.used.iter().map(|&q| { let d = &self.pool.reqs[q]; (q, d.state, d.ent, d.target, d.tip[0]) }).collect();
         let rays = self.pool.pre_tick(dt, &mut |_| true);
+        if std::env::var_os("N48_PS").is_some() {
+            eprintln!("[n48pool] {} list {:?} rays {:?}", self.frames, n48_list, rays.iter().map(|r| (r.req, r.ignore, r.tip[0])).collect::<Vec<_>>());
+        }
         self.rays[1] += rays.len();
         let hits = answer(&rays);
         self.hits = vec![None; self.pool.count.max(0) as usize];
@@ -776,7 +781,7 @@ impl Live {
     /// on the game's stream and lets the body's kit's trigger go (its weapon state, the aim point dropped and
     /// GOAL_SHOOT cleared: listed in `attack_unapplied`). Past the head -- the gate (ChooseWeapon, RELOAD/NOAMMO,
     /// CanAttackTarget, the TARGET/PURSUE push, func_005658D0, the no-shoot test, the cone) then the tail -- refused by
-    /// name: that AI's AttackTick stops (sticky). Returns whether it fired (SensorPreTick's Request1): never here.
+    /// name: that AI's AttackTick stops (sticky). Returns whether it fired; true makes SensorPreTick's Request1 here.
     pub(crate) fn attack_tick(&mut self, census: usize, mut i: AttackIn) -> Result<bool, String> {
         if let Some(e) = self.attack_refused.get(&census) {
             return Err(e.clone());
@@ -839,6 +844,14 @@ impl Live {
         })();
         if let Err(e) = &r {
             self.attack_refused.insert(census, e.clone());
+        }
+        // (lane n48) SensorPreTick's Request1 on an AttackTick that answers true: a done request at the pool's front,
+        // counted among the frame's six and never cast (cb-shoot-3: SEAL 6's spray from 1473 takes a slot every frame,
+        // so the player's rays rotate over its three targets two a frame -- the record has no ray at SEAL 6 at 1482,
+        // 1485, 1488)
+        if r == Ok(true) && std::env::var_os("N48_NEG_REQ1").is_none() {
+            let me = self.seal_id(census);
+            self.pool.request_done(me);
         }
         // N48 TEMP: AttackTick's path per frame for one AI (N48_AT=<census>)
         if std::env::var("N48_AT").ok().and_then(|v| v.parse::<usize>().ok()) == Some(census) {
