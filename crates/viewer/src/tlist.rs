@@ -257,6 +257,10 @@ pub(crate) struct Side<'a> {
     pub stun: Option<bool>,
     /// (lane n48) the AI's own body's GetStance(true) (func_00605770's order test); None: no body
     pub own_stance: Option<Result<i32, String>>,
+    /// (lane n48) a SEAL's m_posW, m_quat and m_velW as the sensing pass reads them (EnemyCallout's clock)
+    pub motion: &'a dyn Fn(usize) -> Option<([f32; 3], [f32; 4], [f32; 3])>,
+    /// (lane n48) CQuat::Apply on VU0 (program 0x50)
+    pub apply: &'a mut dyn FnMut(&sim::body::Quat, [f32; 3]) -> Option<[f32; 3]>,
 }
 
 /// (lane n48) A friend on the AI's list as CSealCtrlAi::AcquireAiAware reads it (SensorPreTick's `else if (ai)`).
@@ -1494,13 +1498,26 @@ impl Live {
             Some(_) => {}
         }
         let pos = (side.body)(census).ok_or("EnemyCallout's voice: the caller's m_posW (its body not posed)")?.0;
-        // (lane n48) the sound: a SEAL target (m_type 2) -- with no player ENEMY_SIGHTED (62) at m_posW; a Navy SEAL's
-        // (with the player) TANGO_MOVING / ENEMY_SIGHTED by the target's speed when the player holds it (0x200), else
-        // the clock direction from the player's facing (14..38) -- not computed: one of them, from no point
+        // (lane n48) the sound: a SEAL target (m_type 2) -- with no player (a terrorist's call) ENEMY_SIGHTED (62) at
+        // m_posW; a Navy SEAL's (ftsGetPlayer()) by the player's own CTarget for it: held (0x200) TANGO_MOVING /
+        // ENEMY_SIGHTED by the target's m_velW, else the clock from the player's facing ([`sim::tick::enemy_callout_sound`]),
+        // played from no point
         if side.navy {
-            let mut kinds: Vec<usize> = (14..=39).collect();
-            kinds.push(62);
-            client::vocal::play_one_of(census, kinds, None, "EnemyCallout's Navy sound (the target's speed, the clock direction) not computed");
+            if let Some(me) = self.ins.iter().position(|s| s.player) {
+                if let Some(r) = &self.player.lost {
+                    return Err(format!("EnemyCallout's FindTarget on the player's list: the player's sightings not computed ({r})"));
+                }
+                if !self.lists.list(self.seal_id(me)).iter().any(|t| t.id == self.seal_id(j)) {
+                    return Err("EnemyCallout's FindTarget: the enemy not on the player's list (a null CTarget read)".into());
+                }
+                let held = self.slots.get(&(me, j)).is_some_and(|sl| sl.flags & 0x200 != 0);
+                let (ep, _, ev) = (side.motion)(j).ok_or("EnemyCallout: the enemy's m_posW / m_velW (its body not posed)")?;
+                let (pp, pq, _) = (side.motion)(me).ok_or("EnemyCallout: the player's m_posW / m_quat (its body not posed)")?;
+                let snd = sim::tick::enemy_callout_sound(held, ep, ev, pp, pq, &mut *side.apply).ok_or("EnemyCallout's CQuat::Apply (VU0)")?;
+                client::vocal::play_at(census, snd, None);
+            } else {
+                client::vocal::play_at(census, 62, None);
+            }
         } else {
             client::vocal::play_at(census, 62, Some(pos));
         }

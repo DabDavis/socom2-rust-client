@@ -30,11 +30,9 @@ use std::sync::Mutex;
 #[derive(Clone, Debug)]
 pub struct Add {
     pub census: usize,
-    /// the sound; several when the site does not know which (taken only when none of them names a sound)
-    pub kinds: Vec<usize>,
+    /// the sound (CHARACTER_SOUND)
+    pub kind: usize,
     pub pos: Option<[f32; 3]>,
-    /// what the site did not compute, for several kinds
-    pub why: &'static str,
     /// (a squad's voice, func_005EAF20) the SEALs in the walk's order: the first whose type names the sound plays it
     /// (PlayAt's answer stops the walk) -- `census` unused then
     pub first: Vec<usize>,
@@ -44,20 +42,14 @@ static ADDS: Mutex<Vec<Add>> = Mutex::new(Vec::new());
 
 /// `CCharacterType::PlayAt(kind, id, pos)` from a PlayAiSound that played -- taken by the next [`Vocal::tick`].
 pub fn play_at(census: usize, kind: usize, pos: Option<[f32; 3]>) {
-    ADDS.lock().unwrap().push(Add { census, kinds: vec![kind], pos, why: "", first: vec![] });
+    ADDS.lock().unwrap().push(Add { census, kind, pos, first: vec![] });
 }
 
 /// `func_005EAF20(unit, kind, false, 1.0)` (seal_unit.cpp, the squad's voice): `seals` the squad's live AI SEALs and
 /// then its sub-squads', in the walk's order, each played from no point (all Navy: the caller refuses otherwise) --
 /// PlayAiSound's answer is PlayAt's (`GetSound(kind)` non-null), so the first whose type names the sound plays it.
 pub fn play_squad(seals: Vec<usize>, kind: usize) {
-    ADDS.lock().unwrap().push(Add { census: usize::MAX, kinds: vec![kind], pos: None, why: "", first: seals });
-}
-
-/// [`play_at`] with one of `kinds`, the site not knowing which (`why`): nothing when none names a sound in the SEAL's
-/// type, else refused.
-pub fn play_one_of(census: usize, kinds: Vec<usize>, pos: Option<[f32; 3]>, why: &'static str) {
-    ADDS.lock().unwrap().push(Add { census, kinds, pos, why, first: vec![] });
+    ADDS.lock().unwrap().push(Add { census: usize::MAX, kind, pos: None, first: seals });
 }
 
 /// The calls since the last tick (a run without the model drops them).
@@ -157,7 +149,7 @@ impl Vocal {
                         self.refused = Some(format!("the squad's voice: census {c}'s character type not read"));
                         return;
                     };
-                    if s.get(a.kinds[0]).copied().flatten().is_some() {
+                    if s.get(a.kind).copied().flatten().is_some() {
                         who = Some(c);
                         break;
                     }
@@ -173,15 +165,11 @@ impl Vocal {
                 self.refused = Some(format!("PlayAt: census {}'s character type not read", a.census));
                 return;
             }
-            let named: Vec<usize> = a.kinds.iter().copied().filter(|&k| s.get(k).copied().flatten().is_some()).collect();
-            if named.is_empty() {
+            let kind = a.kind;
+            // PlayAt: GetSound(kind) null -- nothing
+            if s.get(kind).copied().flatten().is_none() {
                 continue;
             }
-            if a.kinds.len() > 1 {
-                self.refused = Some(format!("PlayAt: census {}'s sound one of {:?} ({} named) -- {}", a.census, a.kinds, named.len(), a.why));
-                return;
-            }
-            let kind = a.kinds[0];
             if matches!(kind, 59..=61) {
                 self.refused = Some(format!("PlayAt({kind}): the pain path's direct play (m_painWait) not written"));
                 return;

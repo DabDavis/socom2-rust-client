@@ -410,6 +410,13 @@ impl Scene {
                 let m = sim::throw::node_matrix(&b.quat, b.node_pos);
                 Some((b.node_pos, [m[8], m[9], m[10]]))
             };
+            // (lane n48) EnemyCallout's clock: a SEAL's m_posW, m_quat, m_velW; CQuat::Apply on a VU0 of its own
+            let tmotion = |c: usize| -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+                let b = bodies.iter().find(|b| b.id == c as u32 + 1)?.src.as_ref()?;
+                Some((b.node_pos, b.quat, b.vel_w))
+            };
+            let mut callout_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
+            let mut apply = |q: &sim::body::Quat, p: [f32; 3]| callout_vu0.as_mut()?.apply(q, p);
             let mut chance = |p: f32| -> bool {
                 struct R<'a>(&'a mut client::particles::Rand);
                 impl sim::airand::Rand for R<'_> {
@@ -600,7 +607,7 @@ impl Scene {
                     .collect();
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, motion: &tmotion, apply: &mut apply, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
                     .followers
                     .iter()
                     .find(|x| x.idx == j && x.refused.is_none())
@@ -757,7 +764,7 @@ impl Scene {
                 let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, motion: &tmotion, apply: &mut apply, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
                     .followers
                     .iter()
                     .find(|x| x.idx == j && x.refused.is_none())

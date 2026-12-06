@@ -252,6 +252,56 @@ pub fn is_moving(v: V3, speed_sq: f32) -> bool {
     v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > speed_sq
 }
 
+/// `ai::get_clock_direction` (ai_util.cpp): a direction in the listener's frame (forward -z) as an hour 1-12 -- the
+/// sector by |x| against 0.2833 and 0.708, the far sides by z against -0.2833 (the same test behind as ahead).
+pub fn get_clock_direction(d: V3) -> i32 {
+    let ax = d[0].abs();
+    let right = d[0] > 0.0;
+    let pick = |a: i32, b: i32| if right { a } else { b };
+    if d[2] < 0.0 {
+        if ax <= 0.2833 {
+            12
+        } else if ax <= 0.708 {
+            pick(1, 11)
+        } else if d[2] > -0.2833 {
+            pick(2, 10)
+        } else {
+            pick(3, 9)
+        }
+    } else if ax <= 0.2833 {
+        6
+    } else if ax <= 0.708 {
+        pick(5, 7)
+    } else if d[2] > -0.2833 {
+        pick(4, 8)
+    } else {
+        pick(3, 9)
+    }
+}
+
+/// (lane n48) CSealCtrlAi::EnemyCallout's sound with the player (seal_sensors.cpp, OVL2 0x5C9930; a Navy SEAL's call
+/// -- OnSetTargetVisible passes ftsGetPlayer() only to one): the enemy (a SEAL, m_type 2) held by the player (its own
+/// CTarget's 0x200) is CHRSND_TANGO_MOVING (39) when `is_moving(m_velW, moving_speed 800)`, else ENEMY_SIGHTED (62);
+/// not held, its place on the player's clock -- `e.m_posW - player.m_posW` normalised, turned into the player's frame
+/// by the conjugate of `m_quat` (CQuat::Apply: `apply`), high when y > 0.15, y zeroed and normalised again, the hour
+/// + 14 (TANGO_ONE_OCLOCK 15 .. TANGO_TWELVE_OCLOCK 26), + 12 more when high (27 .. 38).
+pub fn enemy_callout_sound(held: bool, e_pos: V3, e_vel: V3, p_pos: V3, p_quat: [f32; 4], apply: &mut dyn FnMut(&crate::body::Quat, V3) -> Option<V3>) -> Option<usize> {
+    if held {
+        return Some(if is_moving(e_vel, 800.0) { 39 } else { 62 });
+    }
+    let n = crate::accuracy::normalize;
+    let d = n([e_pos[0] - p_pos[0], e_pos[1] - p_pos[1], e_pos[2] - p_pos[2]]);
+    let q = crate::body::Quat([-p_quat[0], -p_quat[1], -p_quat[2], p_quat[3]]);
+    let d = apply(&q, d)?;
+    let high = d[1] > 0.15;
+    let d = n([d[0], 0.0, d[2]]);
+    let mut clock = get_clock_direction(d) + 14;
+    if high {
+        clock += 12;
+    }
+    Some(clock as usize)
+}
+
 /// AvoidPoint (func_00557190's inline): whether the mover's path ahead passes within reach of a point,
 /// the turn handed back -- across the path, or turned about by the point's side.
 fn avoid_point(pos: V3, dir: V3, radius: f32, pt: V3, turn: bool) -> Option<V3> {
@@ -665,4 +715,36 @@ pub fn alert_tick_with(
     a.c += 1;
     o.after = a;
     Ok(o)
+}
+
+#[cfg(test)]
+mod callout_tests {
+    use super::*;
+
+    /// ai::get_clock_direction's sectors: forward -z, right +x.
+    #[test]
+    fn clock_hours() {
+        assert_eq!(get_clock_direction([0.0, 0.0, -1.0]), 12);
+        assert_eq!(get_clock_direction([0.5, 0.0, -0.866]), 1);
+        assert_eq!(get_clock_direction([-0.5, 0.0, -0.866]), 11);
+        assert_eq!(get_clock_direction([0.966, 0.0, -0.259]), 2);
+        assert_eq!(get_clock_direction([0.8, 0.0, -0.6]), 3);
+        assert_eq!(get_clock_direction([1.0, 0.0, 0.0]), 4);
+        assert_eq!(get_clock_direction([-1.0, 0.0, 0.0]), 8);
+        assert_eq!(get_clock_direction([0.5, 0.0, 0.866]), 5);
+        assert_eq!(get_clock_direction([0.0, 0.0, 1.0]), 6);
+        assert_eq!(get_clock_direction([-0.5, 0.0, 0.866]), 7);
+    }
+
+    /// EnemyCallout's sound: held by the player by the speed (800 = 28.3 units/s squared), else the clock + 14, + 12 high.
+    #[test]
+    fn callout_sound() {
+        let mut id = |_: &crate::body::Quat, p: [f32; 3]| Some(p);
+        let q = [0.0, 0.0, 0.0, 1.0];
+        assert_eq!(enemy_callout_sound(true, [0.0; 3], [30.0, 0.0, 0.0], [0.0; 3], q, &mut id), Some(39));
+        assert_eq!(enemy_callout_sound(true, [0.0; 3], [20.0, 0.0, 0.0], [0.0; 3], q, &mut id), Some(62));
+        assert_eq!(enemy_callout_sound(false, [0.0, 0.0, -100.0], [0.0; 3], [0.0; 3], q, &mut id), Some(26));
+        assert_eq!(enemy_callout_sound(false, [100.0, 0.0, 0.0], [0.0; 3], [0.0; 3], q, &mut id), Some(18));
+        assert_eq!(enemy_callout_sound(false, [0.0, 50.0, -100.0], [0.0; 3], [0.0; 3], q, &mut id), Some(38));
+    }
 }
