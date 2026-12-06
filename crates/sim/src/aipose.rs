@@ -1067,7 +1067,9 @@ pub fn created_body(cx: &crate::machine::Ctx) -> R<crate::machine::Body> {
 
 /// Lane pworld4: func_0057D710 (OVL2, seal_body.cpp: the AI's weapon anim kind taken -- func_005605A0 via
 /// func_0058C5D0): `m_weapon_id` set, each blend's representative's script looked up again for it (else
-/// the kind 0's), the parts saved (the caller's), `m_interp1 = m_interp2` the top representative's blend-in.
+/// the kind 0's), the parts saved (`SaveParts()`, unconditional: logged for the pose as PushBlend's is -- lane n48: left to
+/// "the caller", the viewer's followers never saved, and SEAL 7's blend source at cb-die-1's 1446 was a frame stale),
+/// `m_interp1 = m_interp2` the top representative's blend-in.
 pub fn take_weapon_kind(b: &mut crate::machine::Body, cx: &crate::machine::Ctx, weapon: i32) -> R<()> {
     b.weapon_id = weapon;
     for bl in b.stack.blends.iter_mut().rev() {
@@ -1080,6 +1082,7 @@ pub fn take_weapon_kind(b: &mut crate::machine::Body, cx: &crate::machine::Ctx, 
             rep.script = Some(s);
         }
     }
+    b.stack.note_save();
     let top = b.stack.top().ok_or("an empty stack")?;
     let t = top.anims[0].script.ok_or("no script")?.get(cx.motion).ok_or("a script the archives lack")?.tune.blend_time;
     b.stack.interp1 = t;
