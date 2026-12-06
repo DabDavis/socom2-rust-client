@@ -2392,7 +2392,15 @@ impl Player {
             look: ai_look_in,
             ai_pitch,
         };
+        // N48 TEMP: an AI body's PitchAnim and look inputs (N48_POSE=<x lo>:<x hi> picks the body by its x)
+        let n48 = std::env::var("N48_POSE").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).is_some_and(|(a, b)| s.ai.0 && self.pos[0] >= a && self.pos[0] <= b);
+        if n48 {
+            eprintln!("[n48p] fr {} wep {:e} pitch {:?} look {:?} aim_on {} m2e0 {:e}", self.frames, wep_w, after.ai_pitch, after.look.as_ref().map(|l| (l.state, l.can_head_look, l.dt)), self.aim_on, s.m_2e0);
+        }
         let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, Some(&mut *vu0))?;
+        if n48 {
+            eprintln!("[n48p] fr {} out pitch {:?}", self.frames, after.pitch);
+        }
         if let Some(l) = pout.look {
             self.ai_look = Some(l);
         }

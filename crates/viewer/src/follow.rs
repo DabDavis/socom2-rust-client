@@ -2239,7 +2239,17 @@ impl Scene {
                 };
                 let mut d = sim::goal::LiveDraws { rand: &mut rd, used: 0 };
                 let mut settle = |v: &mut sim::body::Vu0, dir: [f32; 3], rate: f32| body_look.seal_set_look_dir(v, &lim, chl, dir, rate);
+                // N48 TEMP: ScanTick's inputs and answer for one SEAL (N48_SC=<name>) -- the record's `sc` / `G` lines
+                let sc_trace = std::env::var("N48_SC").is_ok_and(|n| n == x.name);
+                if sc_trace {
+                    let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
+                    eprintln!("[n48sc] {} {}: q {} hd {} look {:?}", x.name, sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed), h(&inp.quat.0), h(&inp.head), l);
+                }
                 let o = sim::scan::scan_tick_with(l, &inp, &sk, vu0, &mut d, sim::scan::Neg::default(), &mut settle)?;
+                if sc_trace {
+                    let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
+                    eprintln!("[n48sc] {}: goal_dir {:?} look_dir {:?}", x.name, o.goal_dir.map(|d| h(&d)), o.look_dir.map(|(d, r)| (h(&d), r)));
+                }
                 f.look_counts.draws += n;
                 Ok(o)
             })();
