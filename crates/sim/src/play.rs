@@ -292,8 +292,7 @@ pub struct ShootCam {
     pub auto_aim: bool,
     pub reticule: i32,
     /// func_005AB1C0's answer when the assist is asked (the target's point or none: a record's `Aa`
-    /// line); `None`: not known -- the assist asked refuses (the player's target list, its flags and
-    /// the screen projection are the AI's and the HUD's, not computed here).
+    /// line); `None`: not known -- the assist asked refuses. The viewer computes it (`check_di_shoot_with`).
     pub assist: Option<Option<P>>,
 }
 
@@ -1701,6 +1700,22 @@ impl Player {
     /// reticle's ray, the SetAimPointW calls, the blocked-reticle probe; `m_retblocked` kept across
     /// frames (`PoseState::shoot`, seeded from a record).
     pub fn check_di_shoot(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, lim: &crate::aim::Limits, cam: &ShootCam) -> R<crate::shoot::Out> {
+        let answer = cam.assist;
+        let mut assist = |_: Option<P>| -> R<Option<P>> { answer.ok_or("the aim's assist (func_005AB1C0: the player's targets, their flags, the screen projection): not computed") };
+        self.check_di_shoot_with(st, col, vu0, lim, cam, &mut assist)
+    }
+
+    /// (lane n49) [`Self::check_di_shoot`] with the assist computed by the caller (func_005AB1C0 given the camera's hit,
+    /// then PerturbAim: the aim point, or none).
+    pub fn check_di_shoot_with(
+        &mut self,
+        st: &Statics,
+        col: &mut Collide,
+        vu0: &mut Vu0,
+        lim: &crate::aim::Limits,
+        cam: &ShootCam,
+        assist: &mut dyn FnMut(Option<P>) -> R<Option<P>>,
+    ) -> R<crate::shoot::Out> {
         let mats = st.mats;
         let s = &mut self.body;
         let body = crate::aim::Body {
@@ -1729,9 +1744,7 @@ impl Player {
             weapon_state: wep.state,
             eb8: self.gate.eb8,
         };
-        let answer = cam.assist;
-        let mut assist = || -> R<Option<P>> { answer.ok_or("the aim's assist (func_005AB1C0: the player's targets, their flags, the screen projection): not computed") };
-        shoot.check_di_shoot(col, vu0, mats, &mut self.aim, lim, &body, &input, linear, &mut assist)
+        shoot.check_di_shoot(col, vu0, mats, &mut self.aim, lim, &body, &input, linear, assist)
     }
 
     /// (lane aibody19) CTPlay::Tick's state 1 on this body as the walk asked it (seal_tasks.cpp, OVL2 0x5D2F30): the

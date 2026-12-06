@@ -64,6 +64,16 @@ pub fn ai_cmd(ty: u16) -> Option<&'static str> {
     (ty >> 8 == 2 && ty & 0xFF != 0).then(|| AI_CMDS.get((ty & 0xFF) as usize - 1).copied()).flatten()
 }
 
+/// (lane n49) The walk's per-AI hook (`Free::ai_tick`'s `seat`): `Turn(i)` at AI i's turn (the AI before's body half
+/// ends), `Sense(i)` at its CSealCtrlAi::PreTick's SensorPreTick -- after the target look, as seal_ai.cpp runs them --,
+/// `End` after the last AI's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    Turn(usize),
+    Sense(usize),
+    End,
+}
+
 /// A SEAL as the walk's census sees it (it stands where the mission's start put it: nothing moves it yet).
 #[derive(Clone, Debug, Default)]
 pub struct FreeSeal {
@@ -1829,7 +1839,7 @@ impl Free {
         sense: &dyn Fn(usize) -> Result<(), String>,
         target: &dyn Fn(usize) -> Result<TargetView, String>,
         rand: &mut dyn FnMut() -> i32,
-        seat: &mut dyn FnMut(Option<usize>, &mut Free),
+        seat: &mut dyn FnMut(Seat, &mut Free),
     ) {
         let Some(c) = self.ai_consts else { return };
         // (lane aiframe1) OnMissionStart's ActivateEx(1, true): the start anim activated AND PushAiState(AI_STATE_SCRIPT, 1)
@@ -1914,8 +1924,11 @@ impl Free {
                     mk.and_then(|x| x.refused.clone()),
                 )
             });
-            seat(Some(i), self);
-            let Some(k) = self.ctls[i].as_mut() else { continue };
+            seat(Seat::Turn(i), self);
+            let Some(k) = self.ctls[i].as_mut() else {
+                seat(Seat::Sense(i), self);
+                continue;
+            };
             // (lane n48) the SEAL's m_id and m_index (the entity list: the hookups, then the census's SEALs)
             let id = base.unwrap_or(0) + i as i32;
             let alive = self.seals.get(i).is_none_or(|s| s.alive);
@@ -1934,6 +1947,7 @@ impl Free {
                 if !navy {
                     self.follow.outs.remove(&i);
                 }
+                seat(Seat::Sense(i), self);
                 continue;
             }
             // lane aibody5: an asleep or dozing AI's PreTick hears (EventTick) and returns false, so CZSealBody::PreTick
@@ -1953,6 +1967,7 @@ impl Free {
                     if !navy {
                         self.follow.outs.remove(&i);
                     }
+                    seat(Seat::Sense(i), self);
                     continue;
                 }
             }
@@ -1963,6 +1978,7 @@ impl Free {
                 }
             }
             if k.asleep || k.snoozing {
+                seat(Seat::Sense(i), self);
                 continue;
             }
             // lane aigoto2: an awake AI's PreTick: InvalidateFollowParams -- the params stale, and with no follower the
@@ -2013,6 +2029,7 @@ impl Free {
                                 k.look = None;
                                 k.look_mode = None;
                                 k.refused.get_or_insert(format!("CSealCtrlAi::PreTick's target look: {e}"));
+                                seat(Seat::Sense(i), self);
                                 continue;
                             }
                         }
@@ -2022,6 +2039,13 @@ impl Free {
                         k.look_mode = None;
                     }
                 }
+            }
+            // (lane n49) SensorPreTick after PreTick's target look (seal_ai.cpp: SetLookPosW(7) / ClearLook(7), then
+            // SensorPreTick: AttackTick, the callout, EventTick, func_00558640's glance, the sightings): cb-shoot-3 1470,
+            // Road1's look draw first, AttackTick's 0.25 TARGET/PURSUE chance the draw after it
+            seat(Seat::Sense(i), self);
+            let Some(k) = self.ctls[i].as_mut() else { continue };
+            {
                 // (lane aibody18) SensorPreTick's EventTick look (SetLookPosW(5) at the own event's place), after the target
                 // look as PreTick runs them; its SetDefaultLookParams draws on the game's stream here, with the target look's
                 if let Some(pos) = k.event_look.take() {
@@ -2703,7 +2727,7 @@ impl Free {
         if let Some(Ok(s)) = self.slice1.as_mut() {
             s.next(total, 1);
         }
-        seat(None, self);
+        seat(Seat::End, self);
         self.apply_seq(z);
     }
 
@@ -3309,7 +3333,7 @@ fn goto_frame(
     } else {
         false
     };
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, goal: Some(k.goal), vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
@@ -4404,7 +4428,7 @@ impl crate::mzanim::Mission {
         dt: f32,
         sense: &dyn Fn(usize) -> Result<(), String>,
         target: &dyn Fn(usize) -> Result<TargetView, String>,
-        pre_ai: &mut dyn FnMut(Option<usize>, &mut Free, Option<&sim::aimap::AiMaps>, &mut crate::particles::Rand),
+        pre_ai: &mut dyn FnMut(Seat, &mut Free, Option<&sim::aimap::AiMaps>, &mut crate::particles::Rand),
     ) {
         if let Some(f) = self.free.as_mut() {
             let en = self.film.as_ref().is_none_or(|m| m.ai_enabled);
@@ -4426,7 +4450,7 @@ impl crate::mzanim::Mission {
             f.ai_enabled = en;
             let maps = self.aimaps.as_ref();
             let r = std::cell::RefCell::new(&mut self.ps.rand);
-            let mut seat = |i: Option<usize>, f: &mut Free| pre_ai(i, f, maps, &mut r.borrow_mut());
+            let mut seat = |i: Seat, f: &mut Free| pre_ai(i, f, maps, &mut r.borrow_mut());
             f.ai_tick(&mut self.z, maps, dt, sense, target, &mut || r.borrow_mut().next(), &mut seat);
         }
     }

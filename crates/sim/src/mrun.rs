@@ -1813,7 +1813,7 @@ fn shoot_calls(ps: &mut PoseState, f: &Frame, col: &mut crate::collide::Collide,
         weapon_state: wep.state,
         eb8: f.phases[0].as_ref().and_then(|p| p.gate.as_ref()).is_some_and(|g| g.eb8),
     };
-    let mut assist = || -> R<Option<[f32; 3]>> {
+    let mut assist = |_: Option<[f32; 3]>| -> R<Option<[f32; 3]>> {
         match f.shoot.iter().find_map(|l| if let ShootLine::Assist { ret, out, .. } = l { Some((*ret, *out)) } else { None }) {
             Some((-1, _)) => Ok(None),
             Some((_, out)) => Ok(Some(out)),

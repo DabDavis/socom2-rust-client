@@ -261,6 +261,11 @@ pub struct In<'a> {
     pub look9: bool,
     /// m_restrained (the line walk's recovery push)
     pub restrained: bool,
+    /// (lane n49) the controller's goal (m_goal_type, m_goal_pos_valid, m_goal_dir_valid, m_goal_dir): PathFollowTick's
+    /// turn arm (`turn && m_goal_dir_valid`: PullAlong / PullAcross toward the goal's facing) and its turn test read it.
+    /// cb-shoot-3's SEAL 6 at 1512, a TARGET with its goal direction set: the record's throttle 1 PullAcross's (0.0234),
+    /// ours 0 with the leg's goal words never written. None: the leg's own (the follow's callers)
+    pub goal: Option<crate::goal::Goal>,
     /// data_0066AFE8: the world's vehicles (entities of type 4) as able2's OnMissionStart counted them; `None` not
     /// known. With none, func_0056A760 answers CEntity::invalidId at once (the line walk's soil-3 cells meet nothing);
     /// with some it walks the SEAL's target list (not computed: refused there)
@@ -404,6 +409,12 @@ pub fn mode3(
         leg.stance = f.stance;
         leg.body_state = body.state;
         leg.mode = 3;
+        if let Some(g) = i.goal {
+            leg.goal_type = g.kind;
+            leg.pos_valid = g.pos_valid;
+            leg.dir_valid = g.dir_valid;
+            leg.goal_dir = g.dir;
+        }
         leg.bits = (if f.bit2.ok_or("PathFollowTick: m_aibit2 not known")? { 4 } else { 0 }) | (if f.bit3 { 8 } else { 0 });
         leg.alert = i.aware;
         leg.look_mode = if i.look9 { 9 } else { 0 };

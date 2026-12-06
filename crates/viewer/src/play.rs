@@ -78,6 +78,14 @@ impl NetLife {
     }
 }
 
+/// (lane n49) The aim's assist's inputs ([`Play::assist_in`]).
+pub struct AssistIn {
+    pub targets: Vec<sim::shoot::AssistTarget>,
+    pub team: u32,
+    /// the camera's mtxWorldToScreen (`pkt::camera::Camera::w2screen`) and fog near and far
+    pub screen: Result<([f32; 16], f32, f32), &'static str>,
+}
+
 pub struct Play {
     /// (lane aibody5) zVid.frameNumber at the seed record's start frame: the run's frame parity (EventTick's alternate
     /// return reads `(frameNumber ^ id) & 1`) -- a run parameter as the seed's rand is
@@ -165,6 +173,10 @@ pub struct Play {
     /// `_AutoAim`, reticule) and, with `rec_feed` (PADREC_AIM=1), the cast run from it in place of this side's camera
     pub rec_cam: Option<([f32; 3], [f32; 16], f32, bool, i32)>,
     pub rec_feed: bool,
+    /// (lane n49) What func_005AB1C0 reads besides the camera this tick hands CheckDIShoot (the caller's, before
+    /// `finish`): the player's target list in its order, the player's team, the world camera's world-to-screen matrix as
+    /// the LAST RenderWorld's Update left it and its fog; None: the assist answers none (a world with no free walk)
+    pub assist_in: Option<AssistIn>,
     /// (lane pplayer19) `--pad-rec`: the record's PickVariant draws for the player's PreTick and Tick this frame (its
     /// `Vb`/`V` brackets), checked pick by pick -- the viewer's stream is not the record's there (the overlay's 4,096
     /// a frame and the particles' draws are not run in a live bench); PADREC_DRAWS=0: the live stream's
@@ -336,7 +348,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_repel: None, repelled: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None, kit_stance: 0 })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_repel: None, repelled: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, assist_in: None, cast_seen: None, rec_draws: None, kit_stance: 0 })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -350,7 +362,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_repel: None, repelled: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None, kit_stance: 0 })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, cast_chars: vec![], cast_remote: None, net_health: None, net_life: NetLife::default(), last_obj: None, shots_at_b: 0, fire_y: 0.0, setup, player, child, ai_drive: None, ai_stopped: false, ai_repel: None, repelled: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cam_fx_lost: false, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, assist_in: None, cast_seen: None, rec_draws: None, kit_stance: 0 })
     }
 
     /// (lane n35) CMPExitState::Tick's `RemoteRespawn(false)` on the player (OVL2 0x598B90, between two rounds): ReCreate
@@ -760,7 +772,9 @@ impl Play {
             self.pending = Some(state);
             return false;
         }
-        self.tail(&mut state, world, assets, effects);
+        // (lane n49) a tick's tail before the frame's end (not deferred): the mission's stream not handed here -- an
+        // assist that answers a target refuses (its PerturbAim draws)
+        self.tail(&mut state, world, assets, effects, &mut || None);
         true
     }
 
@@ -853,14 +867,14 @@ impl Play {
 
     /// (lane pworld9) The deferred camera tick of the frame's last 60 Hz tick (`defer_camera`), after the frame's walk:
     /// CAppCamera::Tick on the walk's switch, the zoom, the pause menu's tick, the reticle's cast.
-    pub fn finish(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+    pub fn finish(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>, draw: &mut dyn FnMut() -> Option<i32>) {
         if let Some(mut state) = self.pending.take() {
-            self.tail(&mut state, world, assets, effects);
+            self.tail(&mut state, world, assets, effects, draw);
         }
     }
 
     /// One 60 Hz tick's part after the entities: the camera, the pause menu, the reticle's cast.
-    fn tail(&mut self, state: &mut Vec<u8>, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+    fn tail(&mut self, state: &mut Vec<u8>, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>, draw: &mut dyn FnMut() -> Option<i32>) {
         let cx = self.setup.ctx();
         let st = self.setup.statics(&cx);
         let mut col = sim::collide::Collide::new(world, assets);
@@ -888,17 +902,30 @@ impl Play {
                 let see = self.cam.as_ref().and_then(|c| c.0.see_farther).ok_or("SeeFarther's factor for this zoom state not known")?;
                 let mid = see + sim::play::world_mid_plane(world).ok_or("the world's camera key shorter than its read")?;
                 let from = self.cam.as_ref().map(|c| c.0.w_pos).ok_or("no game camera")?;
-                // (lane pplayer5) _AutoAim on, the game's default (every record's Ac line: `aa 1`); the
-                // assist (func_005AB1C0, `sim::shoot::assist`) reads the player's targets flagged seen
-                // (0x200) -- the same STAND-IN as m_targetSum: none seen (the AI's sense not computed),
-                // so it answers none (no record's target list ever holds a seen target either)
-                let assist = sim::shoot::assist(&sim::shoot::AssistCam { w2screen: [0.0; 16], mat: m, fog_near: 0.0, fog_far: 0.0 }, &[], 0, false, None, None).map(|t| Some(t.1));
-                let mut sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: self.opts.auto_aim, reticule: 0, assist: Some(assist.flatten()) };
+                // (lane pplayer5) _AutoAim on, the game's default (every record's Ac line: `aa 1`)
+                let mut sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: self.opts.auto_aim, reticule: 0, assist: None };
                 if let (true, Some((f, mat, mid, aa, ret))) = (self.rec_feed, self.rec_cam) {
                     (sc.from, sc.mat, sc.mid_plane, sc.auto_aim, sc.reticule) = (f, mat, mid, aa, ret);
                 }
+                // (lane n49) the assist (func_005AB1C0, `sim::shoot::assist`) over the player's targets held (0x200) -- the
+                // player's SensorTick's flags, live since lane aibody7 --, GetScreenPos through the last render's matrix,
+                // GetZ through the one the camera just set (CAppCamera's SetMatrix before CheckDIShoot), the fog's; the
+                // target's point through PerturbAim (its two draws on the mission's stream). cb-shoot-5 1528: SEAL 7 held,
+                // the stream two draws short and the round's hit two frames late without it
+                let scope = self.player.zoom.scope();
+                let max_range = self.player.body.kit.cur().map(|w| w.max_range);
+                let ai = self.assist_in.as_ref();
+                let cam_mat = sc.mat;
+                let mut answer = |from_hit: Option<[f32; 3]>| -> Result<Option<[f32; 3]>, &'static str> {
+                    let Some(a) = ai else { return Ok(None) };
+                    let (w2screen, fog_near, fog_far) = a.screen?;
+                    let cam = sim::shoot::AssistCam { w2screen, mat: cam_mat, fog_near, fog_far };
+                    let Some((_, pt)) = sim::shoot::assist(&cam, &a.targets, a.team, scope, from_hit, max_range)? else { return Ok(None) };
+                    let acc = sim::accuracy::Accuracy::default();
+                    sim::shoot::perturb_aim(pt, acc, &mut || draw().ok_or("PerturbAim's draws: the mission's stream not here")).map(Some)
+                };
                 col.set_chars(self.cast_chars.clone());
-                let o = self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)?;
+                let o = self.player.check_di_shoot_with(&st, &mut col, &mut self.vu0, &lim, &sc, &mut answer)?;
                 self.cast_seen = Some((sc.from, sc.mat, sc.mid_plane, o.calls.iter().map(|c| c.pt).collect()));
                 Ok(o)
             })();

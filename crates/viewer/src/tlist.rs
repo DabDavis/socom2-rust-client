@@ -345,6 +345,25 @@ impl Live {
         }
     }
 
+    /// (lane n49) The player's targets as func_005AB1C0 walks them (CheckDIShoot's assist): the list's order, each entry's
+    /// census place (None: a turret -- TargetSeal null) and its CTarget's flags (0 with none made). None: the player's
+    /// sightings stopped being computed (its flags not known).
+    pub(crate) fn assist_list(&self, me: usize) -> Option<Vec<(Option<usize>, u32)>> {
+        if self.player.lost.is_some() {
+            return None;
+        }
+        Some(
+            self.lists
+                .list(self.seal_id(me))
+                .iter()
+                .map(|tg| {
+                    let j = self.census_of(tg.id).filter(|&j| j < self.ins.len());
+                    (j, j.and_then(|j| self.slots.get(&(me, j))).map_or(0, |sl| sl.flags))
+                })
+                .collect(),
+        )
+    }
+
     /// The census place of an entity id (None: a turret).
     pub(crate) fn census_of(&self, id: u32) -> Option<usize> {
         (id as usize).checked_sub(self.turrets.len())

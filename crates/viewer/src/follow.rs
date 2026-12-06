@@ -178,6 +178,55 @@ pub(crate) enum SensePart {
 }
 
 impl Scene {
+    /// (lane n49) What the player's CheckDIShoot assist (func_005AB1C0) reads at the camera's tick, after the frame's
+    /// SEALs ticked: the player's target list (`tlist::Live::assist_list`: its order, the flags the player's SensorTick
+    /// left), each SEAL's team, life, sleep, whether an AI drives it and -- for a held one that passes those --
+    /// GetTargetPosW (spinehi through the node, the body as its tick posed it: a follower's; another's None, refused if
+    /// read); the camera's mtxWorldToScreen as the last RenderWorld's Update left it (the last frame's camera) and the
+    /// world camera's fog. None: no free walk.
+    pub(crate) fn assist_in(&self, player: &sim::play::Player) -> Option<crate::play::AssistIn> {
+        let m = self.mz.as_ref()?;
+        let f = m.free.as_ref()?;
+        let me = f.seals.iter().position(|s| s.player)?;
+        let live = self.tlive.as_ref()?;
+        let world = self.world.as_ref()?;
+        let screen = match m.last_cam {
+            None => Err("GetScreenPos before the first RenderWorld (the camera's VU block not updated)"),
+            Some(c) => match pkt::frame::frame_camera(world, &c, -1.0, self.regions) {
+                Ok(cam) => Ok((cam.w2screen(), cam.p[pkt::camera::p::FOG_NEAR], cam.p[pkt::camera::p::FOG_FAR])),
+                Err(_) => Err("the world camera's parameters (GetScreenPos's matrix) not read"),
+            },
+        };
+        let Some(list) = live.assist_list(me) else {
+            return Some(crate::play::AssistIn { targets: vec![], team: 0, screen: Err("the player's target flags (its sightings stopped being computed)") });
+        };
+        let team = live.ins.get(me).map_or(0, |s| s.team);
+        let mut vu0: Option<Option<sim::body::Vu0>> = None;
+        let mut targets = vec![];
+        for (j, flags) in list {
+            let Some(s) = j.and_then(|j| live.ins.get(j)) else {
+                targets.push(sim::shoot::AssistTarget { is_seal: false, flags, ai: false, alive: false, team: 0, awake: false, pos: None });
+                continue;
+            };
+            let j = j.unwrap();
+            let x = self.followers.iter().find(|x| x.idx == j && x.refused.is_none());
+            let alive = if j == me { player.body.alive } else { x.map_or(s.alive, |x| x.play.player.body.alive) };
+            let ai = !s.player && !s.remote;
+            let awake = !s.asleep;
+            let read = flags & 0x200 != 0 && ai && alive && s.team & team == 0 && s.team & 0x20000 == 0 && awake;
+            let pos = match x.filter(|_| read) {
+                Some(x) => {
+                    let v = vu0.get_or_insert_with(|| sim::body::Vu0::new(&self.ovl.ftscore));
+                    let pl = &x.play.player;
+                    v.as_mut().and_then(|v| sim::dipool::part_w(&pl.ps.parts, v, &sim::throw::node_matrix(&pl.quat.0, pl.pos), "spinehi").ok())
+                }
+                None => None,
+            };
+            targets.push(sim::shoot::AssistTarget { is_seal: true, flags, ai, alive, team: s.team, awake, pos });
+        }
+        Some(crate::play::AssistIn { targets, team, screen })
+    }
+
     /// (lane ai13) Every SEAL of the walk's census as the target lists see it now (the frame's PreTickAll): the
     /// player, the followers (their bodies), the others (the census's place, their bodies' state; weight not
     /// computed). Kept as this frame's; the last frame's moved to `last`.

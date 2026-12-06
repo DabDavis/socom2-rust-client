@@ -152,6 +152,10 @@ pub struct Combat {
     pub deaths: Vec<Death>,
     /// (lane combat3) the deaths whose body has been given its fall (`Scene::ai_body_die`).
     pub fallen: usize,
+    /// (lane n49) FindRandomDeathAnim's stance of each follower body as the round lands (its GetStance(false), the stance
+    /// change's blend by its fraction: `Body::damage_stance` on a copy), by the walk's SEAL index -- the caller's, before
+    /// `land` (no record yet kills a follower out of the stand: cb-shoot-5's Road2 at 1530 stood)
+    pub ai_stances: std::collections::HashMap<usize, Result<usize, String>>,
     /// (lane combat4) the non-fatal damaging hits not yet given their flinch (`Scene::ai_body_flinch`): the
     /// free-walk index and UpdateHealth's damage location, in the hits' order.
     pub flinches: Vec<(usize, usize)>,
@@ -303,6 +307,7 @@ impl Combat {
             landing: vec![],
             unperturbed: 0,
             deaths: vec![],
+            ai_stances: Default::default(),
             flinches: vec![],
             player: player_idx,
             player_flinches: vec![],
@@ -963,15 +968,19 @@ impl Combat {
                                     .map_or(String::new(), |f| String::from_utf8_lossy(&f.seals[i].name).into_owned());
                                 eprintln!("[combat] {name} killed");
                                 self.kills.push(name.clone());
-                                // UpdateHealth's death anim: FindRandomDeathAnim(where) -- the stance the body holds
-                                // (aibody's stand), the teammates' table for the player's team
+                                // UpdateHealth's death anim: FindRandomDeathAnim(where) -- the stance the body holds (a follower's
+                                // `ai_stances`; another AI's STAND-IN stand, as before: its body not modelled here), the
+                                // teammates' table for the player's team
                                 let teammate = mz.free.as_ref().is_some_and(|f| {
                                     let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
                                     !f.seals[i].player && pt & f.seals[i].team != 0
                                 });
                                 let anim = match (&self.death_anims, o.update.and_then(|u| u.anim)) {
                                     (Some(da), Some(damage::Anim::Death(w))) => {
-                                        da.pick_death(w, 0, teammate, &mut || mz.draw()).map_err(str::to_string)
+                                        match self.ai_stances.get(&i).cloned().unwrap_or(Ok(0)) {
+                                            Ok(st) => da.pick_death(w, st, teammate, &mut || mz.draw()).map_err(str::to_string),
+                                            Err(e) => Err(format!("FindRandomDeathAnim's stance: {e}")),
+                                        }
                                     }
                                     (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
                                     (_, a) => Err(format!("UpdateHealth's anim {a:?}: no death anim")),

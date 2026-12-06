@@ -12,9 +12,9 @@
 //! type (the same line), the current weapon's `GetMaxRange()`, the weapon-up's linear weight and
 //! `m_weapon_state`, the body's place and the aim (`crate::aim`).
 //!
-//! Refused: the aim's assist onto a target (func_005AB1C0 answering a SEAL: the camera's screen
-//! projection, the targets' flags and PerturbAim's draws -- not written; only its answer of none is
-//! taken, from the record's `Aa` line), GetAP without `m_curr_aimpt` (GetFirepointPos by name), a
+//! The aim's assist (func_005AB1C0, [`assist`]) answers the caller's closure: a target's point after PerturbAim
+//! ([`perturb_aim`]: its two draws on the mission's stream) is the aim (`SetAimPointW(point, 0, false)`, the camera's
+//! hit dropped, `m_autoaimed`). Refused: GetAP without `m_curr_aimpt` (GetFirepointPos by name), a
 //! turret's probe (`m_eb8`). Not kept: the reticle's action hit (`m_last_reticule_action`: no aim
 //! call reads it), the blocked reticle's place on the screen (the HUD's).
 
@@ -145,7 +145,8 @@ pub struct Shoot {
 
 impl Shoot {
     /// `CheckDIShoot(from, mat)` for the player (an AI's or a remote SEAL's returns at once: not
-    /// asked here). `assist` answers func_005AB1C0 when asked: the target's point, or none.
+    /// asked here). `assist` answers func_005AB1C0 when asked (given the camera's hit, its `from`): the target's point
+    /// after PerturbAim (its draws taken), or none.
     /// `linear_weight` is `m_wep_seq.LinearWeight()` (the caller's: it clamps the sequence's time;
     /// always reached past the aim calls).
     #[allow(clippy::too_many_arguments)]
@@ -159,7 +160,7 @@ impl Shoot {
         body: &Body,
         i: &ShootIn,
         linear_weight: f32,
-        assist: &mut dyn FnMut() -> R<Option<P>>,
+        assist: &mut dyn FnMut(Option<P>) -> R<Option<P>>,
     ) -> R<Out> {
         let mut out = Out::default();
         let mut range = 600.0f32;
@@ -185,23 +186,31 @@ impl Shoot {
             }
             // (the action's hit -- ActionOf the hit's node -- is m_last_reticule_action's: not kept)
         }
-        let hit = hit.cloned();
+        let mut hit = hit.cloned();
         let mut aimed = false;
         let mut s = [0f32; 3];
-        let autoaimed = false;
-        if !i.net && !self.blocked && i.auto_aim && i.reticule != 4 {
-            out.assist_asked = true;
-            if assist()?.is_some() {
-                return Err("the aim's assist onto a target (func_005AB1C0's SEAL, PerturbAim's draws): not written");
-            }
-        }
-        self.autoaimed = autoaimed;
+        let mut autoaimed = false;
         let mut call = |aim: &mut Aim, out: &mut Out, pt: Option<P>, norm: Option<P>, keep: bool| -> R<()> {
             out.calls.push(Call { pt, norm, keep });
             aim.set_aim_point_w(vu0, lim, body, pt, norm, keep)?;
             out.aims.push(*aim);
             Ok(())
         };
+        if !i.net && !self.blocked && i.auto_aim && i.reticule != 4 {
+            out.assist_asked = true;
+            // (lane n49) a target held (0x200) in the assist's circle: PerturbAim's point the aim (SetAimPointW(aim, 0,
+            // false)), the camera's hit dropped -- m_last_reticule kept as the last check left it (not modelled: no aim
+            // call reads it), the kit's m_aimpt the point (no reader past the HUD's)
+            // func_005AB1C0's `from` is `&hit->m_pos`: m_pos at 0, so null with no hit (the weapon's range then)
+            if let Some(pt) = assist(hit.as_ref().map(|h| h.pos))? {
+                call(aim, &mut out, Some(pt), None, false)?;
+                aimed = true;
+                s = pt;
+                hit = None;
+                autoaimed = true;
+            }
+        }
+        self.autoaimed = autoaimed;
         if let Some(h) = &hit {
             call(aim, &mut out, Some(h.pos), Some(h.norm), false)?;
             aimed = true;
@@ -264,7 +273,8 @@ pub struct AssistTarget {
     pub alive: bool,
     pub team: u32,
     pub awake: bool,
-    pub pos: [f32; 3],
+    /// GetTargetPosW (spinehi through the node); None: the target's body not posed here (refused where it is read)
+    pub pos: Option<[f32; 3]>,
 }
 
 /// (lane pplayer5) The world camera as func_005AB1C0 reads it: the VU block's world-to-screen
@@ -318,9 +328,9 @@ impl AssistCam {
 /// deeper than 40 and short of the fog's last fifth, within the assist's circle (30, widened inside 85
 /// by 9100 x (85 - z)/45 squared units), not behind `from` (its depth) or, with no `from`, within the
 /// weapon's range (none: 1e8): the nearest to the centre, its index and GetTargetPosW.
-pub fn assist(cam: &AssistCam, targets: &[AssistTarget], team: u32, scope: bool, from: Option<[f32; 3]>, max_range: Option<f32>) -> Option<(usize, [f32; 3])> {
+pub fn assist(cam: &AssistCam, targets: &[AssistTarget], team: u32, scope: bool, from: Option<[f32; 3]>, max_range: Option<f32>) -> R<Option<(usize, [f32; 3])>> {
     if scope {
-        return None;
+        return Ok(None);
     }
     let mut best = None;
     let mut bestd = 100000000.0f32;
@@ -334,13 +344,14 @@ pub fn assist(cam: &AssistCam, targets: &[AssistTarget], team: u32, scope: bool,
         if !t.awake {
             continue;
         }
-        let Some(mut sp) = cam.screen_pos(t.pos) else { continue };
+        let pos = t.pos.ok_or("func_005AB1C0: a held target's GetTargetPosW (its body not posed here)")?;
+        let Some(mut sp) = cam.screen_pos(pos) else { continue };
         sp[1] *= 0.5;
         let d2 = sp[0] * sp[0] + sp[1] * sp[1];
         if !(d2 < 10000.0) {
             continue;
         }
-        let z = cam.get_z(t.pos);
+        let z = cam.get_z(pos);
         let limit = cam.fog_far - 0.2 * (cam.fog_far - cam.fog_near);
         if z <= 40.0 || !(z < limit) {
             continue;
@@ -360,7 +371,23 @@ pub fn assist(cam: &AssistCam, targets: &[AssistTarget], team: u32, scope: bool,
             continue;
         }
         bestd = d2;
-        best = Some((i, t.pos));
+        best = Some((i, pos));
     }
-    best
+    Ok(best)
+}
+
+/// (lane n49) `PerturbAim(aim, eye, &target->m_accuracy)` (seal_env.cpp's inline of CSealCtrl::PerturbAimVector about
+/// the line of sight): the aim moved sideways by `dist * (m_factorX + m_factor * r)` and up by `dist * (m_factorY +
+/// m_factor * r')`, r and r' ShootSignedSquareRand's two draws (`rand() - 0x3fffffff` scaled, squared, signed). The
+/// accuracy is the TARGET's: an AI's is CAccuracy's constructor's (0, 0, 0.707 tanf(0) = 0) for good -- only CSealCtrl's
+/// ThrottlesPreTick (the player's controller) runs SetCurAccuracy --, so both offsets are 0 times a finite distance and
+/// the point is the aim exactly (cb-shoot-5 1528: `Aa`'s point is `Ap`'s); the draws are taken all the same. Any other
+/// accuracy refuses (the eye, GetNodePos(m_curr_firept), and the side and up frames not written).
+pub fn perturb_aim(aim: P, acc: crate::accuracy::Accuracy, draw: &mut dyn FnMut() -> R<i32>) -> R<P> {
+    draw()?;
+    draw()?;
+    if acc != crate::accuracy::Accuracy::default() {
+        return Err("PerturbAim with an accuracy other than the constructor's (an AI target's): the eye and frames not written");
+    }
+    Ok(aim)
 }

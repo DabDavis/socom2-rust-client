@@ -841,6 +841,13 @@ impl Scene {
     /// frame its round landed, the game's in the next).
     fn combat_land(&mut self, p: &mut play::Play) {
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            // (lane n49) the followers' stances as the rounds land (FindRandomDeathAnim's)
+            cb.ai_stances = self
+                .followers
+                .iter()
+                .filter(|x| x.refused.is_none())
+                .map(|x| (x.idx, x.play.player.body.clone().damage_stance(&x.play.setup.ctx()).map_err(str::to_string)))
+                .collect();
             cb.land(p, mz);
         }
         // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
@@ -2232,8 +2239,13 @@ impl Scene {
             // camera's 12.0) -- the frame start's was the last walk's: the camera's sway a frame behind the record's Ac
             // matrix
             let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
+            // (lane n49) the aim assist's targets and camera (CheckDIShoot after the frame's SEALs), its PerturbAim draws on
+            // the mission's stream
+            p.assist_in = self.assist_in(&p.player);
             let w = self.world.as_ref().unwrap();
-            p.finish(w, &self.engine.assets, effects);
+            let mz = &mut self.mz;
+            let mut draw = || mz.as_mut().filter(|m| m.free.is_some()).map(|m| m.draw());
+            p.finish(w, &self.engine.assets, effects, &mut draw);
         }
         // (lane ai2) the scheduler's sound_post_tick (CSnd::PostTick, 11.0): the jukebox's tick, before RenderWorld
         if !paused0

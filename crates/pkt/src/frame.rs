@@ -484,32 +484,40 @@ pub fn mdl_q(world: &World, assets: &Assets, mdl: &Mdl, pos: usize) -> Option<Q>
     Some(w)
 }
 
+/// The camera a frame draws with ([`Frame::new`]'s): the world's parameters loaded over the defaults, the matrix, the
+/// FOV (given; or, negative, the live camera's own half angles), `Update`, the regions. (lane n49) Also what the
+/// player's aim assist reads between renders (GetScreenPos's mtxWorldToScreen is the last Update's).
+pub fn frame_camera(world: &World, matrix: &M44, hfov: f32, regions: u32) -> R<Camera> {
+    let mut cam = Camera::new();
+    match &world.camera {
+        Some(Ok(p)) => cam.load(p),
+        Some(Err(())) => return Err("a camera key shorter than its 0x90 bytes".into()),
+        None => return Err("no cameras key: the camera's scrZ is the constructor's unwritten clip volume".into()),
+    }
+    cam.matrix = *matrix;
+    if hfov > 0.0 {
+        cam.set_horizontal_fov(hfov);
+        cam.set_vertical_fov(hfov);
+    } else if hfov < 0.0 {
+        // a live camera's state (a mission's: its parameters as the frame left them): its own
+        // half angles, through SetHalfHorizontalFOVRadians / SetHalfVerticalFOVRadians
+        let h = match &world.camera {
+            Some(Ok(p)) => f32::from_le_bytes(p[4 * crate::camera::p::HFOV..4 * crate::camera::p::HFOV + 4].try_into().unwrap()),
+            _ => cam.p[crate::camera::p::HFOV],
+        };
+        cam.set_half_horizontal_fov_radians(h, true);
+        cam.set_half_vertical_fov_radians(h, true);
+    }
+    cam.update();
+    cam.set_camera_regions(regions);
+    Ok(cam)
+}
+
 impl<'a> Frame<'a> {
     /// The camera as op 15 places it: the world's parameters loaded over the defaults,
     /// the matrix, the horizontal FOV when given, `Update`.
     pub fn new(world: &'a World, assets: &'a Assets, matrix: &M44, hfov: f32, regions: u32) -> R<Frame<'a>> {
-        let mut cam = Camera::new();
-        match &world.camera {
-            Some(Ok(p)) => cam.load(p),
-            Some(Err(())) => return Err("a camera key shorter than its 0x90 bytes".into()),
-            None => return Err("no cameras key: the camera's scrZ is the constructor's unwritten clip volume".into()),
-        }
-        cam.matrix = *matrix;
-        if hfov > 0.0 {
-            cam.set_horizontal_fov(hfov);
-            cam.set_vertical_fov(hfov);
-        } else if hfov < 0.0 {
-            // a live camera's state (a mission's: its parameters as the frame left them): its own
-            // half angles, through SetHalfHorizontalFOVRadians / SetHalfVerticalFOVRadians
-            let h = match &world.camera {
-                Some(Ok(p)) => f32::from_le_bytes(p[4 * crate::camera::p::HFOV..4 * crate::camera::p::HFOV + 4].try_into().unwrap()),
-                _ => cam.p[crate::camera::p::HFOV],
-            };
-            cam.set_half_horizontal_fov_radians(h, true);
-            cam.set_half_vertical_fov_radians(h, true);
-        }
-        cam.update();
-        cam.set_camera_regions(regions);
+        let cam = frame_camera(world, matrix, hfov, regions)?;
         Ok(Frame {
             world,
             assets,

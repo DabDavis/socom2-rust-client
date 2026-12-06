@@ -895,14 +895,14 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             if let record::ShootLine::Assist { targets, ret, .. } = l {
                 let ts: Vec<sim::shoot::AssistTarget> = targets
                     .iter()
-                    .map(|&(_, fl)| sim::shoot::AssistTarget { is_seal: true, flags: fl, ai: true, alive: true, team: 0, awake: true, pos: [0.0; 3] })
+                    .map(|&(_, fl)| sim::shoot::AssistTarget { is_seal: true, flags: fl, ai: true, alive: true, team: 0, awake: true, pos: Some([0.0; 3]) })
                     .collect();
                 let reached = ts.iter().any(|t| t.flags & 0x200 != 0);
                 let cam = sim::shoot::AssistCam { w2screen: [0.0; 16], mat: [0.0; 16], fog_near: 0.0, fog_far: 0.0 };
                 // a list with a seen target needs the targets' places, teams and the camera's
                 // projection (not traced): not compared
                 if !reached {
-                    let got = sim::shoot::assist(&cam, &ts, 1, false, None, None).is_none();
+                    let got = matches!(sim::shoot::assist(&cam, &ts, 1, false, None, None), Ok(None));
                     cmp[29].check(n, got == (*ret == -1), || format!("func_005AB1C0 none {got} the port's {ret}"));
                 }
             }

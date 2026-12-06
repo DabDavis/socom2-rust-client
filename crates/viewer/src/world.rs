@@ -347,18 +347,27 @@ impl Scene {
             let mut cur: Option<(usize, u64)> = None;
             {
                 let me = &mut *self;
-                let mut pre_ai = |i: Option<usize>, f: &mut client::mzfree::Free, maps: Option<&sim::aimap::AiMaps>, r: &mut client::particles::Rand| {
+                let mut pre_ai = |seat: client::mzfree::Seat, f: &mut client::mzfree::Free, maps: Option<&sim::aimap::AiMaps>, r: &mut client::particles::Rand| {
+                    use client::mzfree::Seat;
                     let (_, d0) = *s0.get_or_insert((r.state, r.draws));
-                    if let Some((p, _)) = cur.take() {
-                        // (lane ai5) AI p's body's PreTick half, its picks before the next AI's sensing
-                        me.body_turn(p, f, maps, r);
-                        if let Some(e) = ends.get_mut(p) {
-                            *e = r.draws - d0;
+                    // (lane n49) the sensing at its place inside AI i's PreTick (after the target look)
+                    let i = match seat {
+                        Seat::Sense(i) => i,
+                        Seat::Turn(_) | Seat::End => {
+                            if let Some((p, _)) = cur.take() {
+                                // (lane ai5) AI p's body's PreTick half, its picks before the next AI's sensing
+                                me.body_turn(p, f, maps, r);
+                                if let Some(e) = ends.get_mut(p) {
+                                    *e = r.draws - d0;
+                                }
+                            }
+                            if let Seat::Turn(i) = seat {
+                                cur = Some((i, 0));
+                            }
+                            return;
                         }
-                    }
-                    let Some(i) = i else { return };
+                    };
                     me.sense_pass(crate::follow::SensePart::Ai(i), f, maps, r, clock0);
-                    cur = Some((i, 0));
                     // the view and the sensing's answer its StateTick reads (the clock as the Tick reads it: past += dT)
                     if let Some(v) = views.borrow_mut().get_mut(i) {
                         *v = me.target_view(f, maps, f.follow.clock, i);
