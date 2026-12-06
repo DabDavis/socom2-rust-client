@@ -370,7 +370,6 @@ impl Scene {
                         *v = me.sense_of(i);
                     }
                 };
-                client::particles::tag(7000);
                 mz.ai_tick(
                     dt,
                     &|i| senses.borrow().get(i).cloned().unwrap_or_else(|| Err("the sightings (the target lists not live)".to_string())),
@@ -403,7 +402,6 @@ impl Scene {
         self.walk_stopped.clear();
         let Some(m) = self.mz.as_mut() else { return };
         let Some(world) = self.world.as_mut() else { return };
-        client::particles::tag(8000);
         if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {
             eprintln!("[pw] the walk: {e}");
         }

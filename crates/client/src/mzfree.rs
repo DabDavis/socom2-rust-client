@@ -1160,7 +1160,6 @@ impl sim::pursue::Host for PursueHost<'_> {
     fn spray(&mut self, t: f32) -> Result<(), String> {
         // SetSprayTimer: nothing in mode 2, with nothing in hand, or an item that cannot fire fully automatic; else the
         // body's and the attack words' part (the viewer's)
-        if std::env::var_os("N48_MODE").is_some() { eprintln!("[n48spray] frame {} t {t} mode", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed)); eprintln!("[n48spray] mode {} full_auto {:?}", self.k.mode, self.v.full_auto); }
         if self.k.mode == 2 || self.v.full_auto != Some(true) {
             return Ok(());
         }
@@ -2802,9 +2801,6 @@ impl Free {
             Ok(calls.into_iter().map(|(id, on)| (id as usize, on)).collect())
         })();
         self.snooze_passes[0] += 1;
-        if crate::particles::trace_on() {
-            eprintln!("[ai7sn] {} pass {:?}", crate::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), r);
-        }
         match r {
             Ok(calls) => {
                 self.snooze_passes[1] += 1;
@@ -3789,7 +3785,6 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
             false
         }
         Effect::StopThrottles => {
-            if std::env::var_os("N48_MODE").is_some() { eprintln!("[n48stop] {i} follower {}", follow.followers.contains_key(&i)); }
             follow.outs.remove(&i);
             if let Some(f) = follow.followers.get_mut(&i) {
                 f.thr = [0.0; 4];
@@ -4920,15 +4915,10 @@ impl crate::mzanim::Mission {
         // (lane n48) PostTick's last: the voice queue's Tick (data_0048DEE0.Tick(dT)), the listener the camera node as the
         // last camera tick left it (`last_cam`: set after this, at the frame's render)
         if let Some(v) = self.vocal.as_mut() {
-            let n = v.picks.len();
             let was = v.refused.is_some();
             let state = rand.state;
             v.tick(dt, self.last_cam, state, &mut || rand.next() as u32);
-            for d in &v.picks[n..] {
-                eprintln!("[vocal] frame {}: PickSound draw {d}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed));
-            }
             if !was && let Some(e) = &v.refused {
-                eprintln!("[vocal] refused from frame {}: {e}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed));
                 *f.refused.entry(format!("the voice queue: {e}")).or_default() += 1;
             }
         }

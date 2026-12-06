@@ -2136,7 +2136,7 @@ impl Body {
         }
         // (lane S20) Fire's last call, CZKit::Recoil(w) for the player (`KitIsPlayer`: any other body returns at once):
         // past the reticle's knock and dilation (the HUD's), func_0057D510(m_body, RecoilPct)
-        if let (true, Some(r)) = (player || std::env::var_os("N48_NEG_RECOIL").is_some(), self.kit.recoil) {
+        if let (true, Some(r)) = (player, self.kit.recoil) {
             if self.kit.zoomed_gate {
                 return Err("a zoomed shot's kick (m_zoomstate: none from 4 on): not written");
             }

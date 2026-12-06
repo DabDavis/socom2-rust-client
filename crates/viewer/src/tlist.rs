@@ -594,12 +594,7 @@ impl Live {
     /// (lane aibody3) target_pretick: the pool's first six live requests registered, each ray answered by `answer` (the
     /// world's delayed batch, character hits off, in index order).
     pub(crate) fn rays_pre_tick(&mut self, dt: f32, answer: &mut dyn FnMut(&[sim::dipool::Ray]) -> Vec<Vec<sim::vis::Hit>>) {
-        // N48 TEMP: the pool's list before the walk (N48_PS=1)
-        let n48_list: Vec<(usize, u8, u32, u32, f32)> = self.pool.used.iter().map(|&q| { let d = &self.pool.reqs[q]; (q, d.state, d.ent, d.target, d.tip[0]) }).collect();
         let rays = self.pool.pre_tick(dt, &mut |_| true);
-        if std::env::var_os("N48_PS").is_some() {
-            eprintln!("[n48pool] {} list {:?} rays {:?}", self.frames, n48_list, rays.iter().map(|r| (r.req, r.ignore, r.tip[0])).collect::<Vec<_>>());
-        }
         self.rays[1] += rays.len();
         let hits = answer(&rays);
         self.hits = vec![None; self.pool.count.max(0) as usize];
@@ -796,7 +791,6 @@ impl Live {
             let play = i.body.take().ok_or("the AI's body (its kit)")?;
             let kit = &mut play.player.body.kit;
             let sp = sim::aifire::spray(i.navy, a.spray, kit.cur_item_has_ammo(), i.dt);
-            if std::env::var_os("N48_MODE").is_some() && census == 4 { eprintln!("[n48at] frame {} spray {} fired {} ammo {}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed), a.spray, sp.fired, kit.cur_item_has_ammo()); }
             self.attack.get_mut(&census).unwrap().spray = sp.timer;
             if sp.fired {
                 // (lane ai24) func_005659E0's effects: m_fire.m_spread 0, func_0060A2D0(m_67c, true) -- the own target's
@@ -849,14 +843,9 @@ impl Live {
         // counted among the frame's six and never cast (cb-shoot-3: SEAL 6's spray from 1473 takes a slot every frame,
         // so the player's rays rotate over its three targets two a frame -- the record has no ray at SEAL 6 at 1482,
         // 1485, 1488)
-        if r == Ok(true) && std::env::var_os("N48_NEG_REQ1").is_none() {
+        if r == Ok(true) {
             let me = self.seal_id(census);
             self.pool.request_done(me);
-        }
-        // N48 TEMP: AttackTick's path per frame for one AI (N48_AT=<census>)
-        if std::env::var("N48_AT").ok().and_then(|v| v.parse::<usize>().ok()) == Some(census) {
-            let t = self.attack.get(&census).map(|a| a.tr);
-            eprintln!("[n48at2] frame {} r {:?} c {:?} g {:?} tail {:?} tr {:?}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed), r, self.attack_counts, self.attack_counts_gate, self.attack_counts_tail, t);
         }
         r
     }
@@ -1986,20 +1975,8 @@ impl Live {
             let d = tg.dist_sq;
             let hits = &self.hits;
             let sl = self.slots.get_mut(&k).unwrap();
-            let mut inp = |a: [f32; 3], b: [f32; 3]| {
-                let r = inputs(j, d, a, b);
-                // N48 TEMP: the player's take inputs (N48_PS=1)
-                if std::env::var_os("N48_PS").is_some() {
-                    eprintln!("[n48pi] {frame} {j} tail {a:?} tip {b:?} {r:?}");
-                }
-                r
-            };
-            let vis0 = sl.vis;
-            let tk = sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j));
-            if std::env::var_os("N48_PS").is_some() {
-                eprintln!("[n48pa] {frame} {j} vis0 {vis0:e} {tk:?}");
-            }
-            match tk {
+            let mut inp = |a: [f32; 3], b: [f32; 3]| inputs(j, d, a, b);
+            match sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j)) {
                 Ok(Some(Some(a))) => {
                     self.player.counts[2] += 1;
                     if !friendly {
@@ -2030,15 +2007,6 @@ impl Live {
             return Err(e);
         }
         self.player.sum = Some(sum);
-        // N48 TEMP: the player's SensorTick (N48_PS=1): its count and each target's flags and visibility after the take
-        if std::env::var_os("N48_PS").is_some() {
-            let fl: Vec<String> = list.iter().filter_map(|t| {
-                let j = self.census_of(t.id)?;
-                let sl = self.slots.get(&(me, j))?;
-                Some(format!("{j}:{:x}:{:e}:{}", sl.flags, sl.vis, sl.ray))
-            }).collect();
-            eprintln!("[n48ps] live {frame} rec {} sum {sum} {}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64, fl.join(" "));
-        }
         Ok(told)
     }
 }

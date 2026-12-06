@@ -2392,24 +2392,7 @@ impl Player {
             look: ai_look_in,
             ai_pitch,
         };
-        // N48 TEMP: an AI body's PitchAnim and look inputs (N48_POSE=<x lo>:<x hi> picks the body by its x)
-        let n48 = std::env::var("N48_POSE").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).is_some_and(|(a, b)| s.ai.0 && self.pos[0] >= a && self.pos[0] <= b);
-        if n48 {
-            eprintln!("[n48p] fr {} i1 {:e} saved {} top {:?} wep {:e} pitch {:?} look {:?} aim_on {} m2e0 {:e}", self.frames, s.stack.interp1, s.stack.saved, s.stack.blends.iter().map(|b| b.anim_type).collect::<Vec<_>>(), wep_w, after.ai_pitch, after.look.as_ref().map(|l| (l.state, l.can_head_look, l.dt)), self.aim_on, s.m_2e0);
-        }
         let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, Some(&mut *vu0))?;
-        if n48 {
-            eprintln!("[n48p] fr {} out pitch {:?}", self.frames, after.pitch);
-            {
-                let mut o = String::new();
-                for q in ps.parts.parts.iter().flatten() {
-                    let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
-                    o += &format!(" p {} {} {} {} {} {} {}", q.id, q.active as u8, h(&q.pos), h(&q.rot), h(&q.saved_pos), h(&q.saved_rot), q.node_t.map_or("-".into(), |t| h(&t)));
-                }
-                eprintln!("[n48parts] r fr {}{}", self.frames, o);
-            }
-
-        }
         if let Some(l) = pout.look {
             self.ai_look = Some(l);
         }
@@ -2471,7 +2454,7 @@ impl Player {
         // (lane n48) m_velW.y dropped with m_velM.y (seal.cpp's ComputeNextPosition: no UseVelY, a top blend that does not
         // loop) until PrePostTick puts m_f50 back: what reads the body between -- the player's SensorTick, run before an AI's
         // PrePostTick, takes the target's |m_velW| (cb-shoot-3: SEAL 6's 0.867, not 1.093, at 1492-1493) -- sees it 0
-        if s.cnp_drops_y(cx) && std::env::var_os("N48_NEG_CNPY").is_none() {
+        if s.cnp_drops_y(cx) {
             self.vel_w[1] = 0.0;
         }
         let next_quat = crate::body::next_quat(&self.quat, vel_r, dt);
@@ -2968,20 +2951,6 @@ impl Player {
             let n = [pt.lookup(fc, 0), pt.lookup(fc, 1)];
             self.aim.keep_prev();
             self.aim.update_aim_params(vu0, &ps.parts, fc, self.quat.0, pt.node(n[0], 0), pt.node(n[1], 1))?;
-            // N48 TEMP: UpdateAimParams' answer for the N48_POSE body
-            if std::env::var("N48_POSE").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))).is_some_and(|(a, b)| s.ai.0 && self.pos[0] >= a && self.pos[0] <= b) {
-            {
-                let mut o = String::new();
-                for q in ps.parts.parts.iter().flatten() {
-                    let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
-                    o += &format!(" p {} {} {} {} {} {} {}", q.id, q.active as u8, h(&q.pos), h(&q.rot), h(&q.saved_pos), h(&q.saved_rot), q.node_t.map_or("-".into(), |t| h(&t)));
-                }
-                eprintln!("[n48parts] d fr {}{}", self.frames, o);
-            }
-
-                let h = |v: [f32; 3]| v.map(|x| format!("{x:e}")).join(" ");
-                eprintln!("[n48u] fr {} i1 {:e} saved {} fc {} aimpt {} aimpos {} pos {} quat {:?} wep {:?}", self.frames, s.stack.interp1, s.stack.saved, fc, self.aim.aimpt, h(self.aim.aimpos), h(self.pos), self.quat.0, None::<f32>);
-            }
             s.firepos = self.aim.firepos;
             // (lane pplayer7) from a mission start the wall step's points are UpdateAimParams' own
             // (m_curr_aimpt / m_curr_firept / m_curr_aimpos), the aim run or not

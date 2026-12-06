@@ -494,7 +494,6 @@ impl Scene {
             // (PreTick's own branch), an awake one's SensorPreTick (AttackTick, the callout, EventTick, the sightings)
             // (lane ai3) one AI's at a time (`SensePart::Ai`): the walk's ai_tick runs each AI's whole PreTick in turn
             for j in (0..f.seals.len()).filter(|&j| part == SensePart::Ai(j)) {
-                client::particles::tag(1000 + j as i64);
                 if !awake.contains(&j) {
                     // (lane aibody25) PreTick's suspended arm returns before EventTick
                     if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
@@ -653,16 +652,6 @@ impl Scene {
                     let c = pc.ok_or("no cone")?;
                     let tb = body(j).ok_or("the target's body not posed (its neck)")?;
                     let (neck, _) = tb.part_w(vu0, "neck")?;
-                    // N48 TEMP: the target's node and neck as the player's ray takes them (N48_PS=1)
-                    if std::env::var_os("N48_PS").is_some() {
-                        eprintln!("[n48pn] {} {j} pos {:?} quat {:?} neck {neck:?}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64, tb.node_pos, tb.quat);
-                        let mut o = String::new();
-                        for q in tb.parts.parts.iter().flatten() {
-                            let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
-                            o += &format!(" p {} {} {} {} {} {} {}", q.id, q.active as u8, h(&q.pos), h(&q.rot), h(&q.saved_pos), h(&q.saved_rot), q.node_t.map_or("-".into(), |t| h(&t)));
-                        }
-                        eprintln!("[n48pp] {} {j}{o}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64);
-                    }
                     let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
                     let dozing = f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep || k.snoozing);
                     let s = sim::sense::Sense { cone: c, visrange: vr, far, ..Default::default() };
@@ -811,12 +800,8 @@ impl Scene {
                         }
                         v
                     });
-                    let v = if std::env::var_os("N48_NEG_SPEED").is_some() { tb.vel_w } else { now.unwrap_or(tb.vel_w) };
+                    let v = now.unwrap_or(tb.vel_w);
                     let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                    // N48 TEMP: the follower's velocity now (after its PreTick half) against the frame start's
-                    if std::env::var_os("N48_PS").is_some() {
-                        eprintln!("[n48pv] {} {t} start {:?} now {now:?}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64, tb.vel_w);
-                    }
                     if vision.fog != 0.0 {
                         return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
                     }
@@ -1417,7 +1402,6 @@ impl Scene {
             // quat; run after every body's tick, SEALs 7/9/23's scans saw the turn a frame early: their draws at 38, 41, ..)
             if slots.is_some() {
                 // (lane ai5) a body not met at an AI's turn: its PreTick half on the stream as the walk left it
-                client::particles::tag(5000 + x.idx as i64);
                 shared_rand_in(&self.mz, &mut x.play);
                 x.play.split_pre = true;
                 x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
@@ -1427,7 +1411,6 @@ impl Scene {
                 continue;
             }
             Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
-            client::particles::tag(5000 + x.idx as i64);
             if let Some(ws) = tick_takes.remove(&x.idx) {
                 Self::tick_take(&mut self.mz, &mut self.ab, x, &ws);
                 if x.refused.is_some() {
@@ -1443,7 +1426,6 @@ impl Scene {
             // (lane ai5) every PreTick half run (at its AI's turn or above): each Tick half in the followers' order
             for &n in &pre_parked {
                 let x = &mut fl[n];
-                client::particles::tag(5000 + x.idx as i64);
                 Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
                 if let Some(ws) = tick_takes.remove(&x.idx) {
                     Self::tick_take(&mut self.mz, &mut self.ab, x, &ws);
@@ -1767,7 +1749,6 @@ impl Scene {
             {
                 let pad = crate::play::Pad { down: [false; 16], raw: [0x80; 4], pressure: 0.0 };
                 x.play.player.rand = sim::ai::Lcg(r.state);
-                client::particles::tag(5000 + x.idx as i64);
                 x.play.split_pre = true;
                 x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
                 x.play.split_pre = false;
@@ -1775,8 +1756,7 @@ impl Scene {
                 let mut g = sim::ai::Lcg(r.state);
                 let mut k = 0u64;
                 while g.0 != x.play.player.rand.0 && k < 4096 {
-                    let v = g.rand();
-                    client::particles::trace("fpre", v);
+                    g.rand();
                     k += 1;
                 }
                 r.state = x.play.player.rand.0;
@@ -2265,17 +2245,7 @@ impl Scene {
                 };
                 let mut d = sim::goal::LiveDraws { rand: &mut rd, used: 0 };
                 let mut settle = |v: &mut sim::body::Vu0, dir: [f32; 3], rate: f32| body_look.seal_set_look_dir(v, &lim, chl, dir, rate);
-                // N48 TEMP: ScanTick's inputs and answer for one SEAL (N48_SC=<name>) -- the record's `sc` / `G` lines
-                let sc_trace = std::env::var("N48_SC").is_ok_and(|n| n == x.name);
-                if sc_trace {
-                    let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
-                    eprintln!("[n48sc] {} {}: q {} hd {} look {:?}", x.name, sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed), h(&inp.quat.0), h(&inp.head), l);
-                }
                 let o = sim::scan::scan_tick_with(l, &inp, &sk, vu0, &mut d, sim::scan::Neg::default(), &mut settle)?;
-                if sc_trace {
-                    let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
-                    eprintln!("[n48sc] {}: goal_dir {:?} look_dir {:?}", x.name, o.goal_dir.map(|d| h(&d)), o.look_dir.map(|(d, r)| (h(&d), r)));
-                }
                 f.look_counts.draws += n;
                 Ok(o)
             })();
@@ -2485,8 +2455,7 @@ pub(crate) fn shared_rand_out(mz: &mut Option<client::mzanim::Mission>, p: &crat
         let mut g = sim::ai::Lcg(m.ps.rand.state);
         let mut n = 0u64;
         while g.0 != p.player.rand.0 && n < 4096 {
-            let v = g.rand();
-            client::particles::trace("follower", v);
+            g.rand();
             n += 1;
         }
         m.ps.rand.state = p.player.rand.0;

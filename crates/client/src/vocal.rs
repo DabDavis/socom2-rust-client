@@ -95,15 +95,6 @@ impl Vocal {
             };
             v.types.push(s);
         }
-        // N48 TEMP: the kinds the records' first adds name
-        for (c, s) in v.types.iter().enumerate() {
-            for k in [62usize, 63, 70] {
-                if let Some(Some(i)) = s.get(k) {
-                    let x = &v.sounds.game.sounds[*i];
-                    eprintln!("[vocal] census {c} kind {k}: {} group {:?} hs {} hq {} vq {} streamed {} mode {}", String::from_utf8_lossy(x.name.as_deref().unwrap_or(b"?")), x.group.as_ref().map(|g| g.members.iter().map(|&m| (String::from_utf8_lossy(v.sounds.game.sounds[m].name.as_deref().unwrap_or(b"?")).into_owned(), v.sounds.game.sounds[m].hs)).collect::<Vec<_>>()), x.hs, x.hq, x.vq, x.streamed, x.mode);
-                }
-            }
-        }
         v
     }
 
@@ -175,8 +166,6 @@ impl Vocal {
                 return;
             }
             let snd = s[kind].unwrap();
-            // N48 TEMP: each queued call
-            eprintln!("[vocal] add census {} kind {kind} pos {:?}", a.census, a.pos);
             self.sounds.game.vocal_add(snd, a.census as u32 + 2, a.pos, 3.0, 1.0);
         }
         let g = &mut self.sounds.game;
@@ -191,14 +180,7 @@ impl Vocal {
             inside: false,
             elevation: (127.0, -127.0),
         };
-        let before = (g.vocal.inst, g.vocal.sound, g.vocal.queue.len(), g.headset.queue.len(), g.headset.sound, g.headset.state);
         g.post_tick_world(dt, &w, &mut |_| {});
-        // N48 TEMP: the queue's and the headset's changes
-        let after = (g.vocal.inst, g.vocal.sound, g.vocal.queue.len(), g.headset.queue.len(), g.headset.sound, g.headset.state);
-        if before != after {
-            let nm = |x: Option<usize>| x.map(|i| String::from_utf8_lossy(g.sounds[i].name.as_deref().unwrap_or(b"?")).into_owned());
-            eprintln!("[vocal] tick: inst {:?} sound {:?} queue {} | headset queue {} sound {:?} state {} -> inst {:?} sound {:?} queue {} | headset queue {} sound {:?} state {}", before.0, nm(before.1), before.2, before.3, nm(before.4), before.5, after.0, nm(after.1), after.2, after.3, nm(after.4), after.5);
-        }
         g.lcg = None;
         for v in std::mem::take(&mut g.picks) {
             let d = draw();

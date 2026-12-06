@@ -2819,18 +2819,11 @@ impl Host for MHost<'_> {
                     s
                 }
             };
-            if crate::particles::trace_on() {
-                eprintln!("[ptc] {} anim {a} {:?} src {s} name {name} node {node} flags {flags:#x} len {}", crate::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), z.anims[a].name_index, rec.len());
-            }
             let args = |t: u8| z.arg_pnt(a, t);
             let tex = |i: usize| z.name(a, i).map(<[u8]>::to_vec);
             let model = |i: usize| z.name(a, i).map(<[u8]>::to_vec);
             if let Err(e) = self.ps.command(s, &rec, &args, if flags & 0x10 != 0 { node_id } else { None }, node_world, &tex, &model) {
                 z.refused.get_or_insert(e);
-            }
-            if crate::particles::trace_on() {
-                let x = &self.ps.sources[s];
-                eprintln!("[ptc2] {} src {s} period {} inv {} np {} dist {} ntex {} rec {:08x?}", crate::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), x.f(crate::particles::off::PERIOD), x.f(crate::particles::off::INV_PERIOD), x.i(crate::particles::off::NUM_PERIODS), x.f(crate::particles::off::DISTANCE), x.textures.len(), rec.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap_or([0;4]))).collect::<Vec<_>>());
             }
             // lane pworld7: m_dyntexlist holds handles -- a name no library has (GetTexHandle null: M51's "NA") is not
             // listed (the records' `[ms] P` lack it)

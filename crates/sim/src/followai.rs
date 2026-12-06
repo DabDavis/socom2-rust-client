@@ -458,9 +458,6 @@ pub fn line_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f3
         live: None,
     };
     let r = crate::ai::seal_line_walk(&t, to, 7.5).map_err(|e| format!("the hide creep's line walk: {e}"));
-    if std::env::var_os("AI7_LW").is_some() {
-        eprintln!("[ai7lw] pos {:?} here {here:?} to {to:?} veh asked {} -> {:?}", body.pos, if vehicles == Some(0) { 256 - noveh.borrow().len() } else { 0 }, r);
-    }
     Ok(r?.is_none())
 }
 

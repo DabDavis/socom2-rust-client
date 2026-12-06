@@ -716,7 +716,6 @@ pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<O
     let mut met: Option<Loc> = None;
     let mut blocked: Option<Loc> = None;
     let mut refused: Option<&'static str> = None;
-    let mut soil3 = 0;
     map.walk_line(from, Ok(to), 0.2, t.maps.action_offset, &mut |s| {
         if s.loc == s.start {
             // back.y unknown: dir.y is the centres' height apart -- kept apart below
@@ -743,7 +742,6 @@ pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<O
             return false;
         }
         if soil == 3 && t.ai_present {
-            soil3 += 1;
             // MetVehicle: the record's answer (its point is MAP_LINEWALK_STRUCT::m_pos, which
             // CAiMap::WalkLine never writes)
             match t.vehicles.and_then(|q| q.borrow_mut().pop_front()) {
@@ -771,9 +769,6 @@ pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<O
         blocked = Some(s.loc);
         false
     });
-    if std::env::var_os("AI7_LW").is_some() {
-        eprintln!("[ai7lw] pos {:?} from {from:?} to {to:?} reach {reach} soil3 {soil3} met {met:?} blocked {blocked:?} refused {refused:?}", t.leg.pos);
-    }
     if let Some(r) = refused {
         return Err(r);
     }
@@ -869,9 +864,6 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
                 set = Some(x);
             }
             continue;
-        }
-        if std::env::var_os("AI7_LW").is_some() {
-            eprintln!("[ai7pf] here {:?} len {} tail {:x?} orig {:x?} popped {popped}", t.here, len, tail, t.tail);
         }
         let walk = seal_line_walk(t, cur_loc, 30.0)?;
         if let Some(live) = t.live {

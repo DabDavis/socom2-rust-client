@@ -1818,9 +1818,6 @@ impl Ctl {
     /// of something -- when the host computes it.
     pub fn set_ai_mode(&mut self, c: &Consts, mut mode: u8, top: Option<bool>) {
         let old = self.mode;
-        if std::env::var_os("N48_MODE").is_some() {
-            eprintln!("[n48mode] frame {} SetAiMode({mode}) from {old}\n{}", N48_FRAME.load(std::sync::atomic::Ordering::Relaxed), std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("sim::") || l.contains("viewer::") || l.contains("client::")).take(8).collect::<Vec<_>>().join("\n"));
-        }
         let Some(s9) = self.state_is(9) else {
             return self.refuse(format!("SetAiMode({mode}): AiStateIs(9) -- the state stack is not computed"));
         };
@@ -2156,8 +2153,6 @@ fn ent_seal(b: &mut [u8], o: usize, h: &mut dyn Host) -> Option<usize> {
 }
 
 /// The SEAL's AI (`SealAi`): its controller has one.
-pub static N48_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 fn has_ai(h: &mut dyn Host, s: Option<usize>) -> bool {
     s.is_some_and(|s| h.ctl(s).is_some())
 }
