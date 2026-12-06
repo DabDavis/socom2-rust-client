@@ -1973,8 +1973,20 @@ impl Live {
             let d = tg.dist_sq;
             let hits = &self.hits;
             let sl = self.slots.get_mut(&k).unwrap();
-            let mut inp = |a: [f32; 3], b: [f32; 3]| inputs(j, d, a, b);
-            match sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j)) {
+            let mut inp = |a: [f32; 3], b: [f32; 3]| {
+                let r = inputs(j, d, a, b);
+                // N48 TEMP: the player's take inputs (N48_PS=1)
+                if std::env::var_os("N48_PS").is_some() {
+                    eprintln!("[n48pi] {frame} {j} tail {a:?} tip {b:?} {r:?}");
+                }
+                r
+            };
+            let vis0 = sl.vis;
+            let tk = sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j));
+            if std::env::var_os("N48_PS").is_some() {
+                eprintln!("[n48pa] {frame} {j} vis0 {vis0:e} {tk:?}");
+            }
+            match tk {
                 Ok(Some(Some(a))) => {
                     self.player.counts[2] += 1;
                     if !friendly {

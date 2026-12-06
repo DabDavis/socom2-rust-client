@@ -653,6 +653,16 @@ impl Scene {
                     let c = pc.ok_or("no cone")?;
                     let tb = body(j).ok_or("the target's body not posed (its neck)")?;
                     let (neck, _) = tb.part_w(vu0, "neck")?;
+                    // N48 TEMP: the target's node and neck as the player's ray takes them (N48_PS=1)
+                    if std::env::var_os("N48_PS").is_some() {
+                        eprintln!("[n48pn] {} {j} pos {:?} quat {:?} neck {neck:?}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64, tb.node_pos, tb.quat);
+                        let mut o = String::new();
+                        for q in tb.parts.parts.iter().flatten() {
+                            let h = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
+                            o += &format!(" p {} {} {} {} {} {} {}", q.id, q.active as u8, h(&q.pos), h(&q.rot), h(&q.saved_pos), h(&q.saved_rot), q.node_t.map_or("-".into(), |t| h(&t)));
+                        }
+                        eprintln!("[n48pp] {} {j}{o}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64);
+                    }
                     let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
                     let dozing = f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep || k.snoozing);
                     let s = sim::sense::Sense { cone: c, visrange: vr, far, ..Default::default() };
@@ -789,8 +799,24 @@ impl Scene {
                     let maps = maps.ok_or("no AI maps")?;
                     let lights = lights.ok_or("the world's light grid")?;
                     let world = world.ok_or("no world")?;
-                    let v = tb.vel_w;
+                    // (lane n48) |m_velW| as the player's PostTick finds it: every SEAL's PreTick has run -- ComputeNextPosition
+                    // dropped the y of one whose top blend neither loops nor keeps UseVelY (`sim::play`'s CNP) -- and no AI's
+                    // PrePostTick has put it back (the player's is the d pass's first). A follower's body ticks after the sensing
+                    // here, so the drop is taken from its stack as it stands (its own PreTick not run: a top it changes there is
+                    // not seen) -- cb-shoot-3's SEAL 6: 0.867 at 1492-1493, not the frame start's 1.093
+                    let now = self.followers.iter().find(|x| x.idx == t && x.refused.is_none()).map(|x| {
+                        let mut v = x.play.player.vel_w;
+                        if x.play.player.body.cnp_drops_y(&x.play.setup.ctx()) {
+                            v[1] = 0.0;
+                        }
+                        v
+                    });
+                    let v = if std::env::var_os("N48_NEG_SPEED").is_some() { tb.vel_w } else { now.unwrap_or(tb.vel_w) };
                     let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    // N48 TEMP: the follower's velocity now (after its PreTick half) against the frame start's
+                    if std::env::var_os("N48_PS").is_some() {
+                        eprintln!("[n48pv] {} {t} start {:?} now {now:?}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64, tb.vel_w);
+                    }
                     if vision.fog != 0.0 {
                         return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
                     }

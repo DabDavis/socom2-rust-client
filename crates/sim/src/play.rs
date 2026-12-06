@@ -2468,6 +2468,12 @@ impl Player {
         }
         // ComputeNextPosition
         let f50 = s.cnp_vel(cx)?;
+        // (lane n48) m_velW.y dropped with m_velM.y (seal.cpp's ComputeNextPosition: no UseVelY, a top blend that does not
+        // loop) until PrePostTick puts m_f50 back: what reads the body between -- the player's SensorTick, run before an AI's
+        // PrePostTick, takes the target's |m_velW| (cb-shoot-3: SEAL 6's 0.867, not 1.093, at 1492-1493) -- sees it 0
+        if s.cnp_drops_y(cx) && std::env::var_os("N48_NEG_CNPY").is_none() {
+            self.vel_w[1] = 0.0;
+        }
         let next_quat = crate::body::next_quat(&self.quat, vel_r, dt);
         out.next_quat = next_quat.0;
         let mut next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
@@ -3021,6 +3027,7 @@ impl Player {
                 infinite: feed.infinite,
                 eb8: g.eb8,
                 ai: inp.ai.is_some() || self.aim_on,
+                player: !s.ai.0 && !self.remote,
             };
             let mut clear = |_: &Body, _: P, _: P| -> R<bool> { Err("the throw's segment (func_005499E0) not run here") };
             s.kit_tick(cx, dt, &inp_k, &mut clear)?;

@@ -3178,6 +3178,14 @@ impl Body {
         Ok(())
     }
 
+    /// (lane n48) Whether ComputeNextPosition drops the height of `m_velM` and `m_velW` (seal.cpp: no UseVelY, a top
+    /// blend that does not loop) until PrePostTick puts `m_f50` back -- what another SEAL reads of the body between.
+    pub fn cnp_drops_y(&self, cx: &Ctx) -> bool {
+        self.stack.top().is_some_and(|t| {
+            !t.anims[0].script.is_some_and(|r| cx.common(r).is_ok_and(|c| c.tune.use_vel_y)) && t.flags & flag::LOOPED == 0
+        })
+    }
+
     /// ComputeNextPosition's part of the velocity (seal.cpp's ComputeNextPosition head): the
     /// crawl's `m_dpos` (the top blend 19: 8 over its loop time along z, back when reversed) added,
     /// the controller's fudge (none: a player's is never set here), the height dropped for a blend

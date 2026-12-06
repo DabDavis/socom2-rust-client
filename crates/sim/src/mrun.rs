@@ -1498,6 +1498,7 @@ fn frame(
             infinite: tr.and_then(|t| t.infinite).unwrap_or(false),
             eb8: a.gate.as_ref().is_some_and(|g| g.eb8),
             ai: false,
+            player: true,
         };
         let logged = s.stack.log.0.len();
         // (lane S23) func_005499E0's segment through the world (the characters left out: CWorld's

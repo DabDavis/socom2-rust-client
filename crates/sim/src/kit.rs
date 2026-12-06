@@ -311,6 +311,10 @@ pub struct FireInputs {
     /// (lane n48) KitIsAi: the body an AI's -- HandleFireWeapon's fallback past the aim test (the round along m_1440, the
     /// aim direction; `aifire::dir_src`'s DirM) where the player's shot goes nowhere
     pub ai: bool,
+    /// (lane n48) KitIsPlayer (the controller's IsPlayer()): CZKit::Recoil returns at once for any other body -- an AI's
+    /// or a remote SEAL's shot never adds RecoilPct to m_recoilParam (cb-shoot-3: SEAL 6's spray from 1473 kicked its hips
+    /// here, its neck 0.16 off the record's, and the player saw it a frame early at 1493)
+    pub player: bool,
 }
 
 thread_local! {
@@ -2016,7 +2020,7 @@ impl Body {
                 left: false,
                 index: i as i32,
             });
-            self.fire_round(i, w)?;
+            self.fire_round(i, w, inp.player)?;
             if self.kit.last_selected >= 0 {
                 return Err("the item saved before an explosive put back (m_last_selected): not written");
             }
@@ -2100,7 +2104,7 @@ impl Body {
         let t = w.id_type;
         let mut k = 0;
         while k < shots {
-            self.fire_round(index, w)?;
+            self.fire_round(index, w, inp.player)?;
             if (t != 81 || k == 0) && !inp.infinite {
                 let m = self.kit.cur_mag[index].max(0) as usize;
                 if self.kit.reloads[index][m] > 0 {
@@ -2119,7 +2123,7 @@ impl Body {
     /// automatic, the reload asked on the last round (`GetAmmoCount == 0`: SetFireDelay(ReloadDelay))
     /// or a bolt's wait (ReloadAfterShot: refused). The projectile, its sounds, the threat arrows, the
     /// fire anim and the recoil are not the kit's compared state.
-    fn fire_round(&mut self, index: usize, w: KitWeapon) -> R<()> {
+    fn fire_round(&mut self, index: usize, w: KitWeapon, player: bool) -> R<()> {
         if matches!(w.id_type, 31 | 51 | 91 | 141 | 205) && !matches!(w.id, 67 | 33 | 105 | 62 | 16) && w.id != 255 {
             self.kit.tracer_count += 1;
         }
@@ -2130,9 +2134,9 @@ impl Body {
         } else if w.reload_after_shot {
             return Err("a bolt's wait after the shot (ReloadAfterShot): not written");
         }
-        // (lane S20) Fire's last call, CZKit::Recoil(w) for the player: past the reticle's knock and
-        // dilation (the HUD's), func_0057D510(m_body, RecoilPct)
-        if let Some(r) = self.kit.recoil {
+        // (lane S20) Fire's last call, CZKit::Recoil(w) for the player (`KitIsPlayer`: any other body returns at once):
+        // past the reticle's knock and dilation (the HUD's), func_0057D510(m_body, RecoilPct)
+        if let (true, Some(r)) = (player || std::env::var_os("N48_NEG_RECOIL").is_some(), self.kit.recoil) {
             if self.kit.zoomed_gate {
                 return Err("a zoomed shot's kick (m_zoomstate: none from 4 on): not written");
             }
