@@ -57,6 +57,9 @@ pub(crate) struct Live {
     /// alertness, its CTargets or its own target. What does is applied (SetAiAware, the react test's draw, the own
     /// target's writers, SetTarget(best)) or refuses the AI's sightings ([`Live::sight_lost`]).
     pub unapplied: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>,
+    /// (lane n48) func_00605770's order anims past func_00571010's band test: (census, func_00609530(0)'s draw, the
+    /// band) -- the caller hands them to the AI's controller as `Effect::OrderAnim` (func_00571150 at the body's turn)
+    pub orders: Vec<(usize, i32, i32)>,
     /// (lane aibody4) each AI's own target (CAiTarget at the controller's 0x67C) as its writers here left it
     pub own: std::collections::BTreeMap<usize, Own>,
     /// (lane aibody4) EnemyCallout's first call for (the caller's team, the target): the squad told (Notify(0) ->
@@ -250,7 +253,35 @@ pub(crate) struct Side<'a> {
     /// (lane aibody15) the AI's stack holds AI_STATE_STUNRESPONSE (m_stateStack.m_10's bit 28: a friend's threat not
     /// summed); None: the stack not known
     pub stun: Option<bool>,
+    /// (lane n48) the AI's own body's GetStance(true) (func_00605770's order test); None: no body
+    pub own_stance: Option<Result<i32, String>>,
 }
+
+/// (lane n48) A friend on the AI's list as CSealCtrlAi::AcquireAiAware reads it (SensorPreTick's `else if (ai)`).
+pub(crate) struct Friend {
+    pub census: usize,
+    /// its CSealCtrlAi's m_aware as the pass has it (the AIs before this one already sensed); Err: not known
+    pub aware: Result<sim::aware::Aware, String>,
+    pub navy: bool,
+}
+
+/// (lane n48) What SensorPreTick's AcquireAiAware reads besides the AI's own side: the friends with an AI (the player's
+/// GetSealCtrlAi is 0: not listed), the AI maps, and the AI's view cone as this frame's UpdateViewCone left it.
+pub(crate) struct Acquire<'a> {
+    pub friends: &'a [Friend],
+    pub maps: Option<&'a sim::aimap::AiMaps>,
+    pub cone: &'a mut dyn FnMut() -> Result<sim::sense::Cone, String>,
+}
+
+/// (lane n48) AcquireAiAware's statics (OVL2 0x650318-0x650378, read from r0001's image): the share of a sure other's
+/// alertness passed on, the reach per second of the other's band, the nearest reach (squared), the line's visibility a
+/// sight needs, the eye's height; and each band's hand signal (range squared, signal, chance) at 0x650330.
+const ACQ_SHARE: f32 = 0.95;
+const ACQ_RATE: f32 = 100.0;
+const ACQ_NEAR_SQ: f32 = 40000.0;
+const ACQ_LINE: f32 = 0.5;
+const ACQ_EYE: f32 = 15.0;
+const ACQ_SIGNAL: [(f32, u32, f32); 5] = [(0.0, 0, 0.0), (0.0, 0, 0.0), (2500.0, 0, 0.25), (22500.0, 5, 0.5), (22500.0, 0, 0.0)];
 
 /// A census SEAL as the lists read it this frame.
 #[derive(Clone)]
@@ -470,6 +501,7 @@ impl Live {
         seals: &[(u32, bool)],
         dt: f32,
         perceive: &mut dyn FnMut(usize, f32) -> Result<Option<([f32; 3], [f32; 3])>, String>,
+        acq: &mut Acquire,
         side: &mut Side,
     ) -> Result<(), String> {
         if let Some(r) = self.sight_lost.get(&census) {
@@ -500,7 +532,14 @@ impl Live {
             // fade, its ray dropped, OnSetTargetVisible(false, no ray)
             for (j, d) in last {
                 let Some(&(t, alive)) = seals.get(j) else { continue };
-                if !alive || t & team != 0 {
+                if !alive {
+                    continue;
+                }
+                if t & team != 0 {
+                    // (lane n48) a friend's AI: AcquireAiAware(ai, false), in the list's order
+                    if let Some(fr) = acq.friends.iter().find(|x| x.census == j) {
+                        self.acquire_ai_aware(census, fr, acq.maps, &mut *acq.cone, side)?;
+                    }
                     continue;
                 }
                 let p = if d <= range {
@@ -746,6 +785,7 @@ impl Live {
             let play = i.body.take().ok_or("the AI's body (its kit)")?;
             let kit = &mut play.player.body.kit;
             let sp = sim::aifire::spray(i.navy, a.spray, kit.cur_item_has_ammo(), i.dt);
+            if std::env::var_os("N48_MODE").is_some() && census == 4 { eprintln!("[n48at] frame {} spray {} fired {} ammo {}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed), a.spray, sp.fired, kit.cur_item_has_ammo()); }
             self.attack.get_mut(&census).unwrap().spray = sp.timer;
             if sp.fired {
                 // (lane ai24) func_005659E0's effects: m_fire.m_spread 0, func_0060A2D0(m_67c, true) -- the own target's
@@ -1358,7 +1398,18 @@ impl Live {
             u.entry(census).or_default().insert(w.to_string());
         };
         if matches!(o.react, Some(sim::airand::React::Callout)) || drew == Some(true) {
-            note(&mut self.unapplied, "func_00605770: sound 70 and, standing, the order anim (func_00571010)");
+            // (lane n48) func_00605770(this, true, 70, 1.0): PlayAiSound(70) (not applied: Chance 1 draws nothing), then
+            // standing (GetStance(true)) func_00571010(ai, func_00609530(0), 2, stateStand) -- the pick's draw here, at
+            // the call, the band GetAiAware's before this sighting's SetAiAware
+            note(&mut self.unapplied, "func_00605770: PlayAiSound(70)");
+            let st = side.own_stance.clone().ok_or("func_00605770's GetStance(true): the AI's body not made")?;
+            if st.map_err(|e| format!("func_00605770's GetStance(true): {e}"))? == 0 {
+                let d = (side.draw)().ok_or("func_00609530(0)'s draw: the game's rand stream not carried")?;
+                let band = side.aware.band() as i32;
+                if band <= 2 {
+                    self.orders.push((census, d, band));
+                }
+            }
         }
         if o.callout.is_some() {
             // EnemyCallout(target, player or 0) (lane aibody8: applied) -- the squad's m_UnitsSeenBy bit; the first for the
@@ -1439,6 +1490,151 @@ impl Live {
         if side.clock - last > 0.0 {
             self.voice_time.insert(census, side.clock);
             self.voices.push((census, pos));
+        }
+        Ok(())
+    }
+
+    /// (lane n48) func_002A4A10(player, 2, 350) (fts_mission.cpp, OVL1 0x2A4A10: TickInFirefight's danger) over the player
+    /// at `me`'s list as the last update left it: each living enemy SEAL with an awake AI -- holding a target (valid, its
+    /// 0x200) 1.5 when that is the player, else 0.75 when it (by the list's m_distSq) or its target (by m_posW) is within
+    /// 350; holding none 0.75 within 350 and alert (max(GetAiAware's band of m_aware, m_awarePending)) GENERAL or more.
+    /// `ai(census)`: the AI's (awake, m_aware value, m_awarePending) as the last frame left them; None no AI; Err not known.
+    pub(crate) fn player_danger(&self, me: usize, ai: &dyn Fn(usize) -> Option<Result<(bool, f32, u8), String>>) -> Result<f32, String> {
+        const HUNT: f32 = 1.5;
+        const NEAR: f32 = 0.75;
+        let range = 350.0f32 * 350.0;
+        let my_id = self.seal_id(me);
+        let my_team = self.ins.get(me).ok_or("the player not in the census")?.team;
+        let my_pos = self.ins[me].pos;
+        // before the lists' first update the player's m_targets is the constructor's empty list
+        let Some(last) = self.last.as_ref() else { return Ok(0.0) };
+        let list = last.get(&my_id).ok_or("the player's target list not known")?;
+        let mut danger = 0.0f32;
+        for tg in list {
+            let Some(j) = self.census_of(tg.id).filter(|&j| j < self.ins.len()) else { continue };
+            let s = &self.ins[j];
+            if !s.alive || s.team & my_team != 0 {
+                continue;
+            }
+            let Some(a) = ai(j) else { continue };
+            let (awake, value, pending) = a.map_err(|e| format!("an enemy AI (census {j}) in the player's list: {e}"))?;
+            if !awake {
+                continue;
+            }
+            let alert = sim::aware::band(value).max(pending);
+            let t = self.own_tg(j);
+            if t.held() {
+                if t.ent == my_id {
+                    danger += HUNT;
+                } else if tg.dist_sq < range {
+                    danger += NEAR;
+                } else {
+                    let tp = self.census_of(t.ent).and_then(|c| self.ins.get(c)).ok_or("an enemy AI's held target not in the census")?.pos;
+                    let d = [tp[0] - my_pos[0], tp[1] - my_pos[1], tp[2] - my_pos[2]];
+                    if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < range {
+                        danger += NEAR;
+                    }
+                }
+            } else if tg.dist_sq < range && alert >= sim::aware::GENERAL {
+                danger += NEAR;
+            }
+        }
+        Ok(danger)
+    }
+
+    /// (lane n48) CSealCtrlAi::AcquireAiAware(other, false) (seal_ai.cpp, OVL2 0x560B20) from SensorPreTick's walk: the
+    /// friend `fr`'s alertness passed on -- none from across the Navy line; a sure other's (above GENERAL) at 0.95 of its
+    /// own; only a higher value, above SUSPICIOUS, into a lower band; only within 200 units (the regardless arm is the
+    /// event walk's, not this) and seen -- in the view cone with the eyes' line over 0.5 -- or reached by
+    /// `CanSeePoint(me, other, max(40000, (100 x other's m_5c8)^2))`. Then SetAiAware(value, 1) and by the other's band:
+    /// DIRECTION its target's place an AIE_POINT event of 3 s (SetAiEvent), SPECIFIC its target's entry on this AI's list
+    /// heard (0x100) and taken unless this AI's own is held or seen within 2.5 s. Seen within the band's reach, the
+    /// other's hand signal by its odds (one draw; a signal made is refused: DoHandSignal not run here). The doors are the
+    /// file's (ComputeLineVisibility's flag 0, CanSeePoint).
+    fn acquire_ai_aware(
+        &mut self,
+        census: usize,
+        fr: &Friend,
+        maps: Option<&sim::aimap::AiMaps>,
+        cone: &mut dyn FnMut() -> Result<sim::sense::Cone, String>,
+        side: &mut Side,
+    ) -> Result<(), String> {
+        use sim::aware::{band, GENERAL, SPECIFIC};
+        if side.navy != fr.navy {
+            return Ok(());
+        }
+        // the tests that need no word of the friend's alertness first (every test is a read: the order changes nothing
+        // but which unknown refuses): this AI already SPECIFIC takes nothing (`mb < ob`), nor one 200 units or more away
+        let mb = side.aware.band();
+        if mb >= SPECIFIC {
+            return Ok(());
+        }
+        let mp = (side.body)(census).ok_or("AcquireAiAware: the AI's m_posW (its body not posed)")?.0;
+        let op = (side.body)(fr.census).ok_or("AcquireAiAware: the friend's m_posW (its body not posed)")?.0;
+        let d = [mp[0] - op[0], mp[1] - op[1], mp[2] - op[2]];
+        let dist = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if !(dist < ACQ_NEAR_SQ) {
+            return Ok(());
+        }
+        let other = fr.aware.clone().map_err(|e| format!("AcquireAiAware: the friend (census {})'s m_aware: {e}", fr.census))?;
+        let mut oa = other.decay.value;
+        let ma = side.aware.decay.value;
+        let mut ob = band(oa);
+        if ob > GENERAL {
+            oa *= ACQ_SHARE;
+            ob = band(oa);
+        }
+        if oa <= ma || ob <= 1 || !(mb < ob) {
+            return Ok(());
+        }
+        let r = ACQ_RATE * other.m_5c8;
+        let range = (r * r).max(ACQ_NEAR_SQ);
+        let maps = maps.ok_or("AcquireAiAware: no AI maps")?;
+        let from = [mp[0], mp[1] + ACQ_EYE, mp[2]];
+        let to = [op[0], op[1] + ACQ_EYE, op[2]];
+        let mut seen = cone()?.contains(op).0;
+        if seen {
+            seen = ACQ_LINE < sim::sight::line_visibility_file_doors(maps, from, to, 0);
+        }
+        let ok = seen || {
+            let draw = &mut *side.draw;
+            let mut missing = false;
+            let r = sim::sight::can_see_point(maps, mp, op, range).decide(&mut || {
+                draw().unwrap_or_else(|| {
+                    missing = true;
+                    0
+                })
+            });
+            if missing {
+                return Err("AcquireAiAware's CanSeePoint chance: the game's rand stream not carried".into());
+            }
+            r
+        };
+        if !ok {
+            return Ok(());
+        }
+        side.aware.set_value(sim::aware::Who { asleep15: false, alive: true }, oa, 1);
+        let otg = self.own_tg(fr.census);
+        if otg.valid && ob >= sim::aware::DIRECTION {
+            let tj = self.census_of(otg.ent).filter(|&t| t < self.ins.len()).ok_or("AcquireAiAware: the friend's target not in the census")?;
+            if ob == SPECIFIC {
+                let list = self.last.as_ref().and_then(|l| l.get(&self.seal_id(census))).ok_or("AcquireAiAware: the AI's target list not known")?;
+                if let Some(vec) = list.iter().find(|t| t.id == otg.ent).map(|t| t.vec) {
+                    let flags = self.slots.get(&(census, tj)).map_or(0, |s| s.flags) | 0x100;
+                    self.slots.entry((census, tj)).or_default().flags = flags;
+                    let mine = self.own_tg(census);
+                    let take = if mine.valid { !mine.held() && sim::target::time_since_last_sighting(side.clock, mine.time_lost_sight) > 2.5 } else { true };
+                    if take && mine.ent != otg.ent {
+                        self.set_target_flags(census, tj, vec, flags, side.clock)?;
+                    }
+                }
+            } else {
+                self.ai_events.push((census, sim::aievent::AIE_POINT, 3.0, self.ins[tj].pos));
+            }
+        }
+        let (rsq, _signal, chance) = ACQ_SIGNAL[ob as usize];
+        if seen && dist < rsq && (side.chance)(chance) {
+            return Err("AcquireAiAware: the friend's hand signal (DoHandSignal) not run".into());
         }
         Ok(())
     }

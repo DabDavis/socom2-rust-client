@@ -308,6 +308,9 @@ pub struct FireInputs {
     pub may_fire: bool,
     pub infinite: bool,
     pub eb8: bool,
+    /// (lane n48) KitIsAi: the body an AI's -- HandleFireWeapon's fallback past the aim test (the round along m_1440, the
+    /// aim direction; `aifire::dir_src`'s DirM) where the player's shot goes nowhere
+    pub ai: bool,
 }
 
 thread_local! {
@@ -2085,8 +2088,9 @@ impl Body {
             return Err("the fire point from the model (GetFirepointPos, no m_curr_firept): not written");
         }
         let aim = inp.aim_dot.ok_or("the aim against its goal (func_005DEE90): not in the record")?;
-        if !(inp.aim_valid && (aim > 0.9 || self.stack.state == 2)) {
-            // the player shoots along nothing: no round fired
+        if !(inp.aim_valid && (aim > 0.9 || self.stack.state == 2)) && !inp.ai {
+            // the player shoots along nothing: no round fired (an AI's goes along m_1440: cb-shoot-3 1473, SEAL 6's
+            // spray with its aim point not valid)
             return Ok(());
         }
         if !inp.may_fire {

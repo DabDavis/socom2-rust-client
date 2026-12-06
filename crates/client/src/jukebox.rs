@@ -446,6 +446,22 @@ impl Jukebox {
         all.into_iter().map(|x| x.1).collect()
     }
 
+    /// (lane n48) `SetIntensity(level)` (zsnd_jukebox.cpp): under 1 calm, up to 1 under 3, up to 2 from 3 under 5, 3 from 5;
+    /// the change noted (`m_modeChanged`).
+    pub fn set_intensity(&mut self, level: f32) {
+        let old = self.mode;
+        if level < 1.0 {
+            self.mode = 0;
+        } else if level < 3.0 && self.mode < 1 {
+            self.mode = 1;
+        } else if level >= 3.0 && level < 5.0 && self.mode < 2 {
+            self.mode = 2;
+        } else if level >= 5.0 {
+            self.mode = 3;
+        }
+        self.changed = self.mode != old;
+    }
+
     /// `Tick(dT)`: the draws it made.
     pub fn tick(&mut self, dt: f32, draw: Draw) -> Result<u32, String> {
         let mut draws = 0;

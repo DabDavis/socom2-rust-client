@@ -400,6 +400,9 @@ impl LensFx {
     }
 }
 
+/// (lane n48) TickInFirefight's hold (OVL1 data_003DE618, read from r0001's image)
+const MUSIC_HOLD: f32 = 10.0;
+
 /// The walk's state with no record.
 #[derive(Clone, Debug, Default)]
 pub struct Free {
@@ -414,6 +417,12 @@ pub struct Free {
     pub round_restart: bool,
     /// (lane n40) the jukebox's Stop (false) and Start (true) since its last tick, in order (`jukebox_free_tick`)
     pub jb_round: Vec<bool>,
+    /// (lane n48) CMission::TickInFirefight's danger this frame (func_002A4A10(player, 2, 350): the AIs as the last frame
+    /// left them -- CMission::Tick runs ahead of the AIs'), given by the caller; None: not given (the intensity kept);
+    /// Err: not computable (said, the intensity kept)
+    pub firefight: Option<Result<f32, String>>,
+    /// (lane n48) CMission::m_music_hold: the raised intensity's hold, run down by TickInFirefight
+    pub music_hold: f32,
     /// refusals by kind (the anim holds there)
     pub refused: BTreeMap<String, usize>,
     /// the game's activations queued for the next walk: the anim and its arguments
@@ -1139,6 +1148,7 @@ impl sim::pursue::Host for PursueHost<'_> {
     fn spray(&mut self, t: f32) -> Result<(), String> {
         // SetSprayTimer: nothing in mode 2, with nothing in hand, or an item that cannot fire fully automatic; else the
         // body's and the attack words' part (the viewer's)
+        if std::env::var_os("N48_MODE").is_some() { eprintln!("[n48spray] frame {} t {t} mode", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed)); eprintln!("[n48spray] mode {} full_auto {:?}", self.k.mode, self.v.full_auto); }
         if self.k.mode == 2 || self.v.full_auto != Some(true) {
             return Ok(());
         }
@@ -2772,6 +2782,9 @@ impl Free {
             Ok(calls.into_iter().map(|(id, on)| (id as usize, on)).collect())
         })();
         self.snooze_passes[0] += 1;
+        if crate::particles::trace_on() {
+            eprintln!("[ai7sn] {} pass {:?}", crate::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), r);
+        }
         match r {
             Ok(calls) => {
                 self.snooze_passes[1] += 1;
@@ -3756,6 +3769,7 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
             false
         }
         Effect::StopThrottles => {
+            if std::env::var_os("N48_MODE").is_some() { eprintln!("[n48stop] {i} follower {}", follow.followers.contains_key(&i)); }
             follow.outs.remove(&i);
             if let Some(f) = follow.followers.get_mut(&i) {
                 f.thr = [0.0; 4];
@@ -4307,6 +4321,21 @@ impl MHost<'_> {
                 snd.ai_sound_end((a, pc), step == 2);
             }
         }
+        // (lane n48) a task's SetAiMode(2) or (6) (CTHold::Begin, RestoreAiMode): ZeroThrottles at once -- the
+        // controller's goals and throttles zero, the frame's out dropped (cb-shoot-3 1470: SEAL 7's ai::HOLD; the record's
+        // 1471 PreTick ramps its turn from 0)
+        for (i, k) in f.ctls.iter_mut().enumerate() {
+            let Some(k) = k.as_mut() else { continue };
+            let n = k.effects.len();
+            k.effects.retain(|e| !matches!(e, sim::aitask::Effect::StopThrottles));
+            if k.effects.len() != n {
+                f.follow.outs.remove(&i);
+                if let Some(fo) = f.follow.followers.get_mut(&i) {
+                    fo.thr = [0.0; 4];
+                    fo.thg = [0.0; 3];
+                }
+            }
+        }
         apply_routes(&mut f.ctls, &mut f.follow, &f.seals, self.aimaps.as_deref());
         apply_deploys(&mut f.ctls, &mut f.follow, &f.seals, self.aimaps.as_deref());
         // lane ai7: the states' sequence calls (a sleeping script's pause) made before the walk goes on
@@ -4833,6 +4862,28 @@ impl crate::mzanim::Mission {
             } else {
                 j.stop();
             }
+        }
+        // (lane n48) CMission::TickInFirefight (CMission::Tick, after the spawners: ahead of the walk's cues and this tick):
+        // a danger over 1 raises the intensity once the hold has run out and holds it data_003DE618 (10 s); with none the
+        // hold runs down and the intensity drops to 0
+        match f.firefight.take() {
+            Some(Ok(intensity)) => {
+                if intensity > 1.0 {
+                    if f.music_hold <= 0.0 {
+                        j.set_intensity(intensity);
+                        f.music_hold = MUSIC_HOLD;
+                    }
+                    f.music_hold -= dt;
+                } else if f.music_hold != 0.0 {
+                    f.music_hold -= dt;
+                    if f.music_hold <= 0.0 {
+                        f.music_hold = 0.0;
+                        j.set_intensity(0.0);
+                    }
+                }
+            }
+            Some(Err(e)) => *f.refused.entry(format!("the music's intensity (TickInFirefight): {e}")).or_default() += 1,
+            None => {}
         }
         let rand = &mut self.ps.rand;
         let mut draws = 0u32;

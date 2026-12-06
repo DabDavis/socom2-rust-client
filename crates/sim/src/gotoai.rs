@@ -519,6 +519,9 @@ pub fn mode1(
         return Err("FollowRouteBack's ClearLook(AIL_DEPLOY) on a deploying look: SetDefaultLookParams' draws not carried here".into());
     }
     let mode = if alert_r { 4 } else { 1 };
+    if std::env::var_os("AI6_GL").is_some() {
+        eprintln!("[ai6gl] {} m3fc {} target {target} top {} alert {alert_r} dt {dt}", al.me, *m_3fc, i.top);
+    }
     if !alert_r {
         if !target && i.top != crate::stack::ACTION {
             *m_3fc -= dt;

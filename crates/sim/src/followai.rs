@@ -275,6 +275,18 @@ impl followtick::PathOps for Ops<'_, '_> {
                 self.path.type_bias = 1.0;
             }
             self.path.search_limit = 0;
+            // (lane n48) SetRoute's last call, func_0056C080(this, &m_path, &start): the plan just registered is still
+            // planning (or the route was dropped), so its first arm -- m_60c 0, the leg's cell (neither read here) and
+            // ClearLook(AIL_DEPLOY), which drops a look of mode 9 (the glance's) with SetDefaultLookParams' draws on the
+            // game's stream. cb-shoot-3's SEAL 5 at 1132: the follow back after its avoidance (step 0 -> 2), the
+            // glance's look of 1127 cleared there with two draws (the record's `l O 0 1` inside `l X 9`, before `F`).
+            // A look not carried is the creation's mode 0: nothing to drop, as before
+            if let Some((l, k)) = self.ctl_look.as_mut()
+                && l.mode == 9
+            {
+                let mut d = crate::goal::LiveDraws { rand: &mut *self.rand, used: 0 };
+                crate::goal::look_call(l, k, 9, &crate::goal::LookOp::Clear, &mut d).map_err(|_| "SetRoute's func_0056C080: ClearLook(AIL_DEPLOY) refused")?;
+            }
         }
         Ok(ok)
     }
@@ -445,7 +457,11 @@ pub fn line_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f3
         neg_last_refused: false,
         live: None,
     };
-    Ok(crate::ai::seal_line_walk(&t, to, 7.5).map_err(|e| format!("the hide creep's line walk: {e}"))?.is_none())
+    let r = crate::ai::seal_line_walk(&t, to, 7.5).map_err(|e| format!("the hide creep's line walk: {e}"));
+    if std::env::var_os("AI7_LW").is_some() {
+        eprintln!("[ai7lw] pos {:?} here {here:?} to {to:?} veh asked {} -> {:?}", body.pos, if vehicles == Some(0) { 256 - noveh.borrow().len() } else { 0 }, r);
+    }
+    Ok(r?.is_none())
 }
 
 /// Lane ai11: ShouldAvoid(a, b, data_00651028) (ai/seal_airesponse.cpp) for a follower `a` meeting `b`: the

@@ -2989,6 +2989,7 @@ impl Player {
                 may_fire: feed.tick_may_fire.unwrap_or(self.m258),
                 infinite: feed.infinite,
                 eb8: g.eb8,
+                ai: inp.ai.is_some() || self.aim_on,
             };
             let mut clear = |_: &Body, _: P, _: P| -> R<bool> { Err("the throw's segment (func_005499E0) not run here") };
             s.kit_tick(cx, dt, &inp_k, &mut clear)?;

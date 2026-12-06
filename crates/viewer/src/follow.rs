@@ -337,13 +337,15 @@ impl Scene {
             let (bodies, vu0) = (&bodies, &mut self.collide.vu0);
             // (lane aibody2) _GetTargetPerception's cone test: the AI's view cone (UpdateViewCone: its head, its look, the
             // node's back) against the target's neck, or the target's speed ahead, or -- a Navy SEAL -- near behind
-            let mut cone_test = |i: usize, view: &sim::sense::View, team: u32, j: usize, dsq: f32, far: f32| -> Result<Option<([f32; 3], [f32; 3])>, String> {
+            // (lane n48) `j` None: the AI's cone alone (AcquireAiAware's AwareConeContains)
+            let mut cone_test = |i: usize, view: &sim::sense::View, team: u32, j: Option<usize>, dsq: f32, far: f32| -> Result<(sim::sense::Cone, Option<([f32; 3], [f32; 3])>), String> {
                 let vu0 = vu0.as_mut().ok_or("the VU0 microcode")?;
                 let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                 let me = body(i).ok_or("the AI's body not posed (its head)")?;
                 let look = me.look.ok_or("the AI's look turning (m_look: ScanTick's, not live)")?;
                 let (head, m) = me.part_w(vu0, "head")?;
                 let cone = sim::sense::view_cone_ai(head, sim::throw::rotate(&m, look), &m, view.visrange, view.fovtan);
+                let Some(j) = j else { return Ok((cone, None)) };
                 let tb = body(j).ok_or("the target's body not posed (its neck)")?;
                 let (neck, _) = tb.part_w(vu0, "neck")?;
                 let s = sim::sense::Sense { cone, visrange: view.visrange, team, navy: team & 2 != 0, far: Some(far), ..Default::default() };
@@ -355,7 +357,7 @@ impl Scene {
                     let (inside, dot) = cone.contains(neck);
                     eprintln!("[ab] cone {i}->{j}: d {:.0} in {inside} dot {dot:.0} h {:.0} head {head:?} dir {:?} neck {neck:?} -> {r}", dsq.sqrt(), cone.height, cone.dir);
                 }
-                Ok(r.then_some((head, neck)))
+                Ok((cone, r.then_some((head, neck))))
             };
             let dt = self.sn4_dt;
             // (theMission's clock as the frame's start had it: the pass ran ahead of CMission::Tick's += dT before lane ai3)
@@ -485,6 +487,7 @@ impl Scene {
             // (PreTick's own branch), an awake one's SensorPreTick (AttackTick, the callout, EventTick, the sightings)
             // (lane ai3) one AI's at a time (`SensePart::Ai`): the walk's ai_tick runs each AI's whole PreTick in turn
             for j in (0..f.seals.len()).filter(|&j| part == SensePart::Ai(j)) {
+                client::particles::tag(1000 + j as i64);
                 if !awake.contains(&j) {
                     // (lane aibody25) PreTick's suspended arm returns before EventTick
                     if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
@@ -581,13 +584,35 @@ impl Scene {
                 let k = f.ctls[j].as_ref().unwrap();
                 let team = client::mzfree::loaded_team(s);
                 let navy = team & 2 != 0;
+                // (lane n48) AcquireAiAware's friends: every other AI SEAL (the player's GetSealCtrlAi is 0), its
+                // m_aware as the pass has it (an awake AI's copy, else its controller's)
+                let friends: Vec<crate::tlist::Friend> = (0..f.seals.len())
+                    .filter(|&o| o != j && !f.seals[o].player)
+                    .filter_map(|o| {
+                        let c = f.ctls.get(o)?.as_ref()?;
+                        let aware = match (&c.refused, aws.get(&o)) {
+                            (_, Some(a)) => Ok(*a),
+                            (Some(r), None) => Err(format!("its controller refused ({r})")),
+                            (None, None) => Ok(c.aware),
+                        };
+                        Some(crate::tlist::Friend { census: o, aware, navy: client::mzfree::loaded_team(&f.seals[o]) & 2 != 0 })
+                    })
+                    .collect();
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)) };
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
+                    .followers
+                    .iter()
+                    .find(|x| x.idx == j && x.refused.is_none())
+                    .map(|x| x.play.player.body.get_stance(&x.play.setup.ctx(), true).map_err(|e| e.to_string())) };
                 let r = match far {
                     Some(far) => {
                         let view = k.view;
-                        live.ai_sight(j, k.view.as_ref(), team, far, &seals, dt, &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far), &mut side)
+                        let ct = std::cell::RefCell::new(&mut cone_test);
+                        let view = view.as_ref();
+                        let mut acone = || -> Result<sim::sense::Cone, String> { Ok((ct.borrow_mut())(j, view.ok_or("no view")?, team, None, 0.0, far)?.0) };
+                        let mut acq = crate::tlist::Acquire { friends: &friends, maps: aimaps, cone: &mut acone };
+                        live.ai_sight(j, view, team, far, &seals, dt, &mut |t, d| Ok((ct.borrow_mut())(j, view.ok_or("no view")?, team, Some(t), d, far)?.1), &mut acq, &mut side)
                     }
                     None => Err("the world camera's m_mid_plane".into()),
                 };
@@ -732,7 +757,11 @@ impl Scene {
                 let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)) };
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
+                    .followers
+                    .iter()
+                    .find(|x| x.idx == j && x.refused.is_none())
+                    .map(|x| x.play.player.body.get_stance(&x.play.setup.ctx(), true).map_err(|e| e.to_string())) };
                 let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
                 if let Err(e) = r {
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
@@ -1225,6 +1254,8 @@ impl Scene {
                         eprintln!("[ai21] frame {}: {} fires item {} from {:?} dir {:?}", live.frames, x.name, w.id, from, dir);
                         cb.queue_round(id, x.idx, w.id, w.id_type, from, dir, vel);
                     }
+                    // (lane n48) Fire's fire anim after the projectile
+                    cb.ai_fire_anim(x.idx, w.id, &x.play.player, n as u32, mz);
                 }
                 Err(e) => eprintln!("[ai21] {}: its pull not turned into a round: {e}", x.name),
             }
@@ -1353,6 +1384,7 @@ impl Scene {
             // quat; run after every body's tick, SEALs 7/9/23's scans saw the turn a frame early: their draws at 38, 41, ..)
             if slots.is_some() {
                 // (lane ai5) a body not met at an AI's turn: its PreTick half on the stream as the walk left it
+                client::particles::tag(5000 + x.idx as i64);
                 shared_rand_in(&self.mz, &mut x.play);
                 x.play.split_pre = true;
                 x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
@@ -1362,6 +1394,7 @@ impl Scene {
                 continue;
             }
             Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
+            client::particles::tag(5000 + x.idx as i64);
             if let Some(ws) = tick_takes.remove(&x.idx) {
                 Self::tick_take(&mut self.mz, &mut self.ab, x, &ws);
                 if x.refused.is_some() {
@@ -1377,6 +1410,7 @@ impl Scene {
             // (lane ai5) every PreTick half run (at its AI's turn or above): each Tick half in the followers' order
             for &n in &pre_parked {
                 let x = &mut fl[n];
+                client::particles::tag(5000 + x.idx as i64);
                 Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
                 if let Some(ws) = tick_takes.remove(&x.idx) {
                     Self::tick_take(&mut self.mz, &mut self.ab, x, &ws);
@@ -1464,6 +1498,26 @@ impl Scene {
             shared_rand_in(&self.mz, &mut x.play);
             x.play.resume(w, &self.engine.assets, None, &mut hook);
             shared_rand_out(&mut self.mz, &x.play);
+            // (lane n48) the sightings' func_00605770 order anims (OnSetTargetVisible from the rays' answers): pushed after
+            // the body's Tick -- cb-shoot-3's SEAL 6 at 1443 has anim 353 at weight 0 and the old walk's velocity there
+            let late: Vec<(usize, i32, i32)> = self.tlive.as_mut().map_or(vec![], |l| {
+                let (mine, rest) = std::mem::take(&mut l.orders).into_iter().partition(|o| o.0 == x.idx);
+                l.orders = rest;
+                mine
+            });
+            if !late.is_empty() && x.play.refused.is_none() {
+                let bf = BodyFx { orders: late.iter().map(|&(_, d, band)| (Some(d), 0u8, 2u32, band, 0)).collect(), ..Default::default() };
+                let mut mz = self.mz.take();
+                if let Some((f, r)) = mz.as_mut().and_then(|m| m.free.as_mut().map(|f| (f, &mut m.ps.rand))) {
+                    Self::body_fx(&mut body_cx!(self), x, bf, false, hk.as_ref(), clock, false, None, f, &mut || r.next());
+                    // N48 TEMP control: the vocal queue's CSndGroup::PickSound draw stood in
+                    if std::env::var("N48_PICK").is_ok() {
+                        let v = r.next();
+                        eprintln!("[n48pick] {} {v}", x.name);
+                    }
+                }
+                self.mz = mz;
+            }
             if let (Some(cb), Some(h)) = (self.combat.as_mut(), x.play.player.body.fall_health) {
                 cb.set_victim_health(x.idx, h);
             }
@@ -1685,6 +1739,7 @@ impl Scene {
             {
                 let pad = crate::play::Pad { down: [false; 16], raw: [0x80; 4], pressure: 0.0 };
                 x.play.player.rand = sim::ai::Lcg(r.state);
+                client::particles::tag(5000 + x.idx as i64);
                 x.play.split_pre = true;
                 x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
                 x.play.split_pre = false;
@@ -1692,7 +1747,8 @@ impl Scene {
                 let mut g = sim::ai::Lcg(r.state);
                 let mut k = 0u64;
                 while g.0 != x.play.player.rand.0 && k < 4096 {
-                    g.rand();
+                    let v = g.rand();
+                    client::particles::trace("fpre", v);
                     k += 1;
                 }
                 r.state = x.play.player.rand.0;
@@ -2391,7 +2447,8 @@ pub(crate) fn shared_rand_out(mz: &mut Option<client::mzanim::Mission>, p: &crat
         let mut g = sim::ai::Lcg(m.ps.rand.state);
         let mut n = 0u64;
         while g.0 != p.player.rand.0 && n < 4096 {
-            g.rand();
+            let v = g.rand();
+            client::particles::trace("follower", v);
             n += 1;
         }
         m.ps.rand.state = p.player.rand.0;

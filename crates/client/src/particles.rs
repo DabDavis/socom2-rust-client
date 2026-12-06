@@ -102,11 +102,33 @@ pub struct Rand {
     pub draws: u64,
 }
 
+/// AI3_TRACE (lane ai3's diagnostic, deleted at merge): every draw of the stream with its call site
+pub static TRACE_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+pub static TRACE_TAG: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+pub fn tag(t: i64) {
+    TRACE_TAG.store(t, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AI3_TRACE").is_some())
+}
+pub fn trace(what: &str, v: i32) {
+    if trace_on() {
+        eprintln!("[or] {} {what}#{} {v}", TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), TRACE_TAG.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
 impl Rand {
+    #[track_caller]
     pub fn next(&mut self) -> i32 {
         self.state = self.state.wrapping_mul(crate::tick::LCG_A).wrapping_add(1);
         self.draws += 1;
-        ((self.state >> 32) & 0x7FFF_FFFF) as i32
+        let v = ((self.state >> 32) & 0x7FFF_FFFF) as i32;
+        if trace_on() {
+            let l = std::panic::Location::caller();
+            trace(&format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()), v);
+        }
+        v
     }
 }
 
@@ -1121,6 +1143,10 @@ impl System {
     /// `Source::Tick(dT)`, the node's world matrix given (`BuildMTW` of a unit matrix: `None` for
     /// a source with no node). The source's pos/vel words not known are refused.
     pub fn source_tick(&mut self, s: usize, dt: f32, mtw: Option<[f32; 16]>) -> Result<(), String> {
+        if trace_on() {
+            let x = &self.sources[s];
+            eprintln!("[pts] {} s {s} act {} off {} node {:?} props {} np {}", TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), x.byte(off::ACTIVE), x.byte(off::SHUTTING_OFF), x.node, x.props, x.f(off::NUM_PERIODS));
+        }
         if self.sources[s].byte(off::ACTIVE) == 0 {
             return Ok(());
         }
@@ -1222,6 +1248,11 @@ impl System {
                 if !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < limit) {
                     out = true;
                 }
+            }
+            if trace_on() {
+                let r = self.ref_pos;
+                let d = [old[0] - r[0], old[1] - r[1], old[2] - r[2]];
+                eprintln!("[pts2] {} s {s} old {old:?} n {n} out {out} range {range} lim {} d2 {} ref {r:?} dint {} np {num_periods} phase {phase}", TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed), self.distance_factor * range, d[0] * d[0] + d[1] * d[1] + d[2] * d[2], self.sources[s].byte(off::DIST_INTERVAL));
             }
             let src = &mut self.sources[s];
             if out {

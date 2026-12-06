@@ -607,6 +607,26 @@ impl Combat {
         self.shake.tick(dt, &mut || mz.draw());
     }
 
+    /// (lane n48) An AI's shot's fire anim (CZKit::Fire after the projectile, the kit being the same class for an AI): on
+    /// its GetFirepointNode(0) -- the gear node's world matrix, the body's turn on the part's at the part's place --, the
+    /// point argument the firepoint's local translation, the carrier velocity the body's; once per pull, as the
+    /// player's. Unzoomed (an AI's m_200 is 0). cb-shoot-3 1473: SEAL 6's spray; its fire anim's three draws in 1474's
+    /// walk (the record's `824ac9f`, ahead of CWind::Tick's)
+    pub fn ai_fire_anim(&self, seal: usize, item: u8, p: &sim::play::Player, n: u32, mz: &mut client::mzanim::Mission) {
+        let Some(we) = self.equip.as_ref().and_then(|e| e.get(item)) else { return };
+        let aim = &p.aim;
+        let m = p.node_matrix();
+        let q = p.quat.mul(&sim::body::Quat(aim.fire_rot)).normalize().0;
+        let mut fm = gamez::chars::IDENTITY;
+        gamez::chars::quat_to_matrix(&q, &mut fm);
+        fm[12] = aim.fire_node[0] + m[12];
+        fm[13] = aim.fire_node[1] + m[13];
+        fm[14] = aim.fire_node[2] + m[14];
+        for _ in 0..n {
+            mz.fire_anim(seal, &we.fire_anim, false, fm, Some(aim.fire_local), p.vel_w);
+        }
+    }
+
     /// (lane n37) A LAN round's remote SEAL's shot (`lan::seal::Shot`: CRemoteCtrl::PreTick's FireCur, before the walk):
     /// CZKit::Fire's projectile from the shot's place along its aim with the body's m_velW -- the remote its owner (its
     /// own body not hit), no damage where it lands (`Queued::net`) -- Fire's noise, and the fire anim on the remote's

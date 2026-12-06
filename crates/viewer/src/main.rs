@@ -1128,6 +1128,7 @@ impl Scene {
         // (lane ai7) "ai_pre_tick" (0.9): the snoozer's pass before entity_pre_tick -- the bodies' PreTicks read its doze
         self.snooze_in_now();
         if let Some(m) = self.mz.as_mut() {
+            client::particles::tag(6000);
             m.snooze_pre(dt);
         }
         // lane ai9: the followers' bodies as their AI reads them this frame (made before the frame's PreTickAll: below)
@@ -1150,6 +1151,26 @@ impl Scene {
                 g.menu = p.player.gate.menustate;
                 g.owner_alive = p.player.body.alive;
             }
+        }
+        // (lane n48) CMission::TickInFirefight's danger (CMission::Tick, ahead of the AIs': the lists, alertness and targets
+        // as the last frame left them), handed to the jukebox's tick
+        if let (Some(m), Some(live)) = (self.mz.as_mut(), self.tlive.as_ref())
+            && let Some(f) = m.free.as_mut()
+            && live.seeded
+        {
+            let me = f.seals.iter().position(|s| s.player);
+            let ctls = &f.ctls;
+            let ai = |j: usize| -> Option<Result<(bool, f32, u8), String>> {
+                let k = ctls.get(j)?.as_ref()?;
+                Some(match &k.refused {
+                    Some(r) => Err(format!("its controller refused ({r})")),
+                    None => Ok((!(k.asleep || k.snoozing), k.aware.decay.value, k.aware.pending)),
+                })
+            };
+            f.firefight = Some(match me {
+                Some(me) => live.player_danger(me, &ai),
+                None => Ok(0.0),
+            });
         }
         self.world_tick(dt, last);
         if let Some(m) = self.mz.as_mut() {
@@ -1693,6 +1714,7 @@ impl Scene {
             && let (Some(m), Some(w)) = (self.mz.as_mut(), self.world.as_mut())
             && m.free.is_some()
         {
+            client::particles::tag(9000);
             m.particle_tick(&mut w.tree, dt);
         }
         let seen = if paused0 { None } else { self.collide_seen(&mut p.player, p.child, &p.setup.mats) };
@@ -1811,6 +1833,7 @@ impl Scene {
                 let mut v = vec![];
                 while g.0 != p.player.rand.0 && n < 4096 {
                     v.push(g.rand());
+                    client::particles::trace(&format!("player:{at}"), *v.last().unwrap());
                     n += 1;
                 }
                 if std::env::var("PP19_RAND_LOG").is_ok_and(|v| v == "1") && n > 0 {
@@ -1827,6 +1850,7 @@ impl Scene {
             t.sort();
             eprintln!("[pp19] tasks {t:?} effects {:?}", m.camera_effects());
         }
+        client::particles::tag(2000);
         rand_in(p, &self.mz);
         // (lane n36) online, theMission's clock for the PreTick's ground watch (`Player::m420`): the frame's as the walk
         // holds it -- the stamp and the watch read the same value, so where CMission::Tick's += dT falls cancels
@@ -2220,6 +2244,7 @@ impl Scene {
             && let Some(m) = self.mz.as_mut()
             && m.free.is_some()
         {
+            client::particles::tag(9100);
             m.jukebox_free_tick(dt);
         }
         // (lane n37) appCamera_tick (12.0): CAppCamera::Tick's TickCameraWiggle -- the shots' shake decayed, StopShake's
@@ -2247,6 +2272,7 @@ impl Scene {
             if paused0 && m.wind_free.is_empty() {
                 m.wind_free.push(dt);
             }
+            client::particles::tag(9200);
             m.wind_free_tick();
         }
         // (lane rand1) CCoreState::Tick after RenderWorld: `if (running && !m_hud->PauseGame())` RandomizeOverlay -- a
@@ -2261,6 +2287,9 @@ impl Scene {
             && m.free.is_some()
             && let Some(n) = m.noise_pixels
         {
+            if client::particles::trace_on() {
+                eprintln!("[or] {} overlay {n}", client::particles::TRACE_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+            }
             m.ps.rand.state = client::tick::lcg_jump(m.ps.rand.state, n);
             m.ps.rand.draws += n;
         }
@@ -4988,6 +5017,7 @@ fn main() {
                         Some([sim::machine::Draws::of(v, 0), tick])
                     };
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
+                    sim::aitask::N48_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
                     // (lane n22) PADREC_REMOTE=ID: the LAN record's remote SEAL in the player's online target list
                     // (ComputeNextPosition's CollidePlayers, func_0054F7E0): where the frame before left it -- the
                     // target list's m_distSq is UpdateTargetList's at the frame's start -- its state the record's, its
@@ -5061,6 +5091,7 @@ fn main() {
                     if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_mut()) {
                         ms.begin(k as usize, mz);
                     }
+                    client::particles::TRACE_FRAME.store(k as i64, std::sync::atomic::Ordering::Relaxed);
                     // the record's harness lift at this frame's start (the port's PLAT_SIM_LIFT, NOT the game)
                     if let Some(&h) = r.lifts.get(&k) {
                         let mut q = p.player.pos;
@@ -5133,6 +5164,12 @@ fn main() {
                         {
                             // (lane n29) destroyed: CEntity::invalidId
                             ours.push(diverge::Seal::of(rp.id(l.idx), &rp.player));
+                        }
+                        if let Some(w) = std::env::var("AI6_SEAL").ok().and_then(|v| v.parse::<u32>().ok()) {
+                            let o = ours.iter().find(|o| o.id == w);
+                            let rr = r.frames[k as usize].seals.iter().find(|o| o.id == w);
+                            let fm = |x: Option<&diverge::Seal>| x.map(|x| format!("q {:?} st {} top {:?} pos {:?} vel {:?}", x.quat.map(f32::from_bits), x.st, x.top.map(|(t, f)| (t, f32::from_bits(f))), x.pos.map(f32::from_bits), x.vel.map(f32::from_bits)));
+                            eprintln!("[ai6s] {k} ours {:?}\n[ai6s] {k} rec  {:?}", fm(o), fm(rr));
                         }
                         dv.frame(k, &r.frames[k as usize].seals, &ours);
                         let (n, last) = s.mz.as_ref().map_or((0, None), |m| {

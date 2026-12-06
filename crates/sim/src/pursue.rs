@@ -672,7 +672,9 @@ impl Live {
                     h.set_bit2(true)?;
                     stance = 0;
                     if Self::chance(h, 0.5) {
-                        let t = Self::rfloat(h, 0.25, 1.0); // (lane ai25) Rfloat(0.25, 1.25): min and MAX -- the range 1.0 (was passed as 1.25)
+                        // (lane n48) seal_ai.cpp's Rfloat is (min, RANGE) -- not zkit.h's (min, max), as lane ai25 read it:
+                        // cb-shoot-3 1472's spray, SEAL 6's 1473 m_spraytimer, is 0.25 + 1.25 r to the bit
+                        let t = Self::rfloat(h, 0.25, 1.25);
                         h.spray(t)?;
                     }
                 }
@@ -775,7 +777,7 @@ impl Live {
                         h.look(LookCall::ScanAngle(0.523_598_8))?;
                         h.look(LookCall::Modify(4, 0))?;
                     }
-                    let t = Self::rfloat(h, 1.5, 1.0);
+                    let t = Self::rfloat(h, 1.5, 2.5);
                     self.m.time = t + h.stack_timer();
                 } else if h.path_status()? != 0 {
                     self.m.active = false;
@@ -792,12 +794,12 @@ impl Live {
                 if held {
                     step = 1;
                 } else if !(h.stack_timer() < self.m.time) {
-                    let t = Self::rfloat(h, 1.0, 2.0);
+                    let t = Self::rfloat(h, 1.0, 3.0);
                     self.m.time = t + h.stack_timer();
                     let last = h.last_pos()?;
                     if h.look(LookCall::PosW(AIL_FRANTIC, last))? {
                         h.look(LookCall::ScanAngle(1.483_529_8))?;
-                        let r = Self::rfloat(h, 0.25, 0.5);
+                        let r = Self::rfloat(h, 0.25, 0.75);
                         h.look(LookCall::ScanRate(r))?;
                         h.look(LookCall::Flags(5))?;
                     }
