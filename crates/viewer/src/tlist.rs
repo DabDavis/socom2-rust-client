@@ -834,6 +834,11 @@ impl Live {
         if let Err(e) = &r {
             self.attack_refused.insert(census, e.clone());
         }
+        // N48 TEMP: AttackTick's path per frame for one AI (N48_AT=<census>)
+        if std::env::var("N48_AT").ok().and_then(|v| v.parse::<usize>().ok()) == Some(census) {
+            let t = self.attack.get(&census).map(|a| a.tr);
+            eprintln!("[n48at2] frame {} r {:?} c {:?} g {:?} tail {:?} tr {:?}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed), r, self.attack_counts, self.attack_counts_gate, self.attack_counts_tail, t);
+        }
         r
     }
 
