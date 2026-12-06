@@ -2995,7 +2995,9 @@ impl Player {
                 may_fire: feed.tick_may_fire.unwrap_or(self.m258),
                 infinite: feed.infinite,
                 eb8: g.eb8,
-                ai: inp.ai.is_some() || self.aim_on,
+                // KitIsAi: the body's own AI (a player's aim running is not an AI's -- with `aim_on` here the player
+                // fired past HandleFireWeapon's aim test: cb-shoot-3's 1504 pull, the aim 0.55 off its goal, shot Road2)
+                ai: s.ai.0 && !self.remote,
                 player: !s.ai.0 && !self.remote,
             };
             let mut clear = |_: &Body, _: P, _: P| -> R<bool> { Err("the throw's segment (func_005499E0) not run here") };
