@@ -69,6 +69,8 @@ impl Scene {
         // flag the films' lens swap reads
         m.film = Some(client::mzfree::Film { night: Some(world.night_mission), ..Default::default() });
         // lane aistate: each SEAL's m_aiParams (its vehicles.rdr entry's ai_params over its type's)
+        // (lane n48) each entry's character type's sound names (m_arrSoundNames), for the voice queue
+        let mut snd_names: std::collections::HashMap<Vec<u8>, Vec<Option<Vec<u8>>>> = Default::default();
         let rates: std::collections::HashMap<Vec<u8>, (gamez::chars::AiParams, bool)> = {
             let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
             let v = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).and_then(|z| {
@@ -80,6 +82,13 @@ impl Scene {
             }
             let c = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
                 .map(|r| gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default()));
+            if let (Some(v), Some(c)) = (v.as_ref(), c.as_ref()) {
+                for e in sim::mstart::read_vehicles(v) {
+                    if let Some(t) = c.find(&e.character) {
+                        snd_names.insert(e.name.clone(), c.types[t].sounds.clone());
+                    }
+                }
+            }
             match (v, c) {
                 (Some(v), Some(c)) => sim::mstart::read_vehicles(&v)
                     .iter()
@@ -136,7 +145,9 @@ impl Scene {
         };
         // (lane n37) the scheduler in two bands: the walk below entity_tick, the rest after the camera (`tick_late`)
         m.late_band = true;
+        let types: Vec<Option<Vec<Option<Vec<u8>>>>> = free.iter().map(|s| snd_names.get(&s.name).cloned()).collect();
         m.start_free(free, maps, rand);
+        m.vocal = Some(client::vocal::Vocal::open(&mut self.files, db, &types));
         m.noise_pixels = noise;
         // lane pworld12: CMission::LoadVehicles' CTurret::LoadTurrets and CVehicle::LoadVehicles (ai_turrets.rdr's and
         // ai_vehicles.rdr's definitions hooked up over the landmarks and the world), so RefreshTeamValves counts them

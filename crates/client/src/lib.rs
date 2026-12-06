@@ -10,6 +10,7 @@
 
 pub mod aidraws;
 pub mod camera;
+pub mod vocal;
 pub mod camparams;
 pub mod front;
 pub mod hud;

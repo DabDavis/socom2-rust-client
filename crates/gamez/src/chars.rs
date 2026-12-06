@@ -114,6 +114,103 @@ pub struct CharType {
     /// (lane combat) HEALTH_PARAMS (zchar.h): `[health, armor, max]` by location (head, rarm, larm, body, rleg, lleg):
     /// the constructor's defaults, the base's copy, then Parse over the type's `health` / `armor` blocks.
     pub health: [[f32; 6]; 3],
+    /// (lane n48) `m_arrSoundNames` (zchar.h 0x14): each CHARACTER_SOUND's sound name, the base's copied (memcpy in the
+    /// constructor) and ParseSounds' pairs over it; `CHRSND_MAX` (85) long.
+    pub sounds: Vec<Option<Vec<u8>>>,
+}
+
+/// (lane n48) `GetCharacterSoundTypeString` (char_type.cpp): each CHARACTER_SOUND's name, by number (0..CHRSND_MAX).
+pub const CHRSND_NAMES: [&[u8]; 85] = [
+    b"CHRSND_ABORT_PLAYER_TOO_FAR",
+    b"CHRSND_WAITING_FOR_PLAYER",
+    b"CHRSND_PLAYER_WARN_TOO_FAR",
+    b"CHRSND_AREA_CLEARED",
+    b"CHRSND_BREACH_COMPLETE",
+    b"CHRSND_INTIMIDATE",
+    b"CHRSND_CLEARING_BABBLE",
+    b"CHRSND_GOTO_COMPLETE",
+    b"CHRSND_LASE_STARTED",
+    b"CHRSND_LASE_COMPLETE",
+    b"CHRSND_BRAVO_IS_DISTANT",
+    b"CHRSND_DEFUSE_BOMB_COMPLETE",
+    b"CHRSND_MOVING_OUT",
+    b"CHRSND_UNDER_FIRE",
+    b"CHRSND_TANGO_DOWN",
+    b"CHRSND_TANGO_ONE_OCLOCK",
+    b"CHRSND_TANGO_TWO_OCLOCK",
+    b"CHRSND_TANGO_THREE_OCLOCK",
+    b"CHRSND_TANGO_FOUR_OCLOCK",
+    b"CHRSND_TANGO_FIVE_OCLOCK",
+    b"CHRSND_TANGO_SIX_OCLOCK",
+    b"CHRSND_TANGO_SEVEN_OCLOCK",
+    b"CHRSND_TANGO_EIGHT_OCLOCK",
+    b"CHRSND_TANGO_NINE_OCLOCK",
+    b"CHRSND_TANGO_TEN_OCLOCK",
+    b"CHRSND_TANGO_ELEVEN_OCLOCK",
+    b"CHRSND_TANGO_TWELVE_OCLOCK",
+    b"CHRSND_TANGO_ONE_OCLOCK_HIGH",
+    b"CHRSND_TANGO_TWO_OCLOCK_HIGH",
+    b"CHRSND_TANGO_THREE_OCLOCK_HIGH",
+    b"CHRSND_TANGO_FOUR_OCLOCK_HIGH",
+    b"CHRSND_TANGO_FIVE_OCLOCK_HIGH",
+    b"CHRSND_TANGO_SIX_OCLOCK_HIGH",
+    b"CHRSND_TANGO_SEVEN_OCLOCK_HIGH",
+    b"CHRSND_TANGO_EIGHT_OCLOCK_HIGH",
+    b"CHRSND_TANGO_NINE_OCLOCK_HIGH",
+    b"CHRSND_TANGO_TEN_OCLOCK_HIGH",
+    b"CHRSND_TANGO_ELEVEN_OCLOCK_HIGH",
+    b"CHRSND_TANGO_TWELVE_OCLOCK_HIGH",
+    b"CHRSND_TANGO_MOVING",
+    b"CHRSND_DEPLOY_GENERIC_COMPLETE",
+    b"CHRSND_DEPLOY_BLUE_CHEM_COMPLETE",
+    b"CHRSND_DEPLOY_RED_SMOKE_COMPLETE",
+    b"CHRSND_DEPLOY_C4",
+    b"CHRSND_SATCHEL_PLACED",
+    b"CHRSND_DEPLOY_FRAG_COMPLETE",
+    b"CHRSND_DEPLOY_SMOKE_COMPLETE",
+    b"CHRSND_DEPLOY_FLASHBANG",
+    b"CHRSND_DEPLOY_TOOFAR",
+    b"CHRSND_WAIT_UP",
+    b"CHRSND_DEPLOY_TOO_FAR",
+    b"CHRSND_GRENADE_ALERT",
+    b"CHRSND_GRENADE_I_GOT_IT",
+    b"CHRSND_GRENADE_OH_HECK",
+    b"CHRSND_COVER_CANT_SEE",
+    b"CHRSND_YES",
+    b"CHRSND_NO",
+    b"CHRSND_TEAMMATE_DOWN",
+    b"CHRSND_PLAYER_DOWN",
+    b"CHRSND_DAMAGE",
+    b"CHRSND_DEATH",
+    b"CHRSND_DEATH_QUIET",
+    b"CHRSND_ENEMY_SIGHTED",
+    b"CHRSND_ENEMY_AWARE",
+    b"CHRSND_ENEMY_HOSTILE",
+    b"CHRSND_ENEMY_CLOSE",
+    b"CHRSND_ENGAGING",
+    b"CHRSND_NOAMMO",
+    b"CHRSND_RELOAD",
+    b"CHRSND_SUSPICIOUS",
+    b"CHRSND_SURPRISED",
+    b"CHRSND_BATTLE_CRY",
+    b"CHRSND_PANIC_CRY",
+    b"CHRSND_HELPME",
+    b"CHRSND_SURRENDER",
+    b"CHRSND_RESTRAINED",
+    b"CHRSND_THANKYOU",
+    b"CHRSND_GREETING",
+    b"CHRSND_STATUS_OK",
+    b"CHRSND_STATUS_HOT",
+    b"CHRSND_PLAYER_IDLE",
+    b"CHRSND_FRIENDLYFIRE",
+    b"CHRSND_TURNCOAT",
+    b"CHRSND_INPOSITION",
+    b"CHRSND_NOTSURE",
+];
+
+/// (lane n48) `GetCharacterSoundType`: the number whose name matches, case ignored (strcasecmp).
+pub fn chrsnd_of(name: &[u8]) -> Option<usize> {
+    CHRSND_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// (lane combat) HEALTH_PARAMS' constructor: head 40, body 80, the arms 50, the legs 75, no armour, the maxima the health.
@@ -254,6 +351,7 @@ impl CharType {
             parent: -1,
             ai_params: AiParams::default(),
             health: HEALTH_DEFAULT,
+            sounds: vec![None; 85],
         };
         if let Some((i, b)) = base {
             t.parent = i as i32;
@@ -266,6 +364,7 @@ impl CharType {
             t.lods = b.lods.clone();
             t.ai_params = b.ai_params;
             t.health = b.health;
+            t.sounds = b.sounds.clone();
         }
         t
     }
@@ -464,6 +563,17 @@ impl Characters {
         }
         t.ai_params.parse(rdr::findtag(rdr, b"ai_params").and_then(|f| f.value()));
         parse_health(&mut t.health, rdr);
+        // (lane n48) ParseSounds(zrdr_findtag(rdr, "sounds")): its pairs, a kind's name then a list whose first item is
+        // the sound's name (an unknown kind -- "multiplayer" -- left alone)
+        if let Some(list) = rdr::findtag(rdr, b"sounds").and_then(|f| f.value()) {
+            let items = list.items();
+            for pair in items.chunks(2) {
+                let Some(k) = pair[0].string().and_then(chrsnd_of) else { continue };
+                if let Some(v) = pair.get(1) {
+                    t.sounds[k] = v.item(0).and_then(|x| x.string()).map(|x| x.to_vec());
+                }
+            }
+        }
     }
 }
 

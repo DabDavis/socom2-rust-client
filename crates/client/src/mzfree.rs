@@ -746,6 +746,8 @@ struct ShotTickHost<'a> {
     pushed: Option<sim::splan::Plan>,
     fx: Vec<ShotFx>,
     full_auto: Option<bool>,
+    /// (lane n48) the AI's census place (PlayAt's queue)
+    census: usize,
 }
 
 impl ShotTickHost<'_> {
@@ -806,6 +808,11 @@ impl sim::shotat::Host for ShotTickHost<'_> {
             return Err(format!("PlayAiSound({sound}, {chance}, {event}): not the reaction's"));
         }
         let ok = if chance < 1.0 { 4.656_613e-10f32 * (self.rand)() as f32 <= chance } else { true };
+        if ok {
+            // (lane n48) PlayAt: the voice queued, from no point for a Navy SEAL
+            let at = if self.navy { None } else { Some(self.body.as_ref().ok_or("PlayAiSound(72): the SEAL's m_posW (its body not ticked)")?.pos) };
+            crate::vocal::play_at(self.census, 72, at);
+        }
         if ok && !self.navy {
             self.fx.push(ShotFx::Voice);
         }
@@ -953,6 +960,9 @@ struct ReloadHost<'a> {
     seal_pos: Option<[f32; 3]>,
     pushed: Option<sim::splan::Plan>,
     rand: &'a mut dyn FnMut() -> i32,
+    /// (lane n48) the AI's census place and m_navyseal (PlayAt's queue)
+    census: usize,
+    navy: bool,
 }
 
 impl sim::sreload::Host for ReloadHost<'_> {
@@ -988,8 +998,10 @@ impl sim::sreload::Host for ReloadHost<'_> {
         Ok(true)
     }
     /// PlayAiSound(68, 1.0, AIE_NONE): the gap data_0066AE80[68] is InitAi's memset 0 (no writer), the chance 1 draws
-    /// nothing, PlayAt queues the sound (not modelled), no event
+    /// nothing, PlayAt queues the sound (`crate::vocal`: from no point for a Navy SEAL), no event
     fn shout(&mut self) -> Result<(), String> {
+        let at = if self.navy { None } else { Some(self.seal_pos.ok_or("PlayAiSound(68): the SEAL's m_posW (its body not ticked)")?) };
+        crate::vocal::play_at(self.census, 68, at);
         Ok(())
     }
     fn kit_reload(&mut self) -> Result<(), String> {
@@ -1308,8 +1320,11 @@ impl sim::rush::Host for RushHost<'_> {
     }
     fn shout(&mut self) -> Result<(), String> {
         // PlayAiSound(71, 0.25, AIE_NONE): data_0066AE80[71] is InitAi's memset 0 (no writer), so the rate never stops
-        // it; Chance(0.25) draws; PlayAt queues the sound (not modelled); no event
-        let _ = (self.rand)();
+        // it; Chance(0.25) draws; PlayAt queues the sound (`crate::vocal`, at m_posW: the rush is an enemy's); no event
+        if 4.656_613e-10f32 * (self.rand)() as f32 <= 0.25 {
+            let at = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("PlayAiSound(71): the SEAL's m_posW (its body not ticked)")?;
+            crate::vocal::play_at(self.i, 71, Some(at));
+        }
         Ok(())
     }
     fn push_plan(&mut self, goals: &[sim::aimap::Loc]) -> Result<bool, String> {
@@ -2263,7 +2278,7 @@ impl Free {
                         let plan_c = self.follow.ai9.as_ref().map(|a| a.plan.clone());
                         let fo = self.follow.followers.get_mut(&i).ok_or("the reload: the controller's stance words not made")?;
                         let (pop, pushed) = {
-                            let mut h = ReloadHost { fo, k: &mut *k, v, maps, plan_c: plan_c.as_ref(), seal_pos, pushed: None, rand: &mut *rand };
+                            let mut h = ReloadHost { fo, k: &mut *k, v, maps, plan_c: plan_c.as_ref(), seal_pos, pushed: None, rand: &mut *rand, census: i, navy };
                             let pop = st.stack_tick(sub, dt, &mut h)?;
                             (pop, h.pushed.take())
                         };
@@ -2516,6 +2531,7 @@ impl Free {
                                 pushed: None,
                                 fx: vec![],
                                 full_auto,
+                                census: i,
                             };
                             // the stamp byte (m_stamp.m_8, the controller's 0x32C): the alert record's level, carried on the
                             // follower's words (lane ai11's CAlertLevel)
@@ -2646,7 +2662,11 @@ impl Free {
                         let s = sim::shotat::ShotAt::begin(k.m724, &mut h)?;
                         k.sshotat = Some(s);
                         k.stack_timer = 0.0;
-                        let _ = sim::shotat::rfloat_chance(0.15, &mut h);
+                        // (lane n48) CSealCtrl's PlayAiSound: played, PlayAt queues the voice at m_posW (the base's: no Navy arm)
+                        if sim::shotat::rfloat_chance(0.15, &mut h) {
+                            let at = self.follow.bodies.get(&i).map(|b| b.pos).ok_or("PlayAiSound(13): the SEAL's m_posW (its body not ticked)")?;
+                            crate::vocal::play_at(i, 13, Some(at));
+                        }
                         // (lane aibody15) func_00571010's band test (the priority 2's level): past it, func_00571150 on
                         // the body (the host's, before the body's next tick: it writes the word)
                         if let Some((draw, band)) = h.order
@@ -4896,6 +4916,20 @@ impl crate::mzanim::Mission {
         j.answer_voices();
         if let Err(e) = j.tick(dt, &mut draw) {
             *f.refused.entry(format!("the jukebox's tick: {e}")).or_default() += 1;
+        }
+        // (lane n48) PostTick's last: the voice queue's Tick (data_0048DEE0.Tick(dT)), the listener the camera node as the
+        // last camera tick left it (`last_cam`: set after this, at the frame's render)
+        if let Some(v) = self.vocal.as_mut() {
+            let n = v.picks.len();
+            let was = v.refused.is_some();
+            v.tick(dt, self.last_cam, &mut || rand.next() as u32);
+            for (c, d) in &v.picks[n..] {
+                eprintln!("[vocal] frame {}: census {c}'s PickSound draw {d}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            if !was && let Some(e) = &v.refused {
+                eprintln!("[vocal] refused from frame {}: {e}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+                *f.refused.entry(format!("the voice queue: {e}")).or_default() += 1;
+            }
         }
     }
 

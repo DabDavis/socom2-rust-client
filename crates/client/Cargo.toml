@@ -22,6 +22,7 @@ render = { path = "../render" }
 texmgr.workspace = true
 ui = { path = "../ui" }
 sim = { path = "../sim" }
+snd = { path = "../snd" }
 
 [dev-dependencies]
 vu = { path = "../vu", features = ["oracle"] }

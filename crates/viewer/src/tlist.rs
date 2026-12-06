@@ -1403,10 +1403,12 @@ impl Live {
             u.entry(census).or_default().insert(w.to_string());
         };
         if matches!(o.react, Some(sim::airand::React::Callout)) || drew == Some(true) {
-            // (lane n48) func_00605770(this, true, 70, 1.0): PlayAiSound(70) (not applied: Chance 1 draws nothing), then
-            // standing (GetStance(true)) func_00571010(ai, func_00609530(0), 2, stateStand) -- the pick's draw here, at
-            // the call, the band GetAiAware's before this sighting's SetAiAware
-            note(&mut self.unapplied, "func_00605770: PlayAiSound(70)");
+            // (lane n48) func_00605770(this, true, 70, 1.0): PlayAiSound(70) (the gap 0, Chance 1 draws nothing) -- PlayAt
+            // queues the voice (`client::vocal`: from no point for a Navy SEAL, else at m_posW); then standing
+            // (GetStance(true)) func_00571010(ai, func_00609530(0), 2, stateStand) -- the pick's draw here, at the call, the
+            // band GetAiAware's before this sighting's SetAiAware
+            let at = if side.navy { None } else { Some((side.body)(census).ok_or("func_00605770's PlayAiSound: the AI's m_posW (its body not posed)")?.0) };
+            client::vocal::play_at(census, 70, at);
             let st = side.own_stance.clone().ok_or("func_00605770's GetStance(true): the AI's body not made")?;
             if st.map_err(|e| format!("func_00605770's GetStance(true): {e}"))? == 0 {
                 let d = (side.draw)().ok_or("func_00609530(0)'s draw: the game's rand stream not carried")?;
@@ -1489,8 +1491,17 @@ impl Live {
             Some(sim::stack::HOLD) => return Err("EnemyCallout's func_00559000: a HOLD on top (its flag 0x80 not kept)".into()),
             Some(_) => {}
         }
-        self.unapplied.entry(census).or_default().insert("EnemyCallout's sighting sound (PlayAt's queue)".into());
         let pos = (side.body)(census).ok_or("EnemyCallout's voice: the caller's m_posW (its body not posed)")?.0;
+        // (lane n48) the sound: a SEAL target (m_type 2) -- with no player ENEMY_SIGHTED (62) at m_posW; a Navy SEAL's
+        // (with the player) TANGO_MOVING / ENEMY_SIGHTED by the target's speed when the player holds it (0x200), else
+        // the clock direction from the player's facing (14..38) -- not computed: one of them, from no point
+        if side.navy {
+            let mut kinds: Vec<usize> = (14..=39).collect();
+            kinds.push(62);
+            client::vocal::play_one_of(census, kinds, None, "EnemyCallout's Navy sound (the target's speed, the clock direction) not computed");
+        } else {
+            client::vocal::play_at(census, 62, Some(pos));
+        }
         let last = self.voice_time.get(&census).copied().unwrap_or(0.0);
         if side.clock - last > 0.0 {
             self.voice_time.insert(census, side.clock);

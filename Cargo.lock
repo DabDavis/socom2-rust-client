@@ -293,6 +293,7 @@ dependencies = [
  "png",
  "render",
  "sim",
+ "snd",
  "texmgr",
  "ui",
  "vu",

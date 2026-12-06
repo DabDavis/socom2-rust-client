@@ -647,6 +647,11 @@ impl Game {
 
     /// `CSnd::GetSoundByName`: the name's CRC-32 by the list's binary search (func_00344BF0's:
     /// the lower half kept while the middle's hash is not below the key).
+    /// (lane n48) sounds.rdr as `GetSoundRdrFile` answers it (CSndGroup::LoadSoundGroups reads its GROUPS).
+    pub fn sounds_file(&self) -> Option<&gamez::rdr::Value> {
+        self.rdr.as_ref()
+    }
+
     pub fn by_name(&self, name: &[u8]) -> Option<usize> {
         let key = gamez::crc::crc32_string(name);
         self.by_hash(key)

@@ -1510,11 +1510,6 @@ impl Scene {
                 let mut mz = self.mz.take();
                 if let Some((f, r)) = mz.as_mut().and_then(|m| m.free.as_mut().map(|f| (f, &mut m.ps.rand))) {
                     Self::body_fx(&mut body_cx!(self), x, bf, false, hk.as_ref(), clock, false, None, f, &mut || r.next());
-                    // N48 TEMP control: the vocal queue's CSndGroup::PickSound draw stood in
-                    if std::env::var("N48_PICK").is_ok() {
-                        let v = r.next();
-                        eprintln!("[n48pick] {} {v}", x.name);
-                    }
                 }
                 self.mz = mz;
             }
