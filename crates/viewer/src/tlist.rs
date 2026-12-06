@@ -2005,6 +2005,15 @@ impl Live {
             return Err(e);
         }
         self.player.sum = Some(sum);
+        // N48 TEMP: the player's SensorTick (N48_PS=1): its count and each target's flags and visibility after the take
+        if std::env::var_os("N48_PS").is_some() {
+            let fl: Vec<String> = list.iter().filter_map(|t| {
+                let j = self.census_of(t.id)?;
+                let sl = self.slots.get(&(me, j))?;
+                Some(format!("{j}:{:x}:{:e}:{}", sl.flags, sl.vis, sl.ray))
+            }).collect();
+            eprintln!("[n48ps] live {frame} rec {} sum {sum} {}", crate::play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) as i64, fl.join(" "));
+        }
         Ok(told)
     }
 }
