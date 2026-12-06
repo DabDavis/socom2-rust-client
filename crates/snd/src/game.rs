@@ -83,6 +83,33 @@ pub struct Sound {
     pub range: (u32, u32),
     /// LINK's sound (resolved when the record is read: GetSoundByName then).
     pub link: Option<usize>,
+    /// (lane n48) a CSndGroup (zsnd.h 262): its members and weights -- its four plays pick one and play it
+    pub group: Option<SndGroup>,
+}
+
+/// (lane n48) CSndGroup's own words: `m_sounds`, `m_weights` (normalised), `m_decay`.
+#[derive(Clone, Debug, Default)]
+pub struct SndGroup {
+    pub members: Vec<usize>,
+    pub weights: Vec<f32>,
+    pub decay: f32,
+}
+
+impl SndGroup {
+    /// `NormalizeWeights`.
+    pub fn normalize(&mut self) {
+        let mut total = 0.0f32;
+        for w in &self.weights {
+            total += *w;
+        }
+        if total == 0.0 {
+            let w = 1.0 / self.weights.len() as f32;
+            self.weights.iter_mut().for_each(|x| *x = w);
+        } else {
+            let k = 1.0 / total;
+            self.weights.iter_mut().for_each(|x| *x *= k);
+        }
+    }
 }
 
 /// `SND_MODE_DIALOG` (3): compared with `m_mode` (PlaySound's Remove: 3 is TYPE_DEATH_DAMAGE) and
@@ -150,7 +177,7 @@ pub struct VagList {
 }
 
 impl VagList {
-    fn find(&self, name: &[u8]) -> Option<(u32, u32)> {
+    pub fn find(&self, name: &[u8]) -> Option<(u32, u32)> {
         let h = gamez::crc::crc32_string(name);
         self.files.iter().find(|f| f.0 == h).map(|f| (f.1, f.2))
     }
@@ -198,6 +225,12 @@ pub struct Game {
     fade_old: [i32; 7],
     fade_new: [i32; 7],
     fade_time: f32,
+    /// (lane n48) the game's ONE random stream as PickSound draws on it (newlib's LCG state), handed in by the caller
+    /// around the calls that may pick (`None`: a group's play refused -- counted in `unpicked`)
+    pub lcg: Option<u64>,
+    /// (lane n48) PickSound's draws since the caller last took them, in order
+    pub picks: Vec<u32>,
+    pub unpicked: u32,
     fade_pct: f32,
     fade_restore: f32,
     fade_held: bool,
@@ -365,6 +398,9 @@ impl Game {
             fade_old: [0; 7],
             fade_new: [0; 7],
             fade_time: 0.0,
+            lcg: None,
+            picks: Vec::new(),
+            unpicked: 0,
             fade_pct: 0.0,
             fade_restore: 100.0,
             fade_held: false,
@@ -680,9 +716,100 @@ impl Game {
             && (self.banks[snd.bank as usize].loaded == 1 || snd.streamed)
     }
 
+    /// (lane n48) `CSndGroup::PickSound`: `rand() * 4.656613e-10` on the game's stream (one draw whatever the members),
+    /// the cumulative walk, the winner's weight times the decay and the weights normalised again; None with no stream
+    /// handed in (counted) or past the walk.
+    pub fn pick(&mut self, s: usize) -> Option<usize> {
+        let Some(st) = self.lcg.as_mut() else {
+            self.unpicked += 1;
+            return None;
+        };
+        *st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let v = ((*st >> 32) & 0x7FFF_FFFF) as u32;
+        self.picks.push(v);
+        let r = v as f32 * 4.656_613e-10f32;
+        let g = self.sounds[s].group.as_mut()?;
+        let mut sum = 0.0f32;
+        for i in 0..g.members.len() {
+            sum += g.weights[i];
+            if sum > r {
+                g.weights[i] *= g.decay;
+                g.normalize();
+                return Some(g.members[i]);
+            }
+        }
+        None
+    }
+
+    /// (lane n48) `SetDialogMode` (virtual): a sound's mode 3, a group's passed to each member.
+    pub fn set_dialog_mode(&mut self, s: usize) {
+        match self.sounds[s].group.as_ref().map(|g| g.members.clone()) {
+            Some(m) => m.into_iter().for_each(|x| self.set_dialog_mode(x)),
+            None => self.sounds[s].mode = MODE_DIALOG,
+        }
+    }
+
+    /// (lane n48) `CSndGroup::LoadSoundGroups(name)`: sounds.rdr's GROUPS list of that name, each item a group
+    /// (LoadCSndGroup: its name and hash, DYNAMIC_WEIGHTS' decay, ENTRIES' names -- GetSoundByName, the groups loaded
+    /// so far included -- with their WEIGHT, NormalizeWeights) added by AddNewCSnd.
+    pub fn load_sound_groups(&mut self, name: &str) {
+        use gamez::rdr::{find_real, findtag};
+        let Some(rdr) = self.rdr.clone() else { return };
+        let Some(groups) = findtag(&rdr, b"GROUPS").and_then(|f| f.value()) else { return };
+        let Some(list) = findtag(groups, name.as_bytes()).and_then(|f| f.value()) else { return };
+        for item in list.items() {
+            let gname = item.item(0).and_then(|x| x.string()).map(<[u8]>::to_vec);
+            let mut decay = [0.0f32];
+            find_real(item, b"DYNAMIC_WEIGHTS", &mut decay);
+            let mut g = SndGroup { decay: decay[0], ..Default::default() };
+            // (the game reads ENTRIES' count through a null list where there is none: no group on the disc lacks it)
+            if let Some(entries) = findtag(item, b"ENTRIES").and_then(|f| f.value()) {
+                for e in entries.items() {
+                    let mut w = [0.0f32];
+                    find_real(e, b"WEIGHT", &mut w);
+                    if let Some(m) = e.item(0).and_then(|x| x.string()).and_then(|n| self.by_name(n)) {
+                        g.members.push(m);
+                        g.weights.push(w[0]);
+                    }
+                }
+            }
+            g.normalize();
+            // CSnd's constructor's words (m_mode 1, m_soundmode 0, the range 160-430, bank 255)
+            let hash = gname.as_deref().map_or(0, gamez::crc::crc32_string);
+            let snd = Sound { name: gname, hash, bank: 255, range: (160, 430), vol: 1.0, mode: 1, soundmode: 0, group: Some(g), ..Default::default() };
+            self.add(snd);
+        }
+    }
+
+    /// (lane n48) `func_00344910` (CMission::Open's, after the mission's sounds): a multiplayer map's common and hostage
+    /// groups, a campaign mission's common groups and its teams' by the mission's number.
+    pub fn setup_sound_groups(&mut self, db: &str) {
+        let lists: &[&str] = if db.as_bytes().get(1) == Some(&b'p') {
+            &["MP_COMMON", "HOSTAGE"]
+        } else {
+            let n: i32 = db.get(1..).map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).and_then(|x| x.parse().ok()).unwrap_or(0);
+            match n {
+                51 => &["SP_COMMON", "BRAVO_SEAL", "ALBANIAN"],
+                52 | 53 => &["SP_COMMON", "BRAVO_SAS", "ALBANIAN"],
+                61..=63 => &["SP_COMMON", "BRAVO_SEAL", "BRAZILIAN", "HOSTAGE"],
+                71..=73 => &["SP_COMMON", "BRAVO_SEAL", "ALGERIAN", "HOSTAGE"],
+                81 | 83 => &["SP_COMMON", "BRAVO_SPET", "RUSSIAN"],
+                82 => &["SP_COMMON", "BRAVO_SPET", "RUSSIAN", "HOSTAGE"],
+                _ => &["SP_COMMON"],
+            }
+        };
+        for l in lists {
+            self.load_sound_groups(l);
+        }
+    }
+
     /// `CSnd::PlaySoundVolPanPitch(vol, pan, pitch, inst, entity)`: the voice made (or `inst`
     /// reused), or none.
     pub fn play(&mut self, s: usize, vol: f32, pan: i32, pitch: i32, inst: Option<usize>, entity: u32) -> Option<usize> {
+        if self.sounds[s].group.is_some() {
+            let m = self.pick(s)?;
+            return self.play(m, vol, pan, pitch, inst, entity);
+        }
         if let Some(l) = self.sounds[s].link {
             self.play(l, vol, pan, pitch, None, 255);
         }
@@ -792,6 +919,10 @@ impl Game {
 
     /// `CSnd::PlaySound3D(pos, vol, pitch, inst, entity)`.
     pub fn play_3d(&mut self, s: usize, pos: [f32; 3], vol: f32, pitch: i32, inst: Option<usize>, entity: u32) -> Option<usize> {
+        if self.sounds[s].group.is_some() {
+            let m = self.pick(s)?;
+            return self.play_3d(m, pos, vol, pitch, inst, entity);
+        }
         if let Some(l) = self.sounds[s].link {
             self.play_3d(l, pos, vol, pitch, None, 255);
         }
@@ -852,6 +983,26 @@ impl Game {
             return None;
         }
         Some(i)
+    }
+
+    /// (lane n48) StreamSoundVolPan's file lookups alone (N1's `.VAG`, N2's `.vag`; a music sound's `.VPK`/`.vpk`): whether
+    /// either is found -- the stream starts (and the instance is kept) only then.
+    pub fn stream_found(&self, s: usize) -> bool {
+        let snd = &self.sounds[s];
+        let music = snd.soundmode == SOUNDMODE_MUSIC;
+        let look = |n: &Option<Vec<u8>>, upper: bool| -> bool {
+            let Some(n) = n.as_ref() else { return false };
+            let mut f = n.clone();
+            f.extend_from_slice(match (music, upper) {
+                (true, true) => b".VPK",
+                (false, true) => b".VAG",
+                (true, false) => b".vpk",
+                (false, false) => b".vag",
+            });
+            let up = f.to_ascii_uppercase();
+            self.vag_store.find(&up).is_some() || (self.vag_lang.find(&up).is_some() && self.vag_lang.lsn != 0)
+        };
+        look(&snd.n1, true) || look(&snd.n2, false)
     }
 
     /// `CSnd::StreamSoundVolPan`: true when the stream started.
@@ -1561,6 +1712,12 @@ impl Game {
     /// `Headset::IsQueued(sound)` (a sound group's members not kept here).
     pub fn headset_is_queued(&self, s: Option<usize>) -> bool {
         let Some(s) = s else { return false };
+        // (lane n48) a group's members first (GetNumSounds / GetSound)
+        if let Some(g) = self.sounds[s].group.as_ref()
+            && g.members.iter().any(|&m| self.headset_is_queued(Some(m)))
+        {
+            return true;
+        }
         let h = &self.headset;
         h.queue.iter().any(|&i| h.entries[i].1 == s) || (h.sound == Some(s) && matches!(h.state, 0..=2))
     }

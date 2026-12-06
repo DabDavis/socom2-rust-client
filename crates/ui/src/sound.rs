@@ -148,6 +148,8 @@ impl Sounds {
         self.game.close();
         self.game.unload_all();
         self.game.mission_sounds(db);
+        // (lane n48) func_00344910: the mission's sound groups, after its sounds
+        self.game.setup_sound_groups(db);
         self.count_sound = None;
         self.selection = None;
         self.refs.clear();

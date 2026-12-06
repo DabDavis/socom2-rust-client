@@ -4922,9 +4922,10 @@ impl crate::mzanim::Mission {
         if let Some(v) = self.vocal.as_mut() {
             let n = v.picks.len();
             let was = v.refused.is_some();
-            v.tick(dt, self.last_cam, &mut || rand.next() as u32);
-            for (c, d) in &v.picks[n..] {
-                eprintln!("[vocal] frame {}: census {c}'s PickSound draw {d}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+            let state = rand.state;
+            v.tick(dt, self.last_cam, state, &mut || rand.next() as u32);
+            for d in &v.picks[n..] {
+                eprintln!("[vocal] frame {}: PickSound draw {d}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed));
             }
             if !was && let Some(e) = &v.refused {
                 eprintln!("[vocal] refused from frame {}: {e}", sim::aitask::N48_FRAME.load(std::sync::atomic::Ordering::Relaxed));

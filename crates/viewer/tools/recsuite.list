@@ -4,12 +4,14 @@
 # originals were SIM=1: no SEAL lines); their pads: sim_dive, sim_lift (PLAT_SIM_LIFT 1300:120,1700:220 / 1300:110),
 # sim_combat_shoot, sim_ai_meet6. A record needs both: --pad-rec feeds the player's PickVariant from the [rand] lines.
 # Game-derived: they live in ~/.cache, never in a repository. The harness switches are read from each record.
-cb-shoot-3   ~/.cache/socom-combat/cb-shoot-3
-cb-shoot-4   ~/.cache/socom-combat/cb-shoot-4
-cb-die-1     ~/.cache/socom-combat/cb-die-1
-p11-dive-1   ~/.cache/socom-recsuite/rec/p11-dive-1s2
-p12-lift-1   ~/.cache/socom-recsuite/rec/p12-lift-1s2
-p14-lift-2   ~/.cache/socom-recsuite/rec/p14-lift-2s2
-sn5-shoot    ~/.cache/socom-recsuite/rec/sn5-shoot-s2
-sn5-meet6A   ~/.cache/socom-recsuite/rec/sn5-meet6A-s2
-corpseC      ~/.cache/socom-ai25/corpseC
+# PORT_OLD_LISTENER=1 (lane n48): made by a port before socom-port 652e46a (2026-12-01), whose CSnd::PostTick read the
+# camera node from its vtable pointer -- no 3D voice of the queue ever played (client::vocal's `old_listener`).
+cb-shoot-3   ~/.cache/socom-combat/cb-shoot-3  PORT_OLD_LISTENER=1
+cb-shoot-4   ~/.cache/socom-combat/cb-shoot-4  PORT_OLD_LISTENER=1
+cb-die-1     ~/.cache/socom-combat/cb-die-1  PORT_OLD_LISTENER=1
+p11-dive-1   ~/.cache/socom-recsuite/rec/p11-dive-1s2  PORT_OLD_LISTENER=1
+p12-lift-1   ~/.cache/socom-recsuite/rec/p12-lift-1s2  PORT_OLD_LISTENER=1
+p14-lift-2   ~/.cache/socom-recsuite/rec/p14-lift-2s2  PORT_OLD_LISTENER=1
+sn5-shoot    ~/.cache/socom-recsuite/rec/sn5-shoot-s2  PORT_OLD_LISTENER=1
+sn5-meet6A   ~/.cache/socom-recsuite/rec/sn5-meet6A-s2  PORT_OLD_LISTENER=1
+corpseC      ~/.cache/socom-ai25/corpseC  PORT_OLD_LISTENER=1

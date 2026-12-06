@@ -1,18 +1,28 @@
 //! (lane n48) The AIs' voices as far as they reach the game's ONE random stream: CCharacterType::PlayAt's queue arm
-//! (char_type.cpp: `func_003428F0(snd, id, pos, 3.0, 1.0)`, CSndVocalQueue::Add on the global `data_0048DEE0`), the
-//! queue's Tick at the end of CSnd::PostTick (zsnd_csnd.cpp 1284: the scheduler's sound_post_tick, 11.0 -- after the
-//! jukebox's, before the camera's tick) and its PlayNext, whose entry's Play goes through CSndGroup::PlaySound3D's
-//! PickSound (zsnd.h: `rand() * 4.656613e-10`, the cumulative weight walk, the hit's weight times the decay, the
-//! weights normalised again). The groups are CSnd::SetupSoundGroups' (`func_00344910`, CMission::Open after the mission's
-//! sounds: SP_COMMON, then the mission's teams by its number) from sounds.rdr's GROUPS; each census SEAL's sounds are its
-//! character type's `m_arrSoundNames` looked up by AcquireSoundHandles (after the groups).
+//! (char_type.cpp: `func_003428F0(snd, id, pos, 3.0, 1.0)`, CSndVocalQueue::Add on the global `data_0048DEE0`) and
+//! CSnd::PostTick (zsnd_csnd.cpp 1210: the scheduler's sound_post_tick, 11.0 -- after the jukebox's tick, before the
+//! camera's), whose queue Tick plays an entry through CSndGroup's PickSound (zsnd.h: `rand() * 4.656613e-10`, the
+//! weight walk, the winner's weight times the decay, NormalizeWeights).
 //!
-//! What is NOT known here, refused by name rather than guessed: how long a played voice lasts (CSndQueue::Tick waits on
-//! `m_instance->IsPlaying()`: an entry waiting behind a held instance either expires or plays depending on it), the
-//! pain path's direct plays (damage and death: CSealPainWait's m_painWait), a sound carrying a LINK (`m_14`'s play).
-//! Assumed and said: a played member's instance is made (AcquireSoundInstance / the stream's start succeed).
+//! The sound system is `snd::game::Game` itself, on the port's SILENT stand-in server (`snd::game::StandIn`,
+//! socom-port's `platform/sif.c` with PLAT_SND off) -- what the records ran: its instances, their callbacks held by the
+//! cache, the vocal queue and the headset's queue (whose `IsQueued` gates the vocal queue), the groups loaded where
+//! CMission::Open loads them (`Game::setup_sound_groups`). Each census SEAL's sounds are its character type's
+//! `m_arrSoundNames` as AcquireSoundHandles looks them up (after the groups): `m_mode` 2 on each, SetDialogMode for
+//! the downs, damage and deaths, MALE_DAMAGE / DEATH_SOUNDS where a type names none.
+//!
+//! What the records show (lane n48): the queue's entries play in Add's order -- cb-die-1's 1443 adds the terrorist's
+//! SURPRISED (70, 3D), the Navy squad's ENEMY_AWARE (63, flat: SetTarget's once, func_005EAF20) and ENEMY_SIGHTED
+//! (62, 3D); on a port with the listener fixed (rec7) each picks in turn, two ticks apart -- the 3D instance gone at
+//! the next tick on the silent server, the headset's member a tick after its queue -- and on the suite's older records
+//! only the 63 plays ([`Vocal::old_listener`]). A voice's real length (its VAG) never shows in a record: nothing
+//! sounds on the silent server.
+//!
+//! Not fed here, and so refused or said: the pain path's direct plays (damage and death: CSealPainWait's m_painWait,
+//! PlayAt's other arm -- its PickSound inside the AI's tick), the other sounds the game sends the same system (the
+//! jukebox's music streams, footfalls, the SEALs' CTSound radio calls, the weapons) -- their instances and the
+//! headset entries they hold are not in this Game.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// A PlayAiSound that PLAYED (past the gap -- data_0066AE80 is InitAi's memset 0, no writer -- and the chance, the SEAL
@@ -25,19 +35,29 @@ pub struct Add {
     pub pos: Option<[f32; 3]>,
     /// what the site did not compute, for several kinds
     pub why: &'static str,
+    /// (a squad's voice, func_005EAF20) the SEALs in the walk's order: the first whose type names the sound plays it
+    /// (PlayAt's answer stops the walk) -- `census` unused then
+    pub first: Vec<usize>,
 }
 
 static ADDS: Mutex<Vec<Add>> = Mutex::new(Vec::new());
 
 /// `CCharacterType::PlayAt(kind, id, pos)` from a PlayAiSound that played -- taken by the next [`Vocal::tick`].
 pub fn play_at(census: usize, kind: usize, pos: Option<[f32; 3]>) {
-    ADDS.lock().unwrap().push(Add { census, kinds: vec![kind], pos, why: "" });
+    ADDS.lock().unwrap().push(Add { census, kinds: vec![kind], pos, why: "", first: vec![] });
+}
+
+/// `func_005EAF20(unit, kind, false, 1.0)` (seal_unit.cpp, the squad's voice): `seals` the squad's live AI SEALs and
+/// then its sub-squads', in the walk's order, each played from no point (all Navy: the caller refuses otherwise) --
+/// PlayAiSound's answer is PlayAt's (`GetSound(kind)` non-null), so the first whose type names the sound plays it.
+pub fn play_squad(seals: Vec<usize>, kind: usize) {
+    ADDS.lock().unwrap().push(Add { census: usize::MAX, kinds: vec![kind], pos: None, why: "", first: seals });
 }
 
 /// [`play_at`] with one of `kinds`, the site not knowing which (`why`): nothing when none names a sound in the SEAL's
 /// type, else refused.
 pub fn play_one_of(census: usize, kinds: Vec<usize>, pos: Option<[f32; 3]>, why: &'static str) {
-    ADDS.lock().unwrap().push(Add { census, kinds, pos, why });
+    ADDS.lock().unwrap().push(Add { census, kinds, pos, why, first: vec![] });
 }
 
 /// The calls since the last tick (a run without the model drops them).
@@ -45,193 +65,107 @@ pub fn take() -> Vec<Add> {
     std::mem::take(&mut *ADDS.lock().unwrap())
 }
 
-/// A sound by GetSoundByName: one of the mission's sound list, or a group.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Snd {
-    Plain(usize),
-    Group(usize),
-}
-
-/// A CSndGroup (zsnd.h 286): its members as LoadCSndGroup resolved them and their weights.
-#[derive(Clone, Debug)]
-pub struct Group {
-    pub name: Vec<u8>,
-    pub decay: f32,
-    pub members: Vec<Snd>,
-    pub weights: Vec<f32>,
-}
-
-impl Group {
-    /// `NormalizeWeights`.
-    fn normalize(&mut self) {
-        let mut total = 0.0f32;
-        for w in &self.weights {
-            total += *w;
-        }
-        if total == 0.0 {
-            let w = 1.0 / self.weights.len() as f32;
-            self.weights.iter_mut().for_each(|x| *x = w);
-        } else {
-            let s = 1.0 / total;
-            self.weights.iter_mut().for_each(|x| *x *= s);
-        }
-    }
-
-    /// `PickSound`: one draw whatever the members.
-    fn pick(&mut self, draw: u32) -> Option<Snd> {
-        let r = draw as f32 * 4.656_613e-10f32;
-        let mut sum = 0.0f32;
-        for i in 0..self.members.len() {
-            sum += self.weights[i];
-            if sum > r {
-                self.weights[i] *= self.decay;
-                self.normalize();
-                return Some(self.members[i]);
-            }
-        }
-        None
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Entry {
-    census: usize,
-    snd: Snd,
-    pos: Option<[f32; 3]>,
-    delay: f32,
-}
-
-/// CSnd's constructor's range (a group's: LoadCSndGroup reads none).
-const GROUP_RANGE: (u32, u32) = (160, 430);
+/// CHARACTER_SOUND numbers AcquireSoundHandles sets to dialogue: TEAMMATE_DOWN, PLAYER_DOWN, DAMAGE, DEATH, DEATH_QUIET.
+const DIALOG_KINDS: [usize; 5] = [57, 58, 59, 60, 61];
 
 pub struct Vocal {
-    game: snd::game::Game,
-    pub groups: Vec<Group>,
-    hashes: HashMap<u32, usize>,
+    pub sounds: ui::sound::Sounds,
     /// each census SEAL's `m_sounds` (CHRSND_MAX long; empty: its type not read)
-    pub sounds: Vec<Vec<Option<Snd>>>,
-    queue: Vec<Entry>,
-    /// `m_instance` held: the sound played (its length decides the queue from here)
-    pub playing: Option<String>,
+    pub types: Vec<Vec<Option<usize>>>,
     pub refused: Option<String>,
-    /// the PickSound draws made: (census, the draw)
-    pub picks: Vec<(usize, u32)>,
+    /// the PickSound draws made, in order
+    pub picks: Vec<u32>,
+    /// `PORT_OLD_LISTENER=1`: the record was made by a port before socom-port 652e46a (decomp-patches 0029, 2026-12-01),
+    /// whose CSnd::PostTick read the camera node from its vtable pointer -- every row one down, row 0 the pointer's words
+    /// (near zero: the inverse's scale 0, every distance NaN, every 3D sound's volume 0). In such a record no 3D entry
+    /// of the queue ever plays (CanPlay drops it) and only the flat ones pick: cb-die-1's 1443 is the Navy SEAL's
+    /// ENEMY_AWARE alone (its 70 and 62 dropped), where the fixed port's rec7 picks at 1443, 1445 and 1447. A
+    /// description of the RECORD (recsuite.list tags each one made before the fix), not of the game.
+    pub old_listener: bool,
 }
 
 impl Vocal {
-    /// The mission's sound list (func_00344450's, on the silent stand-in), its groups (func_00344910's) and each census
-    /// SEAL's sounds (`types`: its type's names, None where the type was not read).
-    pub fn open(files: &mut gamez::files::Files, db: &str, types: &[Option<Vec<Option<Vec<u8>>>>]) -> Vocal {
-        let mut game = snd::game::Game::from_disc(Box::new(snd::game::StandIn::default()), files);
-        game.mission_sounds(db);
-        let mut v = Vocal { game, groups: vec![], hashes: HashMap::new(), sounds: vec![], queue: vec![], playing: None, refused: None, picks: vec![] };
-        let lists: &[&str] = if db.as_bytes().get(1) == Some(&b'p') {
-            &["MP_COMMON", "HOSTAGE"]
-        } else {
-            let n: i32 = db.get(1..).map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).and_then(|x| x.parse().ok()).unwrap_or(0);
-            match n {
-                51 => &["SP_COMMON", "BRAVO_SEAL", "ALBANIAN"],
-                52 | 53 => &["SP_COMMON", "BRAVO_SAS", "ALBANIAN"],
-                61..=63 => &["SP_COMMON", "BRAVO_SEAL", "BRAZILIAN", "HOSTAGE"],
-                71..=73 => &["SP_COMMON", "BRAVO_SEAL", "ALGERIAN", "HOSTAGE"],
-                _ => {
-                    v.refused = Some(format!("SetupSoundGroups for mission {db}: only 51-73's lists written"));
-                    &[]
-                }
-            }
-        };
-        for l in lists {
-            v.load_groups(l);
-        }
+    /// The sound system as the mission's start leaves it on the silent server (msound's attach: CSnd::Init, the tuners,
+    /// the menus' banks, CMission::Open's sounds and groups, the mission's reverbs), then AcquireSoundHandles over each
+    /// census SEAL's type (`types`: its names, None where the type was not read).
+    pub fn open(files: &mut gamez::files::Files, db: &str, mission: Option<&gamez::rdr::Value>, types: &[Option<Vec<Option<Vec<u8>>>>]) -> Vocal {
+        let mut sounds = ui::sound::Sounds::new(Box::new(snd::game::StandIn::default()), files);
+        sounds.boot();
+        sounds.game.menus_ticked();
+        sounds.mission_start(db);
+        sounds.mission_begin(mission);
+        let old_listener = std::env::var("PORT_OLD_LISTENER").is_ok_and(|v| v == "1");
+        let mut v = Vocal { sounds, types: vec![], refused: None, picks: vec![], old_listener };
         for t in types {
             let s = match t {
-                Some(names) => {
-                    let mut s: Vec<Option<Snd>> = names.iter().map(|n| n.as_deref().and_then(|n| v.by_name(n))).collect();
-                    if s[59].is_none() {
-                        s[59] = v.by_name(b"MALE_DAMAGE");
-                    }
-                    if s[60].is_none() {
-                        s[60] = v.by_name(b"DEATH_SOUNDS");
-                    }
-                    s
-                }
+                Some(names) => v.acquire(names),
                 None => vec![],
             };
-            // N48 TEMP: each census SEAL's sounds as groups / plain
-            if !s.is_empty() {
-                let g: Vec<usize> = (0..s.len()).filter(|&k| matches!(s[k], Some(Snd::Group(_)))).collect();
-                let p: Vec<usize> = (0..s.len()).filter(|&k| matches!(s[k], Some(Snd::Plain(_)))).collect();
-                eprintln!("[vocal] census {}: groups {g:?} plain {p:?}", v.sounds.len());
-            }
-            v.sounds.push(s);
+            v.types.push(s);
         }
-        eprintln!("[vocal] {} groups", v.groups.len());
+        // N48 TEMP: the kinds the records' first adds name
+        for (c, s) in v.types.iter().enumerate() {
+            for k in [62usize, 63, 70] {
+                if let Some(Some(i)) = s.get(k) {
+                    let x = &v.sounds.game.sounds[*i];
+                    eprintln!("[vocal] census {c} kind {k}: {} group {:?} hs {} hq {} vq {} streamed {} mode {}", String::from_utf8_lossy(x.name.as_deref().unwrap_or(b"?")), x.group.as_ref().map(|g| g.members.iter().map(|&m| (String::from_utf8_lossy(v.sounds.game.sounds[m].name.as_deref().unwrap_or(b"?")).into_owned(), v.sounds.game.sounds[m].hs)).collect::<Vec<_>>()), x.hs, x.hq, x.vq, x.streamed, x.mode);
+                }
+            }
+        }
         v
     }
 
-    /// `CSnd::GetSoundByName`: the list's binary search finds the FIRST of a hash -- a plain sound before a group of
-    /// the same hash (AddNewCSnd inserts after equals).
-    pub fn by_name(&self, name: &[u8]) -> Option<Snd> {
-        self.game.by_name(name).map(Snd::Plain).or_else(|| self.hashes.get(&gamez::crc::crc32_string(name)).map(|&g| Snd::Group(g)))
-    }
-
-    /// `CSndGroup::LoadSoundGroups(name)`: GROUPS' list of that name, each item a group (LoadCSndGroup, AddNewCSnd).
-    fn load_groups(&mut self, name: &str) {
-        use gamez::rdr::{find_real, findtag};
-        let Some(rdr) = self.game.sounds_file().cloned() else { return };
-        let Some(groups) = findtag(&rdr, b"GROUPS").and_then(|f| f.value()) else { return };
-        let Some(list) = findtag(groups, name.as_bytes()).and_then(|f| f.value()) else { return };
-        for item in list.items() {
-            let gname = item.item(0).and_then(|x| x.string()).unwrap_or_default().to_vec();
-            let mut decay = [0.0f32];
-            find_real(item, b"DYNAMIC_WEIGHTS", &mut decay);
-            let mut g = Group { name: gname.clone(), decay: decay[0], members: vec![], weights: vec![] };
-            if let Some(entries) = findtag(item, b"ENTRIES").and_then(|f| f.value()) {
-                for e in entries.items() {
-                    let mut w = [0.0f32];
-                    find_real(e, b"WEIGHT", &mut w);
-                    if let Some(s) = e.item(0).and_then(|x| x.string()).and_then(|n| self.by_name(n)) {
-                        g.members.push(s);
-                        g.weights.push(w[0]);
-                    }
+    /// AcquireSoundHandles for one type: each name by GetSoundByName, `m_mode` 2 on what it finds and SetDialogMode for
+    /// the dialogue kinds; MALE_DAMAGE and DEATH_SOUNDS where the type has no damage or death sound.
+    fn acquire(&mut self, names: &[Option<Vec<u8>>]) -> Vec<Option<usize>> {
+        let g = &mut self.sounds.game;
+        let mut s: Vec<Option<usize>> = names.iter().map(|n| n.as_deref().and_then(|n| g.by_name(n))).collect();
+        for (k, x) in s.iter().enumerate() {
+            if let Some(i) = *x {
+                g.sounds[i].mode = 2;
+                if DIALOG_KINDS.contains(&k) {
+                    g.set_dialog_mode(i);
                 }
-            } else {
-                self.refused.get_or_insert(format!("LoadCSndGroup {}: no ENTRIES (the game reads a null list)", String::from_utf8_lossy(&gname)));
             }
-            g.normalize();
-            self.groups.push(g);
-            self.hashes.entry(gamez::crc::crc32_string(&gname)).or_insert(self.groups.len() - 1);
         }
+        for (k, n) in [(59, b"MALE_DAMAGE".as_slice()), (60, b"DEATH_SOUNDS".as_slice())] {
+            if s[k].is_none() {
+                s[k] = g.by_name(n);
+                if let Some(i) = s[k] {
+                    g.set_dialog_mode(i);
+                }
+            }
+        }
+        s
     }
 
-    fn name(&self, s: Snd) -> String {
-        match s {
-            Snd::Plain(i) => match self.game.sounds[i].name.as_deref() {
-                Some(n) => String::from_utf8_lossy(n).into_owned(),
-                // a record whose name was not kept (LoadCSnd: the hash alone)
-                None => format!("sound {:08x}", self.game.sounds[i].hash),
-            },
-            Snd::Group(g) => String::from_utf8_lossy(&self.groups[g].name).into_owned(),
-        }
-    }
-
-    fn range(&self, s: Snd) -> (u32, u32) {
-        match s {
-            Snd::Plain(i) => self.game.sounds[i].range,
-            Snd::Group(_) => GROUP_RANGE,
-        }
-    }
-
-    /// The frame's CSnd::PostTick tail: the PlayAt calls since the last (`take`) queued, then CSndQueue::Tick(dT).
-    /// `listener` the camera node's matrix PostTick reads (the world camera's last tick).
-    pub fn tick(&mut self, dt: f32, listener: Option<[f32; 16]>, draw: &mut dyn FnMut() -> u32) {
+    /// The frame's CSnd::PostTick on the silent server: the PlayAt calls since the last queued (CSndVocalQueue::Add,
+    /// the SEAL's m_id the census place + 2), then PostTick whole -- `listener` the camera node's matrix it reads (the
+    /// world camera's last tick). PickSound draws on a copy of the game's stream (`state`); each draw is then taken from
+    /// the stream itself (`draw`) and checked to be the same value.
+    pub fn tick(&mut self, dt: f32, listener: Option<[f32; 16]>, state: u64, draw: &mut dyn FnMut() -> u32) {
         let adds = take();
         if self.refused.is_some() {
             return;
         }
-        for a in adds {
-            // CCharacterType::PlayAt: GetSound (0 out of range), the pain path for damage and death, else the queue
-            let Some(s) = self.sounds.get(a.census) else {
+        for mut a in adds {
+            if !a.first.is_empty() {
+                let mut who = None;
+                for &c in &a.first {
+                    let s = self.types.get(c).filter(|s| !s.is_empty());
+                    let Some(s) = s else {
+                        self.refused = Some(format!("the squad's voice: census {c}'s character type not read"));
+                        return;
+                    };
+                    if s.get(a.kinds[0]).copied().flatten().is_some() {
+                        who = Some(c);
+                        break;
+                    }
+                }
+                let Some(c) = who else { continue };
+                a.census = c;
+            }
+            let Some(s) = self.types.get(a.census) else {
                 self.refused = Some(format!("PlayAt: census {} not in the model", a.census));
                 return;
             };
@@ -248,117 +182,43 @@ impl Vocal {
                 return;
             }
             let kind = a.kinds[0];
-            let snd = s[kind].unwrap();
             if matches!(kind, 59..=61) {
                 self.refused = Some(format!("PlayAt({kind}): the pain path's direct play (m_painWait) not written"));
                 return;
             }
-            // CSndVocalQueue::Add: one of 80 free entries (refused past them: GetFreeEntry's 0 drops the call)
-            if self.queue.len() >= 80 {
-                self.refused = Some("CSndVocalQueue::Add: the 80 entries used".into());
-                return;
-            }
-            self.queue.push(Entry { census: a.census, snd, pos: a.pos, delay: 3.0 });
+            let snd = s[kind].unwrap();
+            // N48 TEMP: each queued call
+            eprintln!("[vocal] add census {} kind {kind} pos {:?}", a.census, a.pos);
+            self.sounds.game.vocal_add(snd, a.census as u32 + 2, a.pos, 3.0, 1.0);
         }
-        // CSndQueue::Tick
-        if self.playing.is_some() {
-            if !self.queue.is_empty() {
-                self.refused = Some(format!(
-                    "CSndQueue::Tick: {} queued behind {} -- whether its instance still plays (the voice's length) not known",
-                    self.name(self.queue[0].snd),
-                    self.playing.as_deref().unwrap_or("?")
-                ));
-                return;
-            }
-        } else if !self.queue.is_empty() {
-            // the headset's IsQueued(m_sound): m_sound is 0 with no instance held
-            if let Err(e) = self.play_next(listener, draw) {
-                self.refused = Some(e);
-                return;
-            }
-        }
-        for e in &mut self.queue {
-            e.delay -= dt;
-            if e.delay < 0.0 {
-                e.delay = 0.0;
-            }
-        }
-    }
-
-    /// CSndVocalQueueEntry::CanPlay: a 3D entry's CalcVolPan(pos, 1.0) volume not 0.
-    fn can_play(&self, e: &Entry, listener: Option<[f32; 16]>) -> Result<bool, String> {
-        let Some(pos) = e.pos else { return Ok(true) };
-        let m = listener.ok_or("CanPlay: the listener (the camera node) not known")?;
-        // CalcVolPan: the point into the listener's frame (Vu0MatrixInverseWithUniformScale), the distance, CalcVol's
-        // attenuation over the sound's range, `(int)(vol * 1024 * att * mastervol)` (mastervol 1)
-        let s2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
-        let mut inv = [[0.0f32; 4]; 4];
-        for r in 0..3 {
-            for c in 0..3 {
-                inv[r][c] = m[c * 4 + r] / s2;
-            }
-        }
-        for c in 0..3 {
-            inv[3][c] = -(m[12] * inv[0][c] + m[13] * inv[1][c] + m[14] * inv[2][c]);
-        }
-        let p: [f32; 3] = std::array::from_fn(|c| pos[0] * inv[0][c] + pos[1] * inv[1][c] + pos[2] * inv[2][c] + inv[3][c]);
-        let dist = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-        let (lo, hi) = self.range(e.snd);
-        let (lo, hi) = (lo as f32, hi as f32);
-        let att = if dist <= lo {
-            1.0f32
-        } else if dist <= hi {
-            1.0 - (dist - lo) / (hi - lo)
-        } else {
-            0.0
+        let g = &mut self.sounds.game;
+        g.lcg = Some(state);
+        g.picks.clear();
+        let w = snd::game::World {
+            listener: listener.map(|m| {
+                let l: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|k| m[r * 4 + k]));
+                if self.old_listener { [[0.0; 4], l[0], l[1], l[2]] } else { l }
+            }),
+            room: -1,
+            inside: false,
+            elevation: (127.0, -127.0),
         };
-        Ok((1024.0f32 * att) as i32 != 0)
-    }
-
-    /// CSndQueue::PlayNext: the front dropped while due or unplayable, then played -- kept as the instance, else dropped
-    /// and the next tried.
-    fn play_next(&mut self, listener: Option<[f32; 16]>, draw: &mut dyn FnMut() -> u32) -> Result<(), String> {
-        while let Some(e) = self.queue.first() {
-            if e.delay <= 0.0 || !self.can_play(e, listener)? {
-                self.queue.remove(0);
-            } else {
-                break;
-            }
+        let before = (g.vocal.inst, g.vocal.sound, g.vocal.queue.len(), g.headset.queue.len(), g.headset.sound, g.headset.state);
+        g.post_tick_world(dt, &w, &mut |_| {});
+        // N48 TEMP: the queue's and the headset's changes
+        let after = (g.vocal.inst, g.vocal.sound, g.vocal.queue.len(), g.headset.queue.len(), g.headset.sound, g.headset.state);
+        if before != after {
+            let nm = |x: Option<usize>| x.map(|i| String::from_utf8_lossy(g.sounds[i].name.as_deref().unwrap_or(b"?")).into_owned());
+            eprintln!("[vocal] tick: inst {:?} sound {:?} queue {} | headset queue {} sound {:?} state {} -> inst {:?} sound {:?} queue {} | headset queue {} sound {:?} state {}", before.0, nm(before.1), before.2, before.3, nm(before.4), before.5, after.0, nm(after.1), after.2, after.3, nm(after.4), after.5);
         }
-        if self.queue.is_empty() {
-            return Ok(());
-        }
-        let e = self.queue.remove(0);
-        match self.play(e.snd, e.census, draw)? {
-            Some(played) => self.playing = Some(played),
-            None => return self.play_next(listener, draw),
-        }
-        Ok(())
-    }
-
-    /// The entry's Play (PlaySound3D / PlaySoundVol): a group picks (one draw) and plays the member; a plain sound makes
-    /// its instance (assumed). The instance's sound's name, None when none was made.
-    fn play(&mut self, s: Snd, census: usize, draw: &mut dyn FnMut() -> u32) -> Result<Option<String>, String> {
-        match s {
-            Snd::Group(g) => {
-                let d = draw();
-                self.picks.push((census, d));
-                match self.groups[g].pick(d) {
-                    Some(m) => self.play(m, census, draw),
-                    None => Ok(None),
-                }
+        g.lcg = None;
+        for v in std::mem::take(&mut g.picks) {
+            let d = draw();
+            if d != v {
+                self.refused = Some(format!("PickSound: the stream handed back {d}, the pick drew {v}"));
+                return;
             }
-            Snd::Plain(i) => {
-                let snd = &self.game.sounds[i];
-                if snd.link.is_some() {
-                    return Err(format!("PlaySound3D: {} carries a LINK (m_14's play) -- not written", self.name(s)));
-                }
-                let loaded = usize::try_from(snd.bank).ok().and_then(|b| self.game.banks.get(b)).is_some_and(|b| b.loaded == 1);
-                if !(loaded || snd.streamed) {
-                    return Ok(None);
-                }
-                Ok(Some(self.name(s)))
-            }
+            self.picks.push(v);
         }
     }
 }

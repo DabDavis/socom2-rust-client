@@ -44,6 +44,8 @@ pub(crate) struct Live {
     pub threat_goal: std::collections::BTreeMap<usize, Result<f32, String>>,
     /// lane sense5: the census SEALs as this frame's update read them (the hearing's places)
     pub ins: Vec<SealIn>,
+    /// (lane n48) `data_0066B008`: the enemy's first SetTarget on a SEAL-side target said ENEMY_AWARE (once a mission)
+    aware_said: bool,
     /// (lane aibody2) the AIs' cone tests made live (an enemy within range) and how many perceived nothing
     pub cone_tests: usize,
     /// (lane aibody3) the sensor rays' pool (CDiPool) and each (AI, target) CTarget's slot by census places
@@ -1741,8 +1743,24 @@ impl Live {
         if let Some(r) = range {
             self.navy_choose.push((census, r));
             self.navy_set.push((census, j));
-        } else if self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
-            self.unapplied.entry(census).or_default().insert("SetTarget: the target's squad's sound 63 (data_0066B008's once)".into());
+        } else if !self.aware_said && self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
+            // (lane n48) data_0066B008's once a mission: the target's squad says CHRSND_ENEMY_AWARE --
+            // func_005EAF20(unit, 63, false, 1.0): the squad's live AI SEALs (m_seals: SealJoinUnit's order, the census's),
+            // then each squad under it (only Alpha has any: 2, 3); a Navy SEAL plays from no point
+            let unit = sim::aitask::sp_unit_of(self.ins[j].team);
+            let mut seals = Vec::new();
+            for u in if unit == 1 { vec![1, 2, 3] } else { vec![unit] } {
+                for (c, s) in self.ins.iter().enumerate() {
+                    if sim::aitask::sp_unit_of(s.team) == u && !s.player && !s.remote && s.alive {
+                        if s.team & 2 == 0 {
+                            return Err(format!("the squad's voice: census {c} in squad {u} is not a Navy SEAL (its m_posW not passed)"));
+                        }
+                        seals.push(c);
+                    }
+                }
+            }
+            client::vocal::play_squad(seals, 63);
+            self.aware_said = true;
         }
         Ok(())
     }

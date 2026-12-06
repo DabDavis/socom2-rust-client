@@ -147,7 +147,8 @@ impl Scene {
         m.late_band = true;
         let types: Vec<Option<Vec<Option<Vec<u8>>>>> = free.iter().map(|s| snd_names.get(&s.name).cloned()).collect();
         m.start_free(free, maps, rand);
-        m.vocal = Some(client::vocal::Vocal::open(&mut self.files, db, &types));
+        let mission_rdr = gamez::chars::read_rdr(&mut self.files, b"mission.rdr");
+        m.vocal = Some(client::vocal::Vocal::open(&mut self.files, db, mission_rdr.as_ref(), &types));
         m.noise_pixels = noise;
         // lane pworld12: CMission::LoadVehicles' CTurret::LoadTurrets and CVehicle::LoadVehicles (ai_turrets.rdr's and
         // ai_vehicles.rdr's definitions hooked up over the landmarks and the world), so RefreshTeamValves counts them
