@@ -192,17 +192,26 @@ impl Scene {
     /// (lane combat3) the SEAL `name` killed with its death anim `anim`: func_005A2490 on its body's last stack
     /// (`sim::machine::Body::die`, held by `sim/tests/fall_record.rs`); from the next frame the body falls on its own
     /// (a body refused before -- the AI's frame not computed -- falls from where it was held). The ClearToBase pops'
-    /// weighted script picks draw the mission's stream (`draw`).
-    pub(crate) fn ai_body_die(&mut self, name: &[u8], anim: i32, draw: &mut dyn FnMut() -> i32) -> Result<(), String> {
+    /// weighted script picks draw the mission's stream (`mz`). (lane n50) The count is taken on a copy of the stream at its
+    /// state (`Lcg(mz.ps.rand.state)`), not on a stream of its own: a pop's GetScript draws only when PickVariant's draw
+    /// changed the variant, so the count depends on the values (cb-shoot-5 1530: Lcg(0) counted 2, the game's 1).
+    pub(crate) fn ai_body_die(&mut self, name: &[u8], anim: i32, mz: &mut client::mzanim::Mission) -> Result<(), String> {
         // (lane aibody15) a driven body (a follower: an enemy or a Navy AI on `--play`) falls on its own machine
         if let Some(x) = self.followers.iter_mut().find(|x| x.name.as_bytes() == name) {
             let cx = x.play.setup.ctx();
             let b = &mut x.play.player.body;
-            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            // (lane n50) SetHealth's OnDeath clears m_isAlive (CEntity::OnDeath) before UpdateHealth's WeaponHitAnim pushes
+            // the death: the pops read it (a climb's blend made dead), and the camera's CheckDIShoot later in the frame
+            // finds the SEAL dead (cb-shoot-5 1530: no PerturbAim on SEAL 7)
+            // N50_ALIVE_LATE=1: lane n50's control switch (the old flag, alive through the death) -- delete at merge
+            if !std::env::var("N50_ALIVE_LATE").is_ok_and(|v| v == "1") {
+                b.alive = false;
+            }
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
             let dry = b.clone().die(&cx, anim);
             let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
             let r = dry.and_then(|_| {
-                let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+                let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
                 *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
                 b.die(&cx, anim)
             });
@@ -221,10 +230,10 @@ impl Scene {
             let cx = ctx(b, &motion, set);
             // the picks' count first (a dry run on any stream: the pops do not depend on the draws), then the
             // mission's draws for them
-            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
             m.clone().die(&cx, anim)?;
             let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
-            let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+            let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
             *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(m.weapon_id, &v));
             m.die(&cx, anim)?;
             *cx.draws.borrow_mut() = None;
@@ -240,7 +249,7 @@ impl Scene {
     /// (`Body::damage_stance`, `DeathAnims::pick_damage` -- its `rand() % n` on the mission's stream) and WeaponHitAnim's
     /// push (`Body::flinch`, its ClearToBase picks drawn as `ai_body_die`'s) on the body's last stack. Held by
     /// `sim/tests/fall_record.rs` (the player's flinches in cb-shoot-3/1). Ok(the anim pushed, or none).
-    pub(crate) fn ai_body_flinch(&mut self, name: &[u8], where_: usize, da: &sim::damage::DeathAnims, draw: &mut dyn FnMut() -> i32) -> Result<Option<i32>, String> {
+    pub(crate) fn ai_body_flinch(&mut self, name: &[u8], where_: usize, da: &sim::damage::DeathAnims, mz: &mut client::mzanim::Mission) -> Result<Option<i32>, String> {
         // (lane aibody15) a driven body (a follower) flinches on its own machine, as the player's
         if let Some(x) = self.followers.iter_mut().find(|x| x.name.as_bytes() == name) {
             let cx = x.play.setup.ctx();
@@ -249,15 +258,15 @@ impl Scene {
                 return Err("a flinch on a body already fallen".into());
             }
             let st = b.damage_stance(&cx).map_err(|e| e.to_string())?;
-            let anim = da.pick_damage(where_, st, draw);
+            let anim = da.pick_damage(where_, st, &mut || mz.draw());
             if anim == -1 {
                 return Ok(None);
             }
-            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
             let dry = b.clone().flinch(&cx, anim);
             let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
             let r = dry.and_then(|_| {
-                let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+                let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
                 *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
                 b.flinch(&cx, anim)
             });
@@ -279,14 +288,14 @@ impl Scene {
         {
             let cx = ctx(b, &motion, set);
             let st = m.damage_stance(&cx)?;
-            anim = da.pick_damage(where_, st, draw);
+            anim = da.pick_damage(where_, st, &mut || mz.draw());
             if anim == -1 {
                 return Ok(None);
             }
-            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
             m.clone().flinch(&cx, anim)?;
             let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
-            let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+            let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
             *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(m.weapon_id, &v));
             let pushed = m.flinch(&cx, anim);
             *cx.draws.borrow_mut() = None;

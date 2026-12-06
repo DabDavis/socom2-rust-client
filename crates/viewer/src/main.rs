@@ -839,53 +839,39 @@ impl Scene {
 
     /// (lane pplayer13) `Combat::land` and its effects (moved from before the AI's frame: an AI victim reacted in the
     /// frame its round landed, the game's in the next).
-    fn combat_land(&mut self, p: &mut play::Play) {
-        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
-            // (lane n49) the followers' stances as the rounds land (FindRandomDeathAnim's)
-            cb.ai_stances = self
-                .followers
-                .iter()
-                .filter(|x| x.refused.is_none())
-                .map(|x| (x.idx, x.play.player.body.clone().damage_stance(&x.play.setup.ctx()).map_err(str::to_string)))
-                .collect();
-            cb.land(p, mz);
+    fn combat_land(&mut self, p: &mut play::Play, dt: f32) {
+        // (lane n50) every body's PreTick ran this frame before the rounds land: its m_painWait run down
+        if let Some(v) = self.mz.as_mut().and_then(|m| m.vocal.as_mut()) {
+            v.pre_tick(dt);
         }
-        // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
-        if let Some(mut cb) = self.combat.take() {
-            for (i, w) in std::mem::take(&mut cb.flinches) {
-                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
-                let Some(da) = cb.death_anims.as_ref() else { break };
-                let mut mz = self.mz.take().unwrap();
-                let r = self.ai_body_flinch(&name, w, da, &mut || mz.draw());
-                self.mz = Some(mz);
-                let n = String::from_utf8_lossy(&name);
-                match r {
-                    Ok(a) => eprintln!("[combat] {n}: flinch {a:?} (where {w})"),
-                    Err(e) => eprintln!("[combat] {n}: the flinch refused: {e}"),
-                }
-            }
+        if let (Some(mut cb), Some(mut mz)) = (self.combat.take(), self.mz.take()) {
+            // (lane n50) each hit's body work in its place (the flinch, the death's stance and fall)
+            cb.land(p, &mut mz, &mut |ev, mz| self.body_event(ev, mz));
+            // the falls were made as the deaths landed
+            cb.fallen = cb.deaths.len();
             self.combat = Some(cb);
+            self.mz = Some(mz);
         }
         self.player_hit_effects(p);
-        // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
-        // stream); the body ticks on dead from the next frame
-        if let Some(cb) = self.combat.as_mut() {
-            let new: Vec<(usize, Result<i32, String>)> = cb.deaths[cb.fallen..].iter().map(|d| (d.seal, d.anim.clone())).collect();
-            cb.fallen = cb.deaths.len();
-            for (i, anim) in new {
-                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
-                let r = anim.and_then(|a| {
-                    let mut mz = self.mz.take().unwrap();
-                    let r = self.ai_body_die(&name, a, &mut || mz.draw());
-                    self.mz = Some(mz);
-                    r
-                });
-                let n = String::from_utf8_lossy(&name);
-                match r {
-                    Ok(()) => eprintln!("[combat] {n}: falls"),
-                    Err(e) => eprintln!("[combat] {n}: the fall refused: {e}"),
-                }
+    }
+
+    /// (lane n50) A hit's question to an AI body (`combat::BodyEv`), its draws on the mission's stream.
+    fn body_event(&mut self, ev: combat::BodyEv, mz: &mut client::mzanim::Mission) -> Result<combat::BodyAns, String> {
+        use combat::{BodyAns, BodyEv};
+        match ev {
+            BodyEv::Stance(name) => {
+                let Some(x) = self.followers.iter().find(|x| x.name.as_bytes() == name && x.refused.is_none()) else { return Ok(BodyAns::None) };
+                let st = x.play.player.body.clone().damage_stance(&x.play.setup.ctx()).map_err(str::to_string)?;
+                Ok(BodyAns::Stance(st))
             }
+            BodyEv::DeadStance(name) => {
+                let Some(x) = self.followers.iter().find(|x| x.name.as_bytes() == name) else { return Ok(BodyAns::None) };
+                let st = x.play.player.body.stack.blends.iter().rev().map(|b| b.state).find(|s| (0..=2).contains(s)).unwrap_or(0);
+                Ok(BodyAns::Stance(st as usize))
+            }
+            BodyEv::Pos(name) => Ok(self.followers.iter().find(|x| x.name.as_bytes() == name).map_or(BodyAns::None, |x| BodyAns::Pos(x.play.player.pos))),
+            BodyEv::Flinch(name, w, da) => self.ai_body_flinch(&name, w, da, mz).map(BodyAns::Anim),
+            BodyEv::Die(name, a) => self.ai_body_die(&name, a, mz).map(|_| BodyAns::None),
         }
     }
 
@@ -907,7 +893,7 @@ impl Scene {
                     if anim == -1 {
                         return Ok(None);
                     }
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
                     b.clone().flinch(&cx, anim)?;
                     let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
                     let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
@@ -947,7 +933,7 @@ impl Scene {
                 let r: Result<i32, String> = (|| {
                     let st = b.clone().damage_stance(&cx)?;
                     let anim = da.pick_death(w, st, false, &mut || mz.draw())?;
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
                     b.clone().die(&cx, anim)?;
                     let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
                     let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
@@ -2221,7 +2207,7 @@ impl Scene {
         // (lane n26) a LAN round's remote SEAL ticked after the frame's SEALs (made after the local one), before the camera
         // casts its reticle (CAppCamera's CheckDIShoot meets its body)
         self.lan_frame(p, local_pos);
-        self.combat_land(p);
+        self.combat_land(p, dt);
         // (lane n33) the Hits this frame's rounds reported on the remote SEAL: to the live harness (sent in the update
         // after the frame's last tick), else dropped
         let hits = self.combat.as_mut().map(|c| std::mem::take(&mut c.net_hits)).unwrap_or_default();

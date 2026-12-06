@@ -17,6 +17,30 @@
 
 use sim::damage::{self, Victim, WeaponK};
 
+/// (lane n50) What a hit asks of an AI body as it lands (`Combat::land`'s `bodies`, the viewer's: the followers' and the
+/// posed bodies' machines), by the SEAL's name, in the hit's place -- each answered with the mission's stream for its draws.
+pub enum BodyEv<'a> {
+    /// FindRandomDeathAnim's stance (func_0057DBB0) of a living body: `BodyAns::Stance`, or `BodyAns::None` where the body is
+    /// not modelled (the stand-in stand)
+    Stance(Vec<u8>),
+    /// the same for a dead body (OnWeaponHit's dead arm: the blends from the top, the first of stand, crouch, prone)
+    DeadStance(Vec<u8>),
+    /// m_posW (PlayAt's PlaySound3D point): `BodyAns::Pos`, or `None`
+    Pos(Vec<u8>),
+    /// UpdateHealth's living arm: FindRandomDamageAnim(where) and WeaponHitAnim's push -- `BodyAns::Anim`
+    Flinch(Vec<u8>, usize, &'a damage::DeathAnims),
+    /// WeaponHitAnim(anim, stateDead)'s push (func_005A2490)
+    Die(Vec<u8>, i32),
+}
+
+#[derive(Debug)]
+pub enum BodyAns {
+    None,
+    Stance(usize),
+    Pos([f32; 3]),
+    Anim(Option<i32>),
+}
+
 /// (lane combat2) a SEAL's death as --play computed it: the free-walk index, OnWeaponHit's NotifyTargetDown credit
 /// (`killed_by`: the shooter's id -- the AI lanes' hook for OnDeath's squad, cry and abort), the death anim
 /// func_005A0950 picked (FindRandomDeathAnim: the stance the body holds -- aibody's first-frame stand) or why not.
@@ -152,13 +176,9 @@ pub struct Combat {
     pub deaths: Vec<Death>,
     /// (lane combat3) the deaths whose body has been given its fall (`Scene::ai_body_die`).
     pub fallen: usize,
-    /// (lane n49) FindRandomDeathAnim's stance of each follower body as the round lands (its GetStance(false), the stance
-    /// change's blend by its fraction: `Body::damage_stance` on a copy), by the walk's SEAL index -- the caller's, before
-    /// `land` (no record yet kills a follower out of the stand: cb-shoot-5's Road2 at 1530 stood)
-    pub ai_stances: std::collections::HashMap<usize, Result<usize, String>>,
-    /// (lane combat4) the non-fatal damaging hits not yet given their flinch (`Scene::ai_body_flinch`): the
-    /// free-walk index and UpdateHealth's damage location, in the hits' order.
-    pub flinches: Vec<(usize, usize)>,
+    /// (lane n50) data_00650018: CSealCtrlAi::OnDeath's dying-burst chance for a SEAL at alert band 2 or more (None:
+    /// not read -- the death's Chance refused)
+    death_chance: Option<f32>,
     /// The noises raised since the hearing last drained them.
     pub noises: Vec<Noise>,
     /// (lane aibody5) the frame's rounds as OnWeaponEvent's segments (the shooter's entity id, m_framestartpos the
@@ -307,8 +327,7 @@ impl Combat {
             landing: vec![],
             unperturbed: 0,
             deaths: vec![],
-            ai_stances: Default::default(),
-            flinches: vec![],
+            death_chance: ovl.zsealetc.at(0x0065_0018, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())),
             player: player_idx,
             player_flinches: vec![],
             player_dead: false,
@@ -784,8 +803,21 @@ impl Combat {
     /// scheduler's pass e -- held by round_frame_record: an AI's fire in frame N's Tick, its ray in N + 1's PreTick, its
     /// impacts after every SEAL's Tick of N + 1): HandleIntersections, HandleImpact, each impact on a SEAL its
     /// OnWeaponHit -- the deaths and flinches for the caller to apply before the next frame's ticks.
-    pub fn land(&mut self, p: &mut crate::play::Play, mz: &mut client::mzanim::Mission) {
+    pub fn land(&mut self, p: &mut crate::play::Play, mz: &mut client::mzanim::Mission, bodies: &mut dyn FnMut(BodyEv, &mut client::mzanim::Mission) -> Result<BodyAns, String>) {
         let person = p.setup.mats.resolve(&self.person_name);
+        let death_anims = self.death_anims.take();
+        self.land_with(p, mz, bodies, death_anims.as_ref(), person);
+        self.death_anims = death_anims;
+    }
+
+    fn land_with(
+        &mut self,
+        p: &mut crate::play::Play,
+        mz: &mut client::mzanim::Mission,
+        bodies: &mut dyn FnMut(BodyEv, &mut client::mzanim::Mission) -> Result<BodyAns, String>,
+        death_anims: Option<&sim::damage::DeathAnims>,
+        person: usize,
+    ) {
         for Landing { q, hits, owners, nodes } in std::mem::take(&mut self.landing) {
             let Queued { mut round, item, id_type, k, shooter, owner: own, tracer, net } = q;
             self.rounds += 1;
@@ -853,7 +885,7 @@ impl Combat {
                             && self.victims[i].as_ref().is_some_and(|(v, _)| !v.health.alive)
                         {
                             let st = p.player.body.stack.blends.iter().rev().map(|b| b.state).find(|s| (0..=2).contains(s)).unwrap_or(0);
-                            match &self.death_anims {
+                            match death_anims {
                                 Some(da) => {
                                     if let Err(e) = da.pick_death(3, st as usize, false, &mut || mz.draw()) {
                                         self.refuse(e);
@@ -896,6 +928,7 @@ impl Combat {
                         eprintln!("[combat] CB_PLAYER_WEAK (NOT the game): the player's armour zeroed, its values halved {:?}", v.health.ffc);
                     }
                     let alive = v.health.alive;
+                    let old_health = v.health.health;
                     match damage::on_weapon_hit(v, &shot, Some(&h.0), self.key) {
                         Ok(o) => {
                             self.hits += 1;
@@ -933,15 +966,68 @@ impl Combat {
                             if let Some(f) = mz.free.as_mut() {
                                 f.health.insert(i, v.health.health);
                             }
+                            let (now_alive, now_health) = (v.health.alive, v.health.health);
+                            let ai = Some(i) != self.player;
+                            let name = mz.free.as_ref().map_or(vec![], |f| f.seals[i].name.clone());
+                            // (lane n50) a hit runs whole, in the game's order: UpdateHealth's SetHealth tells the controller
+                            // (CSealCtrlAi::OnSetHealth's pain cry, or OnDeath's cry and dying burst's chance), then the anim's
+                            // pick (FindRandomDamageAnim / FindRandomDeathAnim) and WeaponHitAnim's push -- before the next
+                            // part's hit and the impact's mark
+                            if ai && alive {
+                                let died = o.update.as_ref().and_then(|u| u.died);
+                                let r = if !now_alive {
+                                    self.ai_on_death(i, died, &name, mz, bodies)
+                                } else if now_health < old_health {
+                                    self.ai_on_set_health(i, &name, mz, bodies)
+                                } else {
+                                    Ok(())
+                                };
+                                if let Err(e) = r {
+                                    self.refuse(&e);
+                                }
+                            }
                             // (lane combat4) UpdateHealth's damage anim on a living SEAL: WeaponHitAnim(FindRandomDamageAnim)
-                            if let (true, Some(damage::Anim::Damage(w))) = (v.health.alive, o.update.and_then(|u| u.anim)) {
+                            if let (true, Some(damage::Anim::Damage(w))) = (now_alive, o.update.and_then(|u| u.anim)) {
                                 if Some(i) == self.player {
                                     self.player_flinches.push(w);
                                 } else {
-                                    self.flinches.push((i, w));
+                                    match death_anims {
+                                        Some(da) => {
+                                            let n = String::from_utf8_lossy(&name).into_owned();
+                                            match bodies(BodyEv::Flinch(name.clone(), w, da), mz) {
+                                                Ok(BodyAns::Anim(a)) => eprintln!("[combat] {n}: flinch {a:?} (where {w})"),
+                                                Ok(a) => eprintln!("[combat] {n}: the flinch answered {a:?}"),
+                                                Err(e) => eprintln!("[combat] {n}: the flinch refused: {e}"),
+                                            }
+                                        }
+                                        None => self.refuse("damanim.rdr or the anim types not loaded: the flinch's draws not taken"),
+                                    }
                                 }
                             }
-                            if alive && !v.health.alive && Some(i) == self.player {
+                            // (lane n50) OnWeaponHit's dead arm on a body that is not remote: WeaponHitAnim(FindRandomDeathAnim(3),
+                            // stateDead) -- the pick on the stream at the body's stance (func_0057DBB0: the first of stand,
+                            // crouch, prone from the blends' top), the push none (m_state already 8). cb-shoot-5 1530: one
+                            // 844d421 draw for each part the round meets past SEAL 7's death
+                            if ai && !alive && o.dead_hit_anim {
+                                let teammate = mz.free.as_ref().is_some_and(|f| {
+                                    let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
+                                    !f.seals[i].player && pt & f.seals[i].team != 0
+                                });
+                                let st = match bodies(BodyEv::DeadStance(name.clone()), mz) {
+                                    Ok(BodyAns::Stance(s)) => Ok(s),
+                                    Ok(_) => Ok(0),
+                                    Err(e) => Err(e),
+                                };
+                                let r = match (death_anims, st) {
+                                    (Some(da), Ok(st)) => da.pick_death(3, st, teammate, &mut || mz.draw()).map_err(str::to_string),
+                                    (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
+                                    (_, Err(e)) => Err(format!("the dead body's stance: {e}")),
+                                };
+                                if let Err(e) = r {
+                                    self.refuse(&format!("OnWeaponHit's dead arm (FindRandomDeathAnim(3)): {e}"));
+                                }
+                            }
+                            if alive && !now_alive && Some(i) == self.player {
                                 // (lane combat4) the player's death: its valve shut (player_valve_alive, the scripts' mission
                                 // failed), the rest refused
                                 eprintln!("[combat] the player killed by {:?}", o.killed_by);
@@ -961,11 +1047,9 @@ impl Combat {
                                 self.refuse("the player's death: OnDeath's local-player arm past main.rs's (the lens effects, heartbeats, rumble, headset, unit message, cry): not written");
                                 break 'body;
                             }
-                            if alive && !v.health.alive {
-                                let name = mz
-                                    .free
-                                    .as_ref()
-                                    .map_or(String::new(), |f| String::from_utf8_lossy(&f.seals[i].name).into_owned());
+                            if alive && !now_alive {
+                                let raw = name.clone();
+                                let name = String::from_utf8_lossy(&name).into_owned();
                                 eprintln!("[combat] {name} killed");
                                 self.kills.push(name.clone());
                                 // UpdateHealth's death anim: FindRandomDeathAnim(where) -- the stance the body holds (a follower's
@@ -975,13 +1059,16 @@ impl Combat {
                                     let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
                                     !f.seals[i].player && pt & f.seals[i].team != 0
                                 });
-                                let anim = match (&self.death_anims, o.update.and_then(|u| u.anim)) {
-                                    (Some(da), Some(damage::Anim::Death(w))) => {
-                                        match self.ai_stances.get(&i).cloned().unwrap_or(Ok(0)) {
-                                            Ok(st) => da.pick_death(w, st, teammate, &mut || mz.draw()).map_err(str::to_string),
-                                            Err(e) => Err(format!("FindRandomDeathAnim's stance: {e}")),
-                                        }
-                                    }
+                                let st = match bodies(BodyEv::Stance(raw.clone()), mz) {
+                                    Ok(BodyAns::Stance(s)) => Ok(s),
+                                    Ok(_) => Ok(0),
+                                    Err(e) => Err(e),
+                                };
+                                let anim = match (death_anims, o.update.and_then(|u| u.anim)) {
+                                    (Some(da), Some(damage::Anim::Death(w))) => match st {
+                                        Ok(st) => da.pick_death(w, st, teammate, &mut || mz.draw()).map_err(str::to_string),
+                                        Err(e) => Err(format!("FindRandomDeathAnim's stance: {e}")),
+                                    },
                                     (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
                                     (_, a) => Err(format!("UpdateHealth's anim {a:?}: no death anim")),
                                 };
@@ -989,6 +1076,14 @@ impl Combat {
                                     "[combat] {name}: death anim {anim:?}, killed by {:?}",
                                     o.killed_by
                                 );
+                                // (lane n50) WeaponHitAnim(anim, stateDead)'s push in its place: func_005A2490 on the body (its
+                                // ClearToBase picks on the stream), before the next part's hit
+                                if let Ok(a) = &anim {
+                                    match bodies(BodyEv::Die(raw.clone(), *a), mz) {
+                                        Ok(_) => eprintln!("[combat] {name}: falls"),
+                                        Err(e) => eprintln!("[combat] {name}: the fall refused: {e}"),
+                                    }
+                                }
                                 self.deaths.push(Death { seal: i, killed_by: o.killed_by, anim });
                                 mz.kill(i);
                             }
@@ -1029,6 +1124,81 @@ impl Combat {
                 };
                 self.acquire_flyout(round.tail, end, &k, ally, mz);
             }
+        }
+    }
+
+    /// (lane n50) CSealCtrlAi::OnSetHealth (hurt: `old > health`), inside SetHealth: CSndInstance::Remove(m_id, true, true,
+    /// false), then PlayAiSound(59 DAMAGE, 2.0, AIE_NONE) -- the gap 0 (data_0066AE80 InitAi's memset), the chance 2 draws
+    /// nothing, the SEAL alive -- so PlayAt's pain arm: a Navy SEAL's from no point, another's at its m_posW (one PickSound
+    /// draw when its m_painWait is 0). cb-shoot-5 1530: SEAL 7's first hit's `B 59 .. nd 1` (849307e), its second's nd 0.
+    fn ai_on_set_health(&mut self, i: usize, name: &[u8], mz: &mut client::mzanim::Mission, bodies: &mut dyn FnMut(BodyEv, &mut client::mzanim::Mission) -> Result<BodyAns, String>) -> Result<(), String> {
+        let navy = mz.free.as_ref().is_some_and(|f| f.seals[i].team & 2 != 0);
+        let pos = if navy { None } else { Some(self.body_pos(i, name, mz, bodies)?) };
+        let client::mzanim::Mission { vocal, ps, .. } = mz;
+        let v = vocal.as_mut().ok_or("the voices not loaded: OnSetHealth's pain cry (PickSound) not taken")?;
+        v.remove(i, false);
+        let state = ps.rand.state;
+        v.pain(i, 59, pos, state, &mut || ps.rand.next() as u32).map(|_| ())
+    }
+
+    /// (lane n50) CSealCtrlAi::OnDeath's draws, inside SetHealth before UpdateHealth's death anim: CSndInstance::Remove(m_id,
+    /// true, true, true); the cry by the death's type (knife or CQB 61, a head shot 61, a ghost none, a fall none, any other
+    /// 60 -- and then, at alert band 2 or more of m_aware, data_00650018 the dying burst's chance) through PlayAt's pain arm;
+    /// a player's kill of a team-mate (the anger, sound 81) refused; then `Chance(chance)` -- one Rfloat(0, 1) when the
+    /// chance is above 0 -- and on success SetSprayTimer's Rfloat(1.5, 1.5), a second. The rest of OnDeath (the valves,
+    /// the throttles, ClearAiState, SetTarget(0), the satchel, the event queue) draws nothing and is the AI's own.
+    /// cb-shoot-5 1530: SEAL 7's `B 60 .. nd 0` (its m_painWait 3 from the first hit), then 83fd8f4's Rfloat.
+    fn ai_on_death(&mut self, i: usize, died: Option<damage::DeathType>, name: &[u8], mz: &mut client::mzanim::Mission, bodies: &mut dyn FnMut(BodyEv, &mut client::mzanim::Mission) -> Result<BodyAns, String>) -> Result<(), String> {
+        use damage::DeathType as D;
+        let died = died.ok_or("OnDeath: SetHealth's death type not known")?;
+        let navy = mz.free.as_ref().is_some_and(|f| f.seals[i].team & 2 != 0);
+        let kind = match died {
+            D::KnifeKill | D::Cqb | D::Headshot => Some(61),
+            D::Ghost | D::Falling => None,
+            _ => Some(60),
+        };
+        let band = mz.free.as_ref().and_then(|f| f.ctls.get(i).and_then(|c| c.as_ref())).map(|c| c.aware.band());
+        let pos = if navy || kind.is_none() { None } else { Some(self.body_pos(i, name, mz, bodies)?) };
+        {
+            let client::mzanim::Mission { vocal, ps, .. } = &mut *mz;
+            let v = vocal.as_mut().ok_or("the voices not loaded: OnDeath's cry (PickSound) not taken")?;
+            v.remove(i, true);
+            if let Some(k) = kind {
+                let state = ps.rand.state;
+                v.pain(i, k, pos, state, &mut || ps.rand.next() as u32)?;
+            }
+        }
+        let chance = if kind == Some(60) {
+            match band {
+                Some(b) if b >= 2 => self.death_chance.ok_or("OnDeath: data_00650018 (the dying burst's chance) not read")?,
+                Some(_) => 0.0,
+                None => return Err("OnDeath: the AI's m_aware (its controller) not made -- the dying burst's chance not taken".into()),
+            }
+        } else {
+            0.0
+        };
+        let killer_mate = mz.free.as_ref().is_some_and(|f| {
+            let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
+            self.victims[i].as_ref().is_some_and(|(v, _)| v.last_shooter == 2) && pt & f.seals[i].team != 0
+        });
+        if killer_mate {
+            self.refuse("OnDeath: the player's kill of a team-mate (the anger, PlayAiSound(81)): not written");
+        }
+        if !(chance <= 0.0) {
+            let x = 4.656_613e-10f32 * mz.draw() as f32;
+            if 0.0f32 + 1.0f32 * x <= chance {
+                // SetSprayTimer(s_burst): Rfloat(1.5, 1.5) on a dead SEAL (its timer not read again)
+                let _ = mz.draw();
+            }
+        }
+        Ok(())
+    }
+
+    /// (lane n50) the AI's m_posW for PlaySound3D: the body's (`BodyEv::Pos`), else where the census put it.
+    fn body_pos(&self, i: usize, name: &[u8], mz: &mut client::mzanim::Mission, bodies: &mut dyn FnMut(BodyEv, &mut client::mzanim::Mission) -> Result<BodyAns, String>) -> Result<[f32; 3], String> {
+        match bodies(BodyEv::Pos(name.to_vec()), mz)? {
+            BodyAns::Pos(p) => Ok(p),
+            _ => self.victims[i].as_ref().map(|(v, _)| v.pos).ok_or_else(|| "the victim's m_posW not known".to_string()),
         }
     }
 

@@ -74,6 +74,9 @@ pub struct Vocal {
     /// ENEMY_AWARE alone (its 70 and 62 dropped), where the fixed port's rec7 picks at 1443, 1445 and 1447. A
     /// description of the RECORD (recsuite.list tags each one made before the fix), not of the game.
     pub old_listener: bool,
+    /// (lane n50) each census SEAL's CSealPainWait `m_painWait` (CZSealBody 0x424: the constructor's 0, PreTick's
+    /// `-= dT` floored at 0 -- [`Vocal::pre_tick`] --, 3.0 when PlayAt's pain arm plays)
+    pub pain_wait: Vec<f32>,
 }
 
 impl Vocal {
@@ -87,7 +90,7 @@ impl Vocal {
         sounds.mission_start(db);
         sounds.mission_begin(mission);
         let old_listener = std::env::var("PORT_OLD_LISTENER").is_ok_and(|v| v == "1");
-        let mut v = Vocal { sounds, types: vec![], refused: None, picks: vec![], old_listener };
+        let mut v = Vocal { sounds, types: vec![], refused: None, picks: vec![], old_listener, pain_wait: vec![] };
         for t in types {
             let s = match t {
                 Some(names) => v.acquire(names),
@@ -120,6 +123,67 @@ impl Vocal {
             }
         }
         s
+    }
+
+    /// (lane n50) CZSealBody::PreTick's first lines on every SEAL: `m_424 -= dT`, floored at 0 (seal.cpp's PreTick; the
+    /// bodies tick before the rounds land, so the caller runs this ahead of the frame's hits).
+    pub fn pre_tick(&mut self, dt: f32) {
+        for w in self.pain_wait.iter_mut() {
+            *w -= dt;
+            if *w < 0.0 {
+                *w = 0.0;
+            }
+        }
+    }
+
+    /// (lane n50) `CSndInstance::Remove(m_id, true, true, all)`: OnSetHealth's (`all` false) and OnDeath's (true) before
+    /// their cry.
+    pub fn remove(&mut self, census: usize, all: bool) {
+        self.sounds.game.remove(census as u32 + 2, true, true, all);
+    }
+
+    /// (lane n50) A PlayAiSound of a pain kind that played (the gap 0, the chance 1 or more: OnSetHealth's 59, OnDeath's
+    /// 60/61) -- `CCharacterType::PlayAt`'s damage and death arm, played at once (not queued): `GetSound(kind)` null,
+    /// nothing; else only while the SEAL's `m_painWait` is 0, which it sets to 3.0 -- at `pos` (PlaySound3D) or, a Navy
+    /// SEAL's, from no point (PlaySound(true, 0, id)), TerminateOnFinish on the instance. A group's PickSound draws on a
+    /// copy of the game's stream (`state`), each draw then taken from the stream itself (`draw`) and checked. Ok(the
+    /// draws taken).
+    pub fn pain(&mut self, census: usize, kind: usize, pos: Option<[f32; 3]>, state: u64, draw: &mut dyn FnMut() -> u32) -> Result<usize, String> {
+        let Some(s) = self.types.get(census) else {
+            return Err(format!("PlayAt({kind}): census {census} not in the model"));
+        };
+        if s.is_empty() {
+            return Err(format!("PlayAt({kind}): census {census}'s character type not read"));
+        }
+        let Some(snd) = s.get(kind).copied().flatten() else { return Ok(0) };
+        if self.pain_wait.len() < self.types.len() {
+            self.pain_wait.resize(self.types.len(), 0.0);
+        }
+        if self.pain_wait[census] != 0.0 {
+            return Ok(0);
+        }
+        self.pain_wait[census] = 3.0;
+        let id = census as u32 + 2;
+        let g = &mut self.sounds.game;
+        g.lcg = Some(state);
+        g.picks.clear();
+        let inst = match pos {
+            Some(p) => g.play_3d(snd, p, 1.0, 0, None, id),
+            None => g.play_as(snd, true, 1.0, -1, 0, None, id),
+        };
+        if let Some(i) = inst {
+            g.terminate_on_finish(i);
+        }
+        g.lcg = None;
+        let picks = std::mem::take(&mut g.picks);
+        for &v in &picks {
+            let d = draw();
+            if d != v {
+                return Err(format!("PlayAt({kind})'s PickSound: the stream handed back {d}, the pick drew {v}"));
+            }
+            self.picks.push(v);
+        }
+        Ok(picks.len())
     }
 
     /// The frame's CSnd::PostTick on the silent server: the PlayAt calls since the last queued (CSndVocalQueue::Add,
