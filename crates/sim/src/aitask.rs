@@ -495,6 +495,8 @@ pub struct Ctl {
     pub sshotat: Option<crate::shotat::ShotAt>,
     /// (lane n47) AI_STATE_AVOID's words (`crate::avoid::Avoid`): a follower's func_00556370 push over its follow
     pub savoid: Option<crate::avoid::Avoid>,
+    /// (lane n48) the glance counts at 0x284 (`crate::glance::Table`, SEAL_AI_PARAMS's constructor's): func_00558640's
+    pub glance: crate::glance::Table,
     /// (lane aibody15) m_sound, m_sound_time, m_sound_priority (0x75C-0x764): the anim func_00571010 made, read by
     /// func_005712F0 (the ramp's hold at PreTick's end)
     pub sound: crate::hold::Word,
@@ -626,6 +628,7 @@ impl Default for Ctl {
             sreload: None,
             sshotat: None,
             savoid: None,
+            glance: Default::default(),
             sound: crate::hold::Word::default(),
             tp_covered: None,
             covered_plan: None,

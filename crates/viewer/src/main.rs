@@ -2322,6 +2322,14 @@ impl Scene {
         // (the camera the next walk reads: this frame's)
         if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
             m.last_cam = Some(cam);
+            // (lane n48) Particle::Render's referencePositionW is RenderWorld's camera, THIS frame's (CCoreState::Tick:
+            // the scheduler -- the sources' ticks against the last render's reference --, CameraTick, then RenderWorld):
+            // the walk's `particle_free` renders before this frame's camera is made, with the last one, so the sources
+            // ticked against the camera two frames back (cb-shoot-3's 1117: SEAL 5's ripple 4 bursts past its range,
+            // the stream 52 draws long). N48_NC=ref2 the old reference
+            if std::env::var("N48_NC").map_or(true, |v| v != "ref2") {
+                m.ps.ref_pos = [cam[12], cam[13], cam[14]];
+            }
         }
         // (lane snd6) the mission's sound for the frame: the cameras' PlayCamera, CSnd::PostTick (the listener this
         // frame's world camera), the walk's late calls, CleanupCamera's, a film's

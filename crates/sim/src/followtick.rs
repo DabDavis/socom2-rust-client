@@ -60,6 +60,9 @@ pub struct State {
     pub dist_goal: f32,
     /// m_f4: the distance to the master
     pub dist_master: f32,
+    /// (lane n48) m_f4 written by a Tick: the constructor leaves it as CAiState::Create's new found the heap
+    /// (its Z_PORT block clears the words beside it, not this one) -- read before the first Tick by Virtual3C
+    pub f4_written: bool,
     /// the follower's path's flag 8 (m_75's): set by `SetFlags1c(8, 0)`, cleared with it
     pub path_flag8: bool,
     /// lane ai9: the step (m_phase: SIGNAL_0's 0), m_79, m_7c, m_7d, m_80, m_84, m_6c, m_c4, m_c8
@@ -88,6 +91,7 @@ impl State {
             goal: [0.0; 3],
             dist_goal: 0.0,
             dist_master: 0.0,
+            f4_written: false,
             path_flag8: false,
             step: 0,
             m79: false,
@@ -203,11 +207,15 @@ pub fn front(c: &Consts, maps: &AiMaps, s: &mut State, snake: &mut Snake, i: &In
     // the Tick's own first writes (before CheckMaster): m_7d = m_7c = 0
     s.m7d = false;
     s.m7c = false;
+    // (lane n48) CheckMaster's SetFlag(8, close): close is ClosingIn's only for a Navy SEAL behind an AI master (the
+    // caller refuses that one) -- false here, the flag cleared
+    s.m6c &= !8;
     if i.point_mode {
         return Ok(Front::PointMode);
     }
     let to_master = [i.mpos[0] - i.spos[0], i.mpos[1] - i.spos[1], i.mpos[2] - i.spos[2]];
     s.dist_master = normalize(to_master).1;
+    s.f4_written = true;
     if s.m76 && !(snake.get_length(true) < c.start_len) {
         s.m76 = false;
     }

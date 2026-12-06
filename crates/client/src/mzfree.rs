@@ -474,6 +474,10 @@ pub struct Free {
     /// (lane ai28) the looks' counts: PreTick's target look (pos, clear), the glances, ScanTick (ran, the body's
     /// SetLookDir, SetGoalDir(1), the timer's ClearLook, sweeps)
     pub look_counts: LookCounts,
+    /// (lane n48) `ai_slice1`, the glance's round robin (`sim::glance::Slice`): made at the first frame as InitAi's
+    /// Reset and the `ai_posttick` passes before frame 0 leave it ([`PRE_POSTTICKS`]); `Err` once a turn it depends
+    /// on is not known (a refused awake AI in the window)
+    pub slice1: Option<Result<sim::glance::Slice, String>>,
     /// (lane ai28) func_0060A5B0 asked this frame (the own target's m_last_pos from its entity: the caller's target lists)
     pub last_pos_updates: Vec<usize>,
     /// (lane aibody12) the reloads' pops (CAiSReload done), for the report
@@ -500,6 +504,8 @@ pub struct LookCounts {
     pub scan_goal_dirs: usize,
     pub scan_clears: usize,
     pub draws: usize,
+    /// (lane n48) func_00558640's looks on ai_slice1 (a direction rose)
+    pub slice_looks: usize,
 }
 
 /// Lane pworld12: a turret or vehicle the mission's load made (CTurret::LoadTurrets / CVehicle::LoadVehicles), as
@@ -1852,6 +1858,24 @@ impl Free {
                 }
             }
         }
+        // (lane n48) ai_slice1 as InitAi's Reset and the ai_posttick passes before frame 0 leave it (`Free::slice1`). The entity
+        // list is the load's turrets and vehicles, then the census's SEALs (`tlist::Live::seal_id`): a SEAL's m_id and
+        // m_index are its census place past the hookups; m_list.size() all of them
+        let base = self.hookups.as_ref().map(|h| h.len() as i32);
+        let total = base.map_or(0, |b| b + self.seals.len() as i32);
+        if self.slice1.is_none() {
+            self.slice1 = Some(match base {
+                Some(_) => {
+                    let mut s = sim::glance::Slice::default();
+                    s.reset();
+                    for _ in 0..PRE_POSTTICKS {
+                        s.next(total, 1);
+                    }
+                    Ok(s)
+                }
+                None => Err("ai_slice1: the entities before the SEALs (the load's turrets and vehicles) not given".into()),
+            });
+        }
         for i in 0..self.ctls.len() {
             let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             // lane aigoto2: the AI master this controller follows, as its follow reads it
@@ -1868,7 +1892,20 @@ impl Free {
             });
             seat(Some(i), self);
             let Some(k) = self.ctls[i].as_mut() else { continue };
+            // (lane n48) the SEAL's m_id and m_index (the entity list: the hookups, then the census's SEALs)
+            let id = base.unwrap_or(0) + i as i32;
+            let alive = self.seals.get(i).is_none_or(|s| s.alive);
             if k.refused.is_some() {
+                // (lane n48) a refused AI's PreTick: asleep or dead it widens the window (known); awake, its glance's
+                // turn is not known -- the window lost when it holds the AI
+                if let Some(Ok(s)) = self.slice1.as_mut() {
+                    if k.asleep || k.snoozing || !alive {
+                        s.widen(id);
+                    } else if s.has(id) {
+                        let why = k.refused.clone().unwrap_or_default();
+                        self.slice1 = Some(Err(format!("ai_slice1: the turn of {} (refused: {why})", String::from_utf8_lossy(&self.seals[i].name))));
+                    }
+                }
                 // lane aigoto: a refused enemy's frame is not run -- its last out is not this frame's
                 if !navy {
                     self.follow.outs.remove(&i);
@@ -1885,10 +1922,20 @@ impl Free {
                 k.suspended_tick(dt);
                 // (lane aibody25) awake, or the AI switched off: PreTick's early return (`Ctl::pretick_held`)
                 if held && k.refused.is_none() {
+                    // (lane n48) PreTick's suspended arm: Widen(ai_slice0/1/4, m_id)
+                    if let Some(Ok(s)) = self.slice1.as_mut() {
+                        s.widen(id);
+                    }
                     if !navy {
                         self.follow.outs.remove(&i);
                     }
                     continue;
+                }
+            }
+            // (lane n48) PreTick's dead and asleep arms: Widen(ai_slice1, m_id)
+            if k.asleep || k.snoozing || !alive {
+                if let Some(Ok(s)) = self.slice1.as_mut() {
+                    s.widen(id);
                 }
             }
             if k.asleep || k.snoozing {
@@ -1975,6 +2022,12 @@ impl Free {
                         k.refused.get_or_insert(format!("EventTick's SetLookPosW(5): {e}"));
                     }
                 }
+            }
+            // (lane n48) SensorPreTick's glance, func_00558640, on ai_slice1's turn (`sim::glance`) -- an awake AI's
+            // (the free loop's AIs are all of bit 19: the constructor's, cleared only by a group started with cameras
+            // on and the surrender state, neither run here)
+            if alive && let Err(e) = slice_glance(&mut self.slice1, k, i, id, navy, &self.follow, maps, self.scan.as_ref(), &mut self.look_counts, rand) {
+                k.refused.get_or_insert(e);
             }
             if let Err(e) = sense(i)
                 && !self.aware_lost.contains_key(&i)
@@ -2616,6 +2669,10 @@ impl Free {
             // lane aibody6: a band's weapon kind taken there (func_0057D710 inside Tick); (lane ai4) its GetScript draws
             // are the body's Tick's, after its ScanTick (CZSealBody::Tick calls ctrl->Tick at its head): left to the host
             k.defer_takes();
+        }
+        // (lane n48) ai_posttick (task 10.7, after the entities' ticks): Next(m_list.size(), 1)
+        if let Some(Ok(s)) = self.slice1.as_mut() {
+            s.next(total, 1);
         }
         seat(None, self);
         self.apply_seq(z);
@@ -3735,6 +3792,126 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
     if let Some(e) = err {
         k.refused.get_or_insert(e);
     }
+}
+
+/// (lane n48) The `ai_posttick` passes between InitAi's Reset of `ai_slice1` and frame 0's PreTicks: three, so frame
+/// 0's window starts at entity 2 -- FITTED to cb-shoot-3's turns, not derived: with every AI suspended (each one's
+/// PreTick widens) the window's runs come every third frame, and the record's first ClearLook(9) run (frame 34, the
+/// follows' push) and every one after (1124, 1127's glance by SEAL 5, 1131) fall on frames 1 mod 3.
+const PRE_POSTTICKS: usize = 3;
+
+/// (lane n48) A fresh follow's `m_f4 < data_00650C38` before its first Tick: m_f4 is the heap's (CAiState::Create's
+/// new; the constructor's Z_PORT block clears the words beside it, not this one). The port's heap leaves it at 250 or
+/// more (or NaN): on cb-shoot-3's frame 34 all ten follows the script pushed (3-9, 22-24) took their glance's turn
+/// in the same frame as the push, before their first Tick, and each ClearLook(9)'d -- Virtual3C false with SIGNAL_0's
+/// flag 8 set. As lan::CD_HEAP, the port's value, said.
+const FOLLOW_F4_HEAP_CLOSE: bool = false;
+
+/// (lane n48) `GetAiState()->Virtual3C(ai)` for the glance: CAiState's true; CAiSBreach, CAiSGrenade and
+/// CAiSDeploy false; CAiSFollow's `m_f4 < data_00650C38 && (m_6c & 8)` (the distance to the master as its last
+/// Tick left it, the close range 250.0 -- the image's, no writer); CAiSGoto's `!(m_flags & 4)` is not carried.
+fn virtual3c(k: &sim::aitask::Ctl, follow: &FollowFree, i: usize) -> Result<bool, String> {
+    let top = k.stack.as_ref().map(|s| s.top()).ok_or("the glance: the AI's state stack not carried")?;
+    match top {
+        sim::stack::BREACH | sim::stack::DEPLOY | 27 => Ok(false),
+        sim::stack::FOLLOW => {
+            let f = follow.followers.get(&i).ok_or("the glance: CAiSFollow::Virtual3C -- the follow's words not carried")?;
+            let close = if f.st.f4_written { f.st.dist_master < 250.0 } else { FOLLOW_F4_HEAP_CLOSE };
+            Ok(close && f.st.m6c & 8 != 0)
+        }
+        sim::stack::GOTO => Err("the glance: CAiSGoto::Virtual3C (m_flags & 4) not carried".into()),
+        _ => Ok(true),
+    }
+}
+
+/// (lane n48) SensorPreTick's func_00558640 on `ai_slice1` (`sim::glance`): when the AI's index is in the window, the
+/// glance -- ClearLook(9) where it may not (bit 13, Virtual3C, mode 7), else its counts taken again once its cell
+/// moved and a look in the direction that rose most (SetLookDirW(9)) -- and the window widened when it did not look.
+/// With the window not known, the turn may or may not be the AI's: refused only where a turn would change
+/// something (an eligible AI whose cell moved since its counts, an ineligible one in look 9).
+#[allow(clippy::too_many_arguments)]
+fn slice_glance(
+    slice: &mut Option<Result<sim::glance::Slice, String>>,
+    k: &mut sim::aitask::Ctl,
+    i: usize,
+    id: i32,
+    navy: bool,
+    follow: &FollowFree,
+    maps: Option<&sim::aimap::AiMaps>,
+    scan: Option<&sim::scan::Consts>,
+    counts: &mut LookCounts,
+    rand: &mut dyn FnMut() -> i32,
+) -> Result<(), String> {
+    // m_aibit13 (InitAiBrain's for a Navy SEAL) && Virtual3C && m_3f4 != 7: an enemy's test stops at the bit
+    let eligible = |k: &sim::aitask::Ctl| -> Result<bool, String> { Ok(navy && virtual3c(k, follow, i)? && k.mode != 7) };
+    let loc = || -> Result<sim::aimap::Loc, String> {
+        follow.ai_valid.get(&i).copied().or_else(|| follow.followers.get(&i).and_then(|f| f.here)).ok_or_else(|| "the glance: the AI's m_mapLocValid not carried".to_string())
+    };
+    let look_mode = k.look.map(|l| l.mode as i32);
+    let s = match slice {
+        Some(Ok(s)) => s,
+        Some(Err(why)) => {
+            let e = eligible(k).map_err(|e| format!("{e} (and {why})"))?;
+            let acts = if e { loc().map_err(|e| format!("{e} (and {why})"))?.word() != k.glance.loc } else { look_mode == Some(9) };
+            return if acts { Err(format!("the glance's turn not known: {why}")) } else { Ok(()) };
+        }
+        None => return Err("ai_slice1 not made".into()),
+    };
+    if !s.has(id) {
+        return Ok(());
+    }
+    let turn = (|| -> Result<sim::glance::Turn, String> {
+        let e = eligible(k)?;
+        if !e {
+            return Ok(sim::glance::Turn::Clear);
+        }
+        let l = loc()?;
+        let row2 = follow.bodies.get(&i).map(|b| b.row2).ok_or("the glance: the AI's body (its matrix) not ticked")?;
+        let mut t = k.glance;
+        let inp = sim::glance::In { eligible: true, loc: l, map: maps.and_then(|m| m.map(l.map)), row2, look_mode: look_mode.unwrap_or(0) };
+        let r = sim::glance::glance(&mut t, &inp);
+        if matches!(r, sim::glance::Turn::Looked(_)) && look_mode.is_none() {
+            return Err("the glance: a direction rose -- the AI's look mode not carried".into());
+        }
+        k.glance = t;
+        Ok(r)
+    })();
+    let turn = match turn {
+        Ok(t) => t,
+        Err(e) => {
+            *slice = Some(Err(format!("ai_slice1: {e}")));
+            return Err(e);
+        }
+    };
+    let mut look = |k: &mut sim::aitask::Ctl, op: sim::goal::LookOp| -> Result<(), String> {
+        if k.look.is_none() {
+            return Ok(());
+        }
+        let sk = scan.ok_or("the glance's look: the look's constants not read")?;
+        let mut n = 0usize;
+        let mut rd = || {
+            n += 1;
+            rand()
+        };
+        let r = k.look_call(&sk.look, 9, &op, &mut rd).map(|_| ());
+        counts.draws += n;
+        r
+    };
+    match turn {
+        sim::glance::Turn::Clear => {
+            look(k, sim::goal::LookOp::Clear)?;
+            s.set_size(s.size + 1, s.total);
+        }
+        sim::glance::Turn::Quiet => s.set_size(s.size + 1, s.total),
+        sim::glance::Turn::Looked(dir) => {
+            s.count += 1;
+            counts.slice_looks += 1;
+            if let Some(dir) = dir {
+                look(k, sim::goal::LookOp::DirMap { dir })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// (lane n47) CanPushAiState(AI_STATE_AVOID, 0) (`sim::stack::can_push`) over the controller's stack as it stands, for
