@@ -1568,7 +1568,15 @@ impl Live {
         if o.flags & 0x400 != 0 && sl.flags & 0x400 == 0 && !rushing {
             note(&mut self.unapplied, "sound 64 (Bit16 && NotBit17 not read)");
         }
-        // m_event.Initalize(): the AI's event -- none handled while its hearing is computed (nothing met): no change
+        // m_event.Initalize(): the AI's own event made new (kind AIE_UNKNOWN, duration 0, the place zero) -- put in place
+        // before the next hearing frame's EventTicks, as SetAiEvent's. (lane n50) Was "no change": the hearing came later,
+        // and an own event taken before the sighting outlived it -- cb-shoot-5's able2 kept bravo1's callout (AIE_POINT,
+        // 1.5 s, heard at 1571) through its pursuit and looked at it at 1585 (SetLookPosW(5), two draws the record has
+        // not). Control N50_NO_EVENT_RESET=1. The event's m_bits (its seen bits) are read by nothing: the own event is
+        // never in the pool
+        if o.event_reset && std::env::var_os("N50_NO_EVENT_RESET").is_none() {
+            self.ai_events.push((census, sim::aievent::AIE_UNKNOWN, 0.0, [0.0; 3]));
+        }
         let own = self.own.entry(census).or_default();
         let tpos = self.ins.get(j).map_or([0.0; 3], |x| x.pos);
         if let Some(v) = o.own_visible {
