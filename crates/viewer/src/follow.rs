@@ -1719,6 +1719,20 @@ impl Scene {
                 self.ab.repels += 1;
             }
         }
+        // (lane n50) each follower's CSealCtrlAi::PostTick stance step, after every body's PreTick and Tick: m_state as its
+        // UpdateStance left it (a refused crouch included). A follower whose body did not tick here takes it at its next
+        // frame's head (`sim::followai::frame`)
+        if let Some(m) = self.mz.as_mut()
+            && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
+        {
+            for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
+                let Some(fo) = f.follow.followers.get_mut(&x.idx) else { continue };
+                if let Err(e) = sim::followai::post_tick_stance(fo, maps, x.play.player.body.stack.state as i32) {
+                    eprintln!("[ai9] {}: its PostTick's stance refused: {e}", x.name);
+                    x.refused = Some(e);
+                }
+            }
+        }
         // (lane aistate3) every 100 frames: each awake AI controller -- its stack, alertness band, speed and weapon kind, or
         // what refused it
         if let Some(x) = fl.first()

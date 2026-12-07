@@ -33,6 +33,9 @@ pub struct Follower {
     /// body tick (PostTickAll after this frame's TickAll) -- handed out on the next frame's Out (cb-die-1: SEALs 3-5's
     /// crouch at 61/65/69, the PostTick at 60/64/68)
     pub posttick_stance: Option<i32>,
+    /// (lane n50) PostTick's stance step not yet run: it reads the body's m_state as the body's PreTick (UpdateStance,
+    /// refusals included) and Tick left it, so it runs after the body's frame (`post_tick_stance`), not inside `frame`
+    pub post_due: Option<PostDue>,
     /// m_aibit2 where known (SetAiBit2 under GetAiAware() >= 2: the alertness not computed -- a write of true
     /// makes it unknown, a write of false leaves it false either way)
     pub bit2: Option<bool>,
@@ -128,6 +131,7 @@ impl Follower {
             asked: 0,
             m280: 0.0,
             posttick_stance: None,
+            post_due: None,
             bit2: Some(false),
             bit3: false,
             here: None,
@@ -650,11 +654,16 @@ pub(crate) fn alert_tick(
 /// the stack (m_10 bit 27) or a restrained SEAL outside the follow (a follower is in it). The target's test is read
 /// only when the target is seen: refused then (its vector and the AI bits 16/17 are the perception's).
 pub fn prone_room(maps: &AiMaps, here: Loc, al: &AlertIn) -> Result<bool, String> {
-    let m10 = al.stack_m10.ok_or("func_00562C80: the state stack's m_10 not computed")?;
+    prone_room_at(maps, here, al.stack_m10, al.target_seen)
+}
+
+/// `prone_room` on the words it reads (the stack's m_10, the target seen), kept for a PostTick run after the frame.
+pub fn prone_room_at(maps: &AiMaps, here: Loc, stack_m10: Option<u32>, target_seen: Option<bool>) -> Result<bool, String> {
+    let m10 = stack_m10.ok_or("func_00562C80: the state stack's m_10 not computed")?;
     if m10 & (1 << 27) != 0 {
         return Ok(true);
     }
-    if al.target_seen.ok_or("func_00562C80: the AI's target (func_0060A850) not computed")? {
+    if target_seen.ok_or("func_00562C80: the AI's target (func_0060A850) not computed")? {
         return Err("func_00562C80: a seen target's exposure test (its m_vec, m_distSq and AI bits 16/17) not written".into());
     }
     let barred = match maps.map(here.map).and_then(|m| m.cell(here)) {
@@ -748,6 +757,9 @@ pub fn frame(
         f.here = Some(l);
     }
     let here = f.here.ok_or("the follower's cell (m_mapLocValid) never found")?;
+    // (lane n50) the last frame's PostTick stance step if no pass after the body's frame ran it: the body as handed in
+    // is the one that frame's Tick left
+    post_tick_stance(f, maps, body.state)?;
     // the planner's task: the queued route planned (the records' answer the next frame); the template is the
     // master's snake by pointer in the game: its state now
     if f.path.template.is_some() {
@@ -1150,19 +1162,43 @@ pub fn frame(
     let (rm, rs) = if pushed { (1, crate::stack::AVOID) } else { (6, crate::stack::FOLLOW) };
     let a = crate::ai::ApproachIn { mode: rm, state: rs, look_mode: 0, thr: f.thr, goal, thr3: f.thr[3] };
     f.thr = crate::ai::approach(c.ai, &a, dt);
-    // PostTick: m_stance from the body's state, the asked stance once m_280 runs out (DoSetStance)
-    f.stance = match body.state {
-        0..=2 => body.state,
+    // PostTick: m_stance from the body's state, the asked stance once m_280 runs out (DoSetStance) -- (lane n50) after
+    // the body's frame (`post_tick_stance`): CSealCtrlAi::PostTick runs after every PreTick and Tick, so
+    // GetStanceFromState reads m_state as THIS frame's UpdateStance left it (the stand or crouch the last DoSetStance
+    // asked, taken or refused -- p11-dive-hf 1155/1156: SEAL 5's crouch taken, ours read the frame start's stand and
+    // asked again; 1167: SEAL 4's refused by func_00552EC0). Control N50_NO_POST_DUE=1: on the frame start's state here
+    let stance = f.posttick_stance.take();
+    f.post_due = Some(PostDue { dt, here, stack_m10: al.stack_m10, target_seen: al.target_seen });
+    if std::env::var_os("N50_NO_POST_DUE").is_some() {
+        post_tick_stance(f, maps, body.state)?;
+    }
+    Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: tick_fudge(6, fudge), fudge_w: fudge_w.unwrap_or([0.0; 3]) })
+}
+
+/// (lane n50) What PostTick's stance step reads that `frame` knew: its dT, m_mapLocValid, func_00562C80's words.
+#[derive(Clone, Copy, Debug)]
+pub struct PostDue {
+    pub dt: f32,
+    pub here: Loc,
+    pub stack_m10: Option<u32>,
+    pub target_seen: Option<bool>,
+}
+
+/// (lane n50) CSealCtrlAi::PostTick's stance step on the body's m_state after its frame: m_stance from the state
+/// (GetStanceFromState), then once m_280 runs out DoSetStance(m_stance_asked) (OVL2 0x562B70): prone only where
+/// func_00562C80 allows it, else a crouch; the stance kept, the asked one dropped (STANCE_NONE), m_280 0, the body's
+/// desired state set -- handed to the next frame's body (`posttick_stance`). Nothing due: nothing done.
+pub fn post_tick_stance(f: &mut Follower, maps: &AiMaps, state: i32) -> Result<(), String> {
+    let Some(d) = f.post_due.take() else { return Ok(()) };
+    f.stance = match state {
+        0..=2 => state,
         _ => f.stance,
     };
-    let stance = f.posttick_stance.take();
     if f.stance != f.asked && f.asked != -1 {
-        f.m280 -= dt;
+        f.m280 -= d.dt;
         if f.m280 < 0.0 {
-            // DoSetStance(m_stance_asked) (OVL2 0x562B70): prone only where func_00562C80 allows it, else a crouch;
-            // the stance kept, the asked one dropped (STANCE_NONE), m_280 0, the body's desired state set
             let mut s = f.asked;
-            if s == 2 && !prone_room(maps, here, al)? {
+            if s == 2 && !prone_room_at(maps, d.here, d.stack_m10, d.target_seen)? {
                 s = 1;
             }
             f.m280 = 0.0;
@@ -1171,7 +1207,7 @@ pub fn frame(
             f.posttick_stance = Some(s);
         }
     }
-    Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: tick_fudge(6, fudge), fudge_w: fudge_w.unwrap_or([0.0; 3]) })
+    Ok(())
 }
 
 /// (lane n46) The fudge velocity the body's ComputeNextPosition reads: CSealCtrlAi::Tick, at the head of the body's
