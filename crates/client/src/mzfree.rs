@@ -1910,7 +1910,7 @@ impl Free {
                 None => Err("ai_slice1: the entities before the SEALs (the load's turrets and vehicles) not given".into()),
             });
         }
-        for i in 0..self.ctls.len() {
+        'ais: for i in 0..self.ctls.len() {
             let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             // lane aigoto2: the AI master this controller follows, as its follow reads it
             let am = self.ctls[i].as_ref().and_then(|k| k.follow_master).filter(|&m| self.seals.get(m).is_some_and(|s| !s.player)).map(|m| {
@@ -1978,11 +1978,23 @@ impl Free {
                 }
             }
             // (lane n50) the dead arm returns there too (after func_005659E0, the viewer's `dead_tick` at the seat): no
-            // target look, no SensorPreTick, no movement (cb-shoot-5 1531: SEAL 7's AttackTick let-go pair was extra)
-            if k.asleep || k.snoozing || !alive {
+            // target look, no SensorPreTick, no movement (cb-shoot-5 1531: SEAL 7's AttackTick let-go pair was extra).
+            // But it returns TRUE: m_doPostTick stays set and CZSealBody::Tick calls ctrl->Tick on the corpse every frame
+            // (seal.cpp 2482, before its stateDead return) -- the Tick part below (cb-shoot-5 1584: Road1's refused
+            // under-fire push, `Q 19 .. al 0`, and the band's func_005605A0 kind-1 draw). An asleep AI's returns false.
+            let dead = !alive && std::env::var_os("N50_NO_DEAD_TICK").is_none();
+            if !dead && (k.asleep || k.snoozing || !alive) {
                 seat(Seat::Sense(i), self);
                 continue;
             }
+            if dead {
+                seat(Seat::Sense(i), self);
+            }
+            'pre: {
+            if dead {
+                break 'pre;
+            }
+            let Some(k) = self.ctls[i].as_mut() else { continue 'ais };
             // lane aigoto2: an awake AI's PreTick: InvalidateFollowParams -- the params stale, and with no follower the
             // snake path's update stopped (SetSnakePathUpdate(false, 50): the points emptied)
             if let Some(mf) = self.follow.ai_masters.get_mut(&i) {
@@ -2032,7 +2044,7 @@ impl Free {
                                 k.look_mode = None;
                                 k.refused.get_or_insert(format!("CSealCtrlAi::PreTick's target look: {e}"));
                                 seat(Seat::Sense(i), self);
-                                continue;
+                                continue 'ais;
                             }
                         }
                     }
@@ -2046,7 +2058,7 @@ impl Free {
             // SensorPreTick: AttackTick, the callout, EventTick, func_00558640's glance, the sightings): cb-shoot-3 1470,
             // Road1's look draw first, AttackTick's 0.25 TARGET/PURSUE chance the draw after it
             seat(Seat::Sense(i), self);
-            let Some(k) = self.ctls[i].as_mut() else { continue };
+            let Some(k) = self.ctls[i].as_mut() else { continue 'ais };
             {
                 // (lane aibody18) SensorPreTick's EventTick look (SetLookPosW(5) at the own event's place), after the target
                 // look as PreTick runs them; its SetDefaultLookParams draws on the game's stream here, with the target look's
@@ -2204,6 +2216,8 @@ impl Free {
                 // lane ai22: the target state AttackTick pushed (CAiStateStack::Tick: its own stack empty -- no plan is pushed
                 // live -- so its Tick; running, the stack's clock and its step clock by dT; done, the pop)
                 Some(sim::stack::TARGET) => {
+                    let stack_before = k.stack.as_ref().map(|s| s.kinds.clone());
+                    let mut popped = false;
                     let r = (|| -> Result<(), String> {
                         let mut st = k.starget.ok_or("the target state's words (pushed before this side kept them)")?;
                         let v = target(i)?;
@@ -2247,6 +2261,7 @@ impl Free {
                             }
                             k.splan = Some(p);
                         }
+                        popped = pop;
                         if pop {
                             // SIGNAL_1: its own stack PopAll'd (a plan still on it: Virtual14's end)
                             if let Some(mut p) = k.splan.take() {
@@ -2288,6 +2303,26 @@ impl Free {
                         }
                     } else if k.refused.is_none() && navy && !self.follow.bodies.contains_key(&i) {
                         k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame without a body".into());
+                    } else if k.refused.is_none()
+                        && popped
+                        && k.stack.as_ref().map(|s| s.top()) == Some(sim::stack::FOLLOW)
+                        && std::env::var_os("N50_NO_TARGET_FOLLOW").is_none()
+                    {
+                        // (lane n50) the target popped back to a follow (cb-shoot-5 1584: able2's `P - 12`, then `t mode 6`):
+                        // StateTick ticked the target, not the follow, and PreTick's dispatch is the follow's mode 6 (its
+                        // OnSignal(3)) in the same frame -- the follow frame with the stack the alert tick found, as the
+                        // avoidance's pop (lane n47). Control N50_NO_TARGET_FOLLOW=1
+                        let r = (|| -> Result<(), String> {
+                            if am.is_some() || !self.follow.bodies.contains_key(&i) {
+                                return Err("over a follow behind an AI master, or no body: not carried".into());
+                            }
+                            let before = stack_before.as_ref().ok_or("the state stack")?;
+                            let cg = Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) });
+                            follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg, None, Some((sim::stack::TARGET, before)))
+                        })();
+                        if let Err(e) = r {
+                            k.refused.get_or_insert(format!("CAiSTarget's pop to the follow: {e}"));
+                        }
                     }
                 }
                 // lane aibody12: the reload AttackTick pushed (CAiStateStack::Tick: its own stack first -- the hide plan's frame
@@ -2355,6 +2390,8 @@ impl Free {
                 // lane ai24: the pursuit AttackTick pushed (CAiStateStack::Tick: its own stack never pushed -- its Tick;
                 // running, the stack's clock by dT; done, the pop with SIGNAL_3 to the script under it)
                 Some(sim::stack::PURSUE) => {
+                    let stack_before = k.stack.as_ref().map(|s| s.kinds.clone());
+                    let mut popped = false;
                     let r = (|| -> Result<(), String> {
                         let mut st = k.spursue.ok_or("the pursuit's words (pushed before this side kept them)")?;
                         let v = target(i)?;
@@ -2397,6 +2434,7 @@ impl Free {
                                 self.follow.followers.get(&i).map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>())
                             );
                         }
+                        popped = pop;
                         if pop {
                             k.spursue = None;
                             let top = on_top_of(&self.follow, i);
@@ -2425,6 +2463,25 @@ impl Free {
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, target(i).map(|v| v.valid), dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
+                        }
+                    }
+                    // (lane n50) popped back to a follow (cb-shoot-5 1584: able2's and bravo1's `P - 12`, then `t mode 6`): the
+                    // follow's mode-6 dispatch in the same frame, as the target's pop
+                    if k.refused.is_none()
+                        && popped
+                        && k.stack.as_ref().map(|s| s.top()) == Some(sim::stack::FOLLOW)
+                        && std::env::var_os("N50_NO_TARGET_FOLLOW").is_none()
+                    {
+                        let r = (|| -> Result<(), String> {
+                            if am.is_some() || !self.follow.bodies.contains_key(&i) {
+                                return Err("over a follow behind an AI master, or no body: not carried".into());
+                            }
+                            let before = stack_before.as_ref().ok_or("the state stack")?;
+                            let cg = Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) });
+                            follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg, None, Some((sim::stack::PURSUE, before)))
+                        })();
+                        if let Err(e) = r {
+                            k.refused.get_or_insert(format!("CAiSPursue's pop to the follow: {e}"));
                         }
                     }
                 }
@@ -2627,6 +2684,9 @@ impl Free {
                     k.refused.get_or_insert("CSealCtrlAi::Tick: the state stack not computed".into());
                 }
             }
+            }
+            // (lane n50) the Tick part below is a dead AI's too ('pre's break): the controller found again past the seat
+            let Some(k) = self.ctls[i].as_mut() else { continue };
             // (lane aibody14) CSealCtrlAi::Tick's under-fire push (seal_ai.cpp 7697, after func_00561B90): m_underfire past
             // data_0064FDE8 and SHOTAT not on top -- PushAiState(SHOTAT, 0) (CanPushAiState(19, 0); its SIGNAL_0 is
             // CAiSShotAt::OnSignal(0): the stance noted, Random(0.05, 0.2), under the general alert the order anim), then
@@ -2650,7 +2710,7 @@ impl Free {
                         _ => return Ok(()),
                     };
                     let held = k.script.as_ref().is_some_and(|s| s.f.w.hold) && st.kinds.contains(&sim::stack::SCRIPT);
-                    let pi = sim::stack::PushIn { bits: (k.asleep as u32) << 8 | (k.snoozing as u32) << 9, alive: true, m14: (held as u32) << 2, stun: false, script: None, own_rec: None };
+                    let pi = sim::stack::PushIn { bits: (k.asleep as u32) << 8 | (k.snoozing as u32) << 9, alive, m14: (held as u32) << 2, stun: false, script: None, own_rec: None };
                     let script = k.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, k.aware.band() as i32));
                     let ok = sim::stack::can_push(SHOTAT, 0, &st, &pi, || sim::stack::own_can_push(st.top(), SHOTAT, script))?;
                     let pushed = if ok {
@@ -2703,7 +2763,7 @@ impl Free {
                         self.shotat_pushes += 1;
                     } else {
                         let delay = c.aware_delay();
-                        k.aware.set_band(sim::aware::Who { asleep15: false, alive: true }, sim::aware::DIRECTION, -1.0, navy, delay).map_err(|e| e.to_string())?;
+                        k.aware.set_band(sim::aware::Who { asleep15: false, alive }, sim::aware::DIRECTION, -1.0, navy, delay).map_err(|e| e.to_string())?;
                         k.underfire.value = 0.0;
                         k.underfire.goal = 0.0;
                         k.m730 = None;
@@ -2715,9 +2775,9 @@ impl Free {
                     k.refused.get_or_insert(format!("PushAiState(SHOTAT): {e}"));
                 }
             }
-            // Tick's alertness part (the AI alive: no death is computed in the free loop; awake, so bit 15's guard is off)
+            // Tick's alertness part (awake, so bit 15's guard is off; (lane n50) a dead AI's too: SetAiAware's own arm)
             if k.refused.is_none()
-                && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive: true }, navy, dt)
+                && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive }, navy, dt)
             {
                 k.refused.get_or_insert(e);
             }
@@ -4771,6 +4831,19 @@ impl crate::mzanim::Mission {
             let h = f.hookups.clone().unwrap_or_default();
             let extra: Vec<u32> = f.lan_remote.into_iter().collect();
             kill_seal(&mut self.z, &mut f.seals, &h, &extra, i, !f.lan_client);
+            // (lane n50) CSealCtrlAi::OnDeath's SetAiAware(0.0f, 3): value and goal to none (the next Tick finds the band
+            // changed against the alert valve: func_005604C0). Its asleep guard (IsSleeping && bit 15) is not carried:
+            // an asleep AI's death refuses. Control N50_NO_DEATH_AWARE=1
+            if std::env::var_os("N50_NO_DEATH_AWARE").is_none()
+                && !f.seals[i].player
+                && let Some(Some(k)) = f.ctls.get_mut(i)
+            {
+                if k.asleep {
+                    k.refused.get_or_insert("CSealCtrlAi::OnDeath's SetAiAware(0, 3) on an asleep AI: bit 15 not carried".into());
+                } else {
+                    k.aware.set_value(sim::aware::Who { asleep15: false, alive: false }, 0.0, 3);
+                }
+            }
             if !known && !f.lan_client {
                 for t in 0..32 {
                     let v = self.z.valve_create(format!("aiteam_{t:02}").as_bytes(), 2);

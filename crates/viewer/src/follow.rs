@@ -2287,6 +2287,18 @@ impl Scene {
             let sets = x.take_sets.get_or_insert_with(|| std::sync::Arc::new(x.play.setup.sets.clone())).clone();
             let mut n = 0;
             for &w in ws {
+                let w = if w == KIND1_DRAW {
+                    let r = m.draw();
+                    let f = m.free.as_mut().ok_or("no free loop")?;
+                    let c = f.ai_consts.ok_or("the AI's constants not read")?;
+                    let k = f.ctls.get_mut(x.idx).and_then(|k| k.as_mut()).ok_or("its controller")?;
+                    match k.kind1_drawn(&c, r)? {
+                        Some(w) => w,
+                        None => continue,
+                    }
+                } else {
+                    w
+                };
                 let reps: Vec<i32> = x.play.player.body.stack.blends.iter().rev().filter_map(|b| b.anims.first().map(|a| a.id as i32)).collect();
                 let plan = sim::aitask::TakePlan::of(sets.clone(), x.play.setup.set, reps);
                 let d = (plan.0)(w, &mut || m.draw())?;
@@ -2625,6 +2637,10 @@ pub(crate) struct PreIn<'a> {
     pub refused: Option<&'a String>,
 }
 
+/// (lane n50) A tick take that is func_005605A0(kind 1)'s draw first ([`sim::aitask::Effect::TickKind1`]): the weapon
+/// it picks is known only once drawn, in the body's Tick ([`Scene::tick_take`]).
+pub(crate) const KIND1_DRAW: i32 = i32::MIN;
+
 /// (lane ai5) Controller `j`'s effects for its body taken off it (the rest kept); `keep_tick`: CSealCtrlAi::Tick's band
 /// takes (`TickTake`) left on it for the body's Tick, else handed back as the second.
 pub(crate) fn drain_fx(f: &mut client::mzfree::Free, j: usize, keep_tick: bool) -> Option<(BodyFx, Vec<i32>)> {
@@ -2642,6 +2658,13 @@ pub(crate) fn drain_fx(f: &mut client::mzfree::Free, j: usize, keep_tick: bool) 
                 return true;
             }
             tt.push(*w);
+            false
+        }
+        sim::aitask::Effect::TickKind1 => {
+            if keep_tick {
+                return true;
+            }
+            tt.push(KIND1_DRAW);
             false
         }
         // (lane aibody6) ai::STANCE's Begin: DoSetStance's m_desiredState and SetDesiredStance's m_desiredStance

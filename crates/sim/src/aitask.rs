@@ -248,6 +248,10 @@ pub enum Effect {
     /// func_0058C5D0 -> func_0057D710): the body's Tick runs ctrl->Tick at its head, so its GetScript draws come after
     /// that SEAL's ScanTick, on the body as its PreTick left it -- the host draws and takes it there
     TickTake(i32),
+    /// (lane n50) func_005604C0's func_005605A0(kind 1) out of a group (CSealCtrlAi::Tick's band 0): `(float)rand() *
+    /// 4.656613e-10f <= 0.5` picks kind 2, else 3, then the kind's take -- drawn where [`Effect::TickTake`] is (the
+    /// body's Tick, ctrl->Tick at its head); the host draws and calls [`Ctl::kind1_drawn`]
+    TickKind1,
     /// lane aibody9: CAiSFollow::OnSignal(2 or 3) on the host's follow words -- 2: the path's m_20 bit 0 off,
     /// SetDoAiMapCollide(true), m_master 0 (and the CAiState::Signal SIGNAL_2 part's SetAiBit2(false)); 3: the path's
     /// m_20 bit 0 on (SetFlags(1, 0)), UpdatePhase(0), SetDoAiMapCollide(false), m_master 0. The modes are the
@@ -667,6 +671,19 @@ impl Ctl {
         }
     }
 
+    /// (lane n50) [`Effect::TickKind1`] drawn (`r` the game's rand): func_005605A0(2 or 3) -- the weapon to take now
+    /// (its [`Effect::TakeWeapon`] handed back, not left), or none (the SEAL already in that kind's anim, or a negative one)
+    pub fn kind1_drawn(&mut self, c: &Consts, r: i32) -> Result<Option<i32>, String> {
+        let kind = if r as f32 * 4.656_613e-10f32 <= 0.5 { 2 } else { 3 };
+        if !self.weapon_kind(c, kind, false)? {
+            return Ok(None);
+        }
+        match self.effects.pop() {
+            Some(Effect::TakeWeapon(w, None)) => Ok(Some(w)),
+            _ => Err("func_005605A0(kind 1): its take not the last effect".into()),
+        }
+    }
+
     pub fn draw_takes(&mut self, rand: &mut dyn FnMut() -> i32) {
         let Some(p) = self.take_plan.clone() else { return };
         let mut err = None;
@@ -808,9 +825,12 @@ impl Ctl {
             if band == 0 {
                 let k = self.weapon_kind_kept.ok_or("func_005604C0: m_weapon_kind never written (the allocator's)")?;
                 if k == 1 && !grouped {
-                    return Err("func_005604C0: func_005605A0(kind 1)'s 2-or-3 draw (its place in the stream not computed here)".into());
+                    // (lane n50) func_005605A0(kind 1)'s 2-or-3 Rand01 is drawn in the body's Tick with the takes
+                    // ([`Effect::TickKind1`], [`Ctl::kind1_drawn`])
+                    self.effects.push(Effect::TickKind1);
+                } else {
+                    self.weapon_kind(c, k, grouped)?;
                 }
-                self.weapon_kind(c, k, grouped)?;
             } else {
                 let a = if band == 1 { 4 } else { 5 };
                 // func_00560540: the kind of the body's weapon (the first of data_0066AD00 it is; 2 and 3 read as 1; else 0)
