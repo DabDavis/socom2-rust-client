@@ -2243,6 +2243,9 @@ impl Player {
                 root_tests: 0,
                 root_agree: 0,
             };
+            // (lane n50) an AI's dive inputs (UpdateStance's func_0057E540): m_velW the last tick's, the root's height the
+            // last pose's
+            s.dive_in = crate::machine::DiveIn(s.ai.0.then(|| (self.vel_w, env.ps.parts.id("skel_root").and_then(|i| env.ps.parts.part(i)).map(|p| p.pos[1]))));
             s.update_stance(cx, &mut env)?;
             env.ps.sync(&s.stack.log)?;
         }

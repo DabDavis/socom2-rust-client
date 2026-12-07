@@ -37,6 +37,17 @@ impl PartialEq for AiCtl {
     }
 }
 
+/// (lane n50) What an AI's UpdateStance dive (func_0057E540 in place of Prone) reads beyond the machine: m_velW (the
+/// last tick's) and the posed root's height (m_fac), handed in before PreTick. Not state the record holds: always equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiveIn(pub Option<([f32; 3], Option<f32>)>);
+
+impl PartialEq for DiveIn {
+    fn eq(&self, _: &DiveIn) -> bool {
+        true
+    }
+}
+
 /// (lane n37) The ZAnims the body's archive callbacks started (CZBodyAnimBlend::CallbackTick: `ActivateArg(1, 2,
 /// root's parent node)`), by name, in the order the tick made them -- the caller's to start and drain. Not state the
 /// record holds: always equal.
@@ -57,6 +68,8 @@ pub struct Body {
     /// refuses the AI's five anims and PistolStand2Prone
     pub ai: AiCtl,
     pub zcalls: ZCalls,
+    /// (lane n50) the AI's dive inputs for UpdateStance (`DiveIn`)
+    pub dive_in: DiveIn,
     /// The blends, the interpolations and `m_state` (`stack.state`).
     pub stack: Stack,
     /// (lane pplayer9) `m_iszooming` (CanFire's test): the player's zoom's (`Player::zoom`), copied
@@ -2052,7 +2065,9 @@ impl Body {
         Ok(false)
     }
 
-    /// `UpdateStance()` (PreTick, a player's: the AI's prone choice refused).
+    /// `UpdateStance()` (PreTick; seal.cpp 0x552D60). (lane n50) Prone for an AI SEAL (IsAi) that func_00584B00 allows
+    /// is func_0057E540's dive in place of Prone (p11-dive-hf 1655: bravo2's prone ask at a run, anim 0x3DEF08 and its
+    /// velocity kept); its inputs (`dive_in`) not handed in: refused. Control N50_NO_AI_DIVE=1: Prone, as before.
     pub fn update_stance(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
         let want = self.desired_state;
         if !self.may_take(cx, env, want)? {
@@ -2071,7 +2086,13 @@ impl Body {
             }
             PRONE => {
                 self.stance_changed = true;
-                self.prone(cx)?;
+                if self.ai.0 && std::env::var_os("N50_NO_AI_DIVE").is_none() && self.dive_may(cx)? {
+                    let (vel_w, root_y) = self.dive_in.0.ok_or("UpdateStance's AI dive: m_velW / the root not handed in")?;
+                    self.fall.vel_w = vel_w;
+                    self.dive(cx, root_y.ok_or("the AI dive's m_fac: no posed root")?)?;
+                } else {
+                    self.prone(cx)?;
+                }
                 self.stack.state = PRONE;
             }
             _ => {}
