@@ -3195,7 +3195,11 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
 }
 
 /// CTSound::Tick: the sound picked (a draw over the "name" items), played at the SEAL -- or the named entity's --
-/// once; a blocking one waits for its instance.
+/// once; a blocking one waits for its instance. (lane n50) That wait is ONE tick on the port: its silent sound
+/// server answers a play command's handle 0 before the next tick (`client::jukebox`'s IsPlaying), and with no
+/// instance at all (the alertness above the task's, no such sound) `!m_started && m_blocking && m_inst` is false
+/// -- either way the second tick is done. (cb-shoot-5's Roadwatch1_start: its blocking ^M51_117 at 1699, the HOLD
+/// after it drawn at 1701; refused before, the script stalled for the rest of the record.)
 fn sound_tick(block: &mut [u8], dt: &mut f32, seal: Option<usize>, h: &mut dyn Host) -> Result<bool, String> {
     need(block, 0x10, "SOUND")?;
     let w = rd32(block, 8);
@@ -3216,27 +3220,30 @@ fn sound_tick(block: &mut [u8], dt: &mut f32, seal: Option<usize>, h: &mut dyn H
         if !ent.is_empty() {
             who = h.entity_by_name(&ent).and_then(|e| e.seal);
         }
-        if let Some(s) = who {
-            let alive = h.alive(s).ok_or("ai::SOUND: the SEAL alive not computed")?;
-            if alive {
-                let plays = if h.ctl(s).is_some() { h.aware(s).map(|a| a <= aware_max as i32) } else { Some(true) };
-                if blocking {
-                    return Err("ai::SOUND blocking: the sound instance (CSndInstance) not kept here".into());
-                }
-                if plays != Some(false) {
-                    let flat = w & 4 != 0 || h.player_seal() == Some(s);
-                    h.sound_play(Some(s), &name, w & 2 != 0, flat, plays.is_none().then_some(aware_max as u8));
-                }
-                if let Some(ai) = h.ctl(s) {
-                    ai.effects.push(Effect::Sound { name, plays });
-                    if event != 0 && plays != Some(false) {
-                        ai.refuse("ai::SOUND's event: func_0055FEE0 (the voice event: not run here)".into());
-                    }
+        let alive = match who {
+            Some(s) => h.alive(s).ok_or("ai::SOUND: the SEAL alive not computed")?,
+            None => false,
+        };
+        let old = std::env::var_os("N50_NO_SND_BLOCK").is_some();
+        if let (Some(s), true) = (who, alive) {
+            let plays = if h.ctl(s).is_some() { h.aware(s).map(|a| a <= aware_max as i32) } else { Some(true) };
+            if blocking && old {
+                return Err("ai::SOUND blocking: the sound instance (CSndInstance) not kept here".into());
+            }
+            if plays != Some(false) {
+                let flat = w & 4 != 0 || h.player_seal() == Some(s);
+                h.sound_play(Some(s), &name, w & 2 != 0, flat, plays.is_none().then_some(aware_max as u8));
+            }
+            if let Some(ai) = h.ctl(s) {
+                ai.effects.push(Effect::Sound { name, plays });
+                if event != 0 && plays != Some(false) {
+                    ai.refuse("ai::SOUND's event: func_0055FEE0 (the voice event: not run here)".into());
                 }
             }
-        } else if ent.is_empty() && w & 4 != 0 && blocking {
+        } else if ent.is_empty() && w & 4 != 0 && blocking && old && who.is_none() {
             return Err("ai::SOUND blocking: the sound instance (CSndInstance) not kept here".into());
-        } else if ent.is_empty() && w & 4 != 0 {
+        } else if ent.is_empty() && w & 4 != 0 && (!old || who.is_none()) {
+            // the game's `else if (!ent || !*ent)`: no SEAL, or the task's own SEAL dead -- a broadcast played flat
             h.sound_play(None, &name, w & 2 != 0, true, None);
         }
         wr32(block, 8, rd32(block, 8) & !0x100);
