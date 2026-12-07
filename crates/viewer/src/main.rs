@@ -1951,6 +1951,9 @@ impl Scene {
         // PreTick, the walk run, the Tick on what it left (m51bs's otc_init: the controllers off, the menu state 5)
         let split = self.mz.as_ref().is_some_and(|m| m.free.is_some());
         p.split_pre = split;
+        // (lane n50) the player's HandleBloodDrip at the PrePostTick pass, after the followers' Ticks (below). Control
+        // N50_NO_BLOOD_LATER=1
+        p.player.blood_later = split && std::env::var_os("N50_NO_BLOOD_LATER").is_none();
         // (lane pplayer19) PickVariant's rand() is the game's one stream: the player's draws taken from the world's
         // (the walk's and the AIs') at its place in the frame, not a stream of its own
         let rand_in = |p: &mut play::Play, mz: &Option<client::mzanim::Mission>| {
@@ -2350,6 +2353,16 @@ impl Scene {
             let pos0: Vec<(usize, [f32; 3])> = self.followers.iter().map(|x| (x.idx, x.play.player.pos)).collect();
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
+            // (lane n50) the player's PrePostTick's HandleBloodDrip: every body's Tick ran first (entity_tick), so its draws
+            // follow theirs (p14-lift-2 1517: SEAL 23's ScanTick draw, then the drip's three)
+            if p.player.blood_due.is_some() {
+                let h = self.combat.as_ref().and_then(|c| c.player_health());
+                rand_in(p, &self.mz);
+                if let Err(e) = p.player.blood_drip_later(h) {
+                    p.refused.get_or_insert(e);
+                }
+                rand_out(p, &mut self.mz, "PrePostTick");
+            }
             self.ai_kit_drops();
             // (lane n50) each AI body's archive callbacks (CZBodyAnimBlend::CallbackTick in its Tick_0: cold_breath, a death
             // anim's vomit_blood, seal_thud, toss_radio), queued for the next walk as the player's are (`body_zcalls`): every

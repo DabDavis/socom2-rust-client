@@ -632,6 +632,13 @@ pub struct Player {
     pub steps: Steps,
     /// (lane n50) HandleBloodDrip's state ([`BloodDrip`]); `None`: not modelled (no draws -- a record-seeded body).
     pub blood: Option<BloodDrip>,
+    /// (lane n50) the caller runs HandleBloodDrip itself (`blood_drip_later`), after the other bodies' Ticks: the game ticks
+    /// every entity's Tick (entity_tick) before any PrePostTick, and the drip's draws come after theirs (p14-lift-2 1517:
+    /// SEAL 23's ScanTick draw, then the player's drip). False: in the tick, as before.
+    pub blood_later: bool,
+    /// (lane n50) PrePostTick reached its HandleBloodDrip this frame (its dT): the caller's `blood_drip_later` runs only then
+    /// -- PrePostTick returns early on many frames (m_f40, a dead body: p12's player after its landing death)
+    pub blood_due: Option<f32>,
     /// (lane ai7) HandleWater's ripple anims as SealProcessAltitude asks them since the caller last drained them (the
     /// anims are the mission's ZAnim's: `client::mzfree`'s `seal_water`).
     pub water: Vec<Water>,
@@ -1215,6 +1222,8 @@ impl Player {
             online_moved: 0,
             steps: Steps::default(),
             blood: None,
+            blood_later: false,
+            blood_due: None,
             water: vec![],
             node_quat: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
@@ -1411,6 +1420,8 @@ impl Player {
             online_moved: 0,
             steps: Steps::default(),
             blood: None,
+            blood_later: false,
+            blood_due: None,
             water: vec![],
             node_quat: None,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
@@ -1573,6 +1584,15 @@ impl Player {
     /// range lost, `min + r * (max - max)`) and the decal applied (ApplyDecal: not modelled -- it draws nothing). The
     /// altitude's node: none after TeleportTo (no polygon, region -1), a polygon's with a flag word; a ground with no
     /// polygon otherwise (a SEAL's node or none) is refused.
+    /// (lane n50) HandleBloodDrip run by the caller at the PrePostTick pass (`blood_later`), on the health the tick left.
+    pub fn blood_drip_later(&mut self, health: Option<crate::damage::Health>) -> R<()> {
+        let Some(dt) = self.blood_due.take() else { return Ok(()) };
+        let keep = std::mem::replace(&mut self.body.fall_health, health);
+        let r = self.blood_drip(dt);
+        self.body.fall_health = keep;
+        r
+    }
+
     fn blood_drip(&mut self, dt: f32) -> R<()> {
         let Some(b) = self.blood.as_mut() else { return Ok(()) };
         if self.online.is_some() || self.remote {
@@ -3092,8 +3112,12 @@ impl Player {
         out.d = Some(self.snap());
         // (lane snd7) HandleSealStep (after the kit's Tick and TickStun): an observation for the sound
         self.seal_step(st, vu0, inp)?;
-        // (lane n50) HandleBloodDrip, PrePostTick's last call
-        self.blood_drip(dt)?;
+        // (lane n50) HandleBloodDrip, PrePostTick's last call (or the caller's, after the other bodies' Ticks)
+        if !self.blood_later {
+            self.blood_drip(dt)?;
+        } else {
+            self.blood_due = Some(dt);
+        }
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
         // (lane ai13) m_altitude_characters (CollidePlayers met a prone or dead SEAL upright) puts the characters
