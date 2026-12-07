@@ -3400,8 +3400,11 @@ mod ai6_tests {
         k.aware_tick(&c, who, false, 0.1).unwrap();
         assert_eq!((k.alert_band, k.weapon, k.weapon_kind_kept), (3, 1, Some(1)));
         k.aware.decay = crate::aware::Decay { value: 0.0, goal: 0.0, exponential: false };
-        // kind 1 kept: its 2-or-3 draw is refused here
-        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("draw")));
+        // kind 1 kept: its 2-or-3 draw is the body's Tick's (lane n50 WIP 13: `Effect::TickKind1`, `Ctl::kind1_drawn`)
+        k.effects.clear();
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!(k.alert_band, 0);
+        assert!(matches!(k.effects.last(), Some(Effect::TickKind1)));
         k.alert_band = 3;
         k.weapon_kind_kept = Some(4);
         k.aware_tick(&c, who, false, 0.1).unwrap();
