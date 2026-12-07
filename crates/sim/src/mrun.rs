@@ -282,6 +282,9 @@ impl Env for PoseEnv<'_, '_> {
     fn probe_54d620(&mut self, b: &Body, back: f32, a: f32, h: f32) -> R<bool> {
         self.inner.probe_54d620(b, back, a, h)
     }
+    fn clear_1120(&mut self) {
+        self.inner.clear_1120()
+    }
     fn head_room(&mut self, b: &Body) -> R<bool> {
         self.inner.head_room(b)
     }

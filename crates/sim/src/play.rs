@@ -523,6 +523,9 @@ pub struct Player {
     /// `m_1100` (the step's held ground hit: its point and normal), `m_1120`'s node set.
     pub h1100: Option<(P, P)>,
     pub h1120: bool,
+    /// (lane n50) `m_1120` as this side keeps it live (func_005B0BB0 from func_0054D620's first ray, let go by
+    /// func_0054A3D0 or the prone probe): its point and normal. `h1120` stays a record's word for the record paths.
+    pub m1120: Option<(P, P)>,
     pub look: Look,
     pub gate: record::Gate,
     pub cut: record::Cut,
@@ -639,6 +642,12 @@ pub struct Player {
     /// (lane n50) PrePostTick reached its HandleBloodDrip this frame (its dT): the caller's `blood_drip_later` runs only then
     /// -- PrePostTick returns early on many frames (m_f40, a dead body: p12's player after its landing death)
     pub blood_due: Option<f32>,
+    /// (lane n50) func_0054D620's bodies: the other SEALs' posed trees its two rays walk (the word's bit 16, the record's
+    /// `[di] B 50002 64`), as the frame's PreTickAll finds them -- every PreTick runs before any Tick, so the last frame's
+    /// poses and places. Set by the caller each frame (`Err`: a body near not posed here, refused when the probe is
+    /// asked); `None`: no caller gives them (the rays walk no body, as before). p11-dive-hf 1167: SEAL 3's hips 2.9
+    /// ahead refused SEAL 4's crouch for a frame.
+    pub pre_chars: Option<Result<Vec<gamez::node::Node>, &'static str>>,
     /// (lane ai7) HandleWater's ripple anims as SealProcessAltitude asks them since the caller last drained them (the
     /// anims are the mission's ZAnim's: `client::mzfree`'s `seal_water`).
     pub water: Vec<Water>,
@@ -776,9 +785,12 @@ struct PlayEnv<'a, 'w> {
     hips: Option<P>,
     /// The head part's PartInSpace (the last pose's), for func_0057F150.
     head: Option<P>,
-    /// func_0054D620's first hit kept as `m_1120` (func_005B0BB0).
-    hit_1120: Option<bool>,
+    /// func_0054D620's first hit kept as `m_1120` (func_005B0BB0): `Some(hit)` once a probe ran (its first ray's first
+    /// solid hit, point and normal, or none), for the caller to keep ([`Player::m1120`]).
+    hit_1120: std::rc::Rc<std::cell::Cell<Option<Option<(P, P)>>>>,
     rays: usize,
+    /// (lane n50) func_0054D620's bodies ([`Player::pre_chars`]).
+    chars: Option<Result<Vec<gamez::node::Node>, &'static str>>,
 }
 
 impl Env for PlayEnv<'_, '_> {
@@ -835,21 +847,44 @@ impl Env for PlayEnv<'_, '_> {
         let d1 = self.vu0.apply(&Quat(q), d1).ok_or("CQuat::Apply")?;
         let tip0 = add(pos, d0);
         let tip1 = add(from, d1);
+        // (lane n50) di0/di1 as the record's `[di] B 50002 64`: type 2 with the characters' bit (16) -- the other SEALs'
+        // bodies are met (p11-dive-hf 1167: SEAL 3's hips) -- in a 64-hit buffer; m_Node the SEAL's own (left out of
+        // `chars`). Without bodies from the caller (`None`) the rays walk none, as before
+        let control = std::env::var_os("N50_NO_PROBE_CHARS").is_some();
+        let word0 = if control { 2 } else { 0x50002 };
+        let buf = if control { 256 } else { 64 };
+        let chars = match self.chars.as_ref().filter(|_| !control) {
+            Some(Ok(n)) => Some(n.clone()),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
         let mut sets = vec![
-            Set { word0: 2, tail: pos, tip: tip0, buf: 256, mask: u32::MAX, ignore: Some(b"player".to_vec()), hits: vec![] },
-            Set { word0: 2, tail: from, tip: tip1, buf: 256, mask: u32::MAX, ignore: Some(b"player".to_vec()), hits: vec![] },
+            Set { word0, tail: pos, tip: tip0, buf, mask: u32::MAX, ignore: Some(b"player".to_vec()), hits: vec![] },
+            Set { word0, tail: from, tip: tip1, buf, mask: u32::MAX, ignore: Some(b"player".to_vec()), hits: vec![] },
         ];
+        let held = chars.map(|n| {
+            let before = std::mem::take(&mut self.col.chars);
+            self.col.set_chars(n);
+            before
+        });
         self.col.batch(self.vu0, &mut sets, &[std::ptr::null(), std::ptr::null()]);
+        if let Some(before) = held {
+            self.col.chars = before;
+        }
         self.rays += 2;
         let m = self.col.materials.ok_or("the materials")?;
         let solid = |h: &Hit| {
             let mat = m.ex(m.of_poly(h.material()));
             !(mat.volumetric || mat.liquid || (mat.penetration == 1.0 && !mat.pickup))
         };
-        let h0 = sets[0].hits.iter().any(solid);
+        // func_005AB590: each ray's FIRST solid hit in the walk's order (its nearest-so-far is never kept)
+        let h0 = sets[0].hits.iter().find(|h| solid(h)).map(|h| (h.pos, h.norm));
         let h1 = sets[1].hits.iter().any(solid);
-        self.hit_1120 = Some(h0);
-        Ok(h0 || h1)
+        self.hit_1120.set(Some(h0));
+        Ok(h0.is_some() || h1)
+    }
+    fn clear_1120(&mut self) {
+        self.hit_1120.set(Some(None));
     }
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
         crate::mrun::slope(b, self.quat, self.norm, self.water, self.slack, z, x)
@@ -1175,6 +1210,7 @@ impl Player {
             },
             h1100: pp.held[0].then_some((pq.m_1100_pos, pq.m_1100_norm)),
             h1120: pp.held[1],
+            m1120: None,
             ai_look: None,
             blink: None,
             look: Look {
@@ -1224,6 +1260,7 @@ impl Player {
             blood: None,
             blood_later: false,
             blood_due: None,
+            pre_chars: None,
             water: vec![],
             node_quat: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
@@ -1367,6 +1404,7 @@ impl Player {
             alt: Ground { pos: c.place, norm: [0.0, 1.0, 0.0], flags: 0, region: u32::MAX },
             h1100: None,
             h1120: false,
+            m1120: None,
             ai_look: None,
             blink: None,
             look: Look { animate_me: true, interpolate: true, lean: false, recoil_on: false, recoil: 0.0, look_dir: [0.0, 0.0, -1.0], look_done: true },
@@ -1422,6 +1460,7 @@ impl Player {
             blood: None,
             blood_later: false,
             blood_due: None,
+            pre_chars: None,
             water: vec![],
             node_quat: None,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
@@ -2177,6 +2216,7 @@ impl Player {
             .map(|x| x.0);
         // PreTick: UpdateStance, the peek's step, WeaponsTick, the throttle cuts
         let top_dead = s.stack.top().is_some_and(|t| t.state == 8);
+        let out_1120 = std::rc::Rc::new(std::cell::Cell::new(None));
         if !body_dead && !top_dead {
             let inner = PlayEnv {
                 col: &mut *col,
@@ -2189,8 +2229,9 @@ impl Player {
                 norm: self.alt.norm,
                 hips,
                 head,
-                hit_1120: None,
+                hit_1120: out_1120.clone(),
                 rays: 0,
+                chars: self.pre_chars.clone(),
             };
             let mut env = PoseEnv {
                 inner: Box::new(inner),
@@ -2204,6 +2245,9 @@ impl Player {
             };
             s.update_stance(cx, &mut env)?;
             env.ps.sync(&s.stack.log)?;
+        }
+        if let Some(h) = out_1120.get() {
+            self.m1120 = h;
         }
         if !body_dead && !top_dead {
             s.peek_step(cx)?;
@@ -2338,6 +2382,7 @@ impl Player {
             s.wep_w = w;
         }
         let turns0 = s.turn_setups;
+        let out_1120 = std::rc::Rc::new(std::cell::Cell::new(None));
         {
             let inner = PlayEnv {
                 col: &mut *col,
@@ -2350,8 +2395,9 @@ impl Player {
                 norm: self.alt.norm,
                 hips,
                 head,
-                hit_1120: None,
+                hit_1120: out_1120.clone(),
                 rays: 0,
+                chars: self.pre_chars.clone(),
             };
             let mut env = PoseEnv {
                 inner: Box::new(inner),
@@ -2403,6 +2449,9 @@ impl Player {
                 }
                 b.blink_tick(vu0, s.m_2e0, st.blink)?;
             }
+        }
+        if let Some(h) = out_1120.get() {
+            self.m1120 = h;
         }
         keep(&mut self.rand, &mut out);
         let ps = &mut self.ps;
@@ -2591,7 +2640,8 @@ impl Player {
                 pos_w: self.pos,
                 along,
             };
-            if let Some(p) = crate::pose::foot_pin(&ps.parts, vu0, &mut ps.pin, &pin)? {
+            let fp = crate::pose::foot_pin(&ps.parts, vu0, &mut ps.pin, &pin)?;
+            if let Some(p) = fp {
                 f44 = p;
             }
         }
@@ -2654,6 +2704,7 @@ impl Player {
             alt_norm: self.alt.norm,
             hit_1100: self.h1100,
             hit_1120: self.h1120,
+            hit_1120_at: self.m1120,
             animset_44d410: false,
             vel_w: self.vel_w,
             m_1344: self.m_1344,
@@ -2714,6 +2765,22 @@ impl Player {
         let tail = crate::step::cnp_tail_push(&ci, &st.dy, st.mats, col, vu0)?;
         let f44 = tail.f44;
         s.fall.m_1350 = tail.m_1350;
+        // (lane n50) func_0054A3D0's tail: SetWeaponState(2), the controller's WEP_TIMER Restart (its period) and RunOut
+        // (0 unless the period is CAiTimer::infinite), the hit let go
+        if let Some((cut, let_go)) = tail.push_1120 {
+            if cut {
+                s.set_weapon_state(2, false)?;
+                if let Some(w) = s.kit.wep.as_mut() {
+                    if w.timer[1] != 0.0 {
+                        return Err("func_0054A3D0's weapon timer Restart: a random period (rand()) not written");
+                    }
+                    w.timer[2] = if w.timer[0] > 1.0e9 { w.timer[0] } else { 0.0 };
+                }
+            }
+            if let_go {
+                self.m1120 = None;
+            }
+        }
         // (lane n6) the online CollidePlayers' m_altitude_characters: the down probe with the characters is the
         // offline split's (`Mid::chars`)
         self.online_moved += tail.collided as usize;

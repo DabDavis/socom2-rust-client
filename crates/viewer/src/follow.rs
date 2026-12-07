@@ -242,6 +242,7 @@ impl Scene {
         let mut v = vec![];
         let mut fl = std::mem::take(&mut self.followers);
         let mut bodies = vec![];
+        let mut player_id = None;
         let cs = &mut self.collide;
         if cs.mats.is_none() {
             cs.mats = Some(mats.clone());
@@ -262,6 +263,7 @@ impl Scene {
         for (j, s) in f.seals.iter().enumerate() {
             let id = j as u32 + 1;
             let x = if s.player {
+                player_id = Some(id);
                 let o = player.collide_other(false);
                 let reach = crate::collide::reach(self.world.as_ref(), Some(child));
                 bodies.push(crate::collide::ProbeBody { id, pos: o.pos, reach, src: src(child, player) });
@@ -281,6 +283,21 @@ impl Scene {
             v.push(x);
         }
         self.collide.bodies = bodies;
+        // (lane n50) func_0054D620's bodies for each driven SEAL's PreTick (UpdateStance's crouch and prone probes): the
+        // others as this frame start has them -- every PreTick runs before any Tick. The cull's reach is the rays' longest
+        // (1.2 x the fire point's 12-odd, prone's 11.2) with room; a body near that is not posed here refuses the probe
+        if let Some(person) = self.collide.person {
+            let (bodies, clean) = (&self.collide.bodies, &self.collide.clean);
+            let pc = |id: u32, at: [f32; 3]| {
+                crate::collide::probe_chars(bodies, clean, person, id, at, PROBE_54D620_REACH).ok_or("func_0054D620's rays: a body near not posed here")
+            };
+            if let Some(id) = player_id {
+                player.pre_chars = Some(pc(id, player.pos));
+            }
+            for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
+                x.play.player.pre_chars = Some(pc(x.idx as u32 + 1, x.play.player.pos));
+            }
+        }
         self.followers = fl;
         // lane sense4: UpdateTargetList at PreTickAll over m_list (the turrets, then the census), the places as above
         if let Some(live) = self.tlive.as_mut() {
@@ -2454,6 +2471,10 @@ impl Scene {
         }
     }
 }
+
+/// (lane n50) The cull for func_0054D620's bodies: past the rays' longest reach (UpdateStance's crouch probe back 1.2 x
+/// |m_curr_firepos| -- about 14 on a standing SEAL -- and prone's 11.2), so no body a ray can meet is left out.
+const PROBE_54D620_REACH: f32 = 32.0;
 
 /// (lane aibody) a census SEAL's team mask as loaded
 /// A SEAL's body state, weapon state and GetMaxZMotion forward speed for its state, as the follow reads its master

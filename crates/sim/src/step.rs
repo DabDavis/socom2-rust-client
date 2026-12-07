@@ -497,6 +497,9 @@ pub struct CnpIn {
     pub hit_1100: Option<(P, P)>,
     /// `m_1120`'s node set.
     pub hit_1120: bool,
+    /// (lane n50) `m_1120`'s point and normal where this side keeps them (live play); `None` with `hit_1120` set: a
+    /// record's word alone, refused.
+    pub hit_1120_at: Option<(P, P)>,
     pub animset_44d410: bool,
     /// `m_velW` and `m_1344` (the slide's ground normal) as the frame began.
     pub vel_w: P,
@@ -732,6 +735,10 @@ pub struct CnpTail {
     /// the motion.
     pub alt_chars: Option<bool>,
     pub collided: bool,
+    /// (lane n50) func_0054A3D0 ran on m_1120: `Some((cut, let_go))` -- whether the plane cut within 1.3 (the caller
+    /// then puts the weapon in state 2 and runs the controller's weapon timer out) and whether the hit is let go after
+    /// (the push under 0.1, or nothing cut off).
+    pub push_1120: Option<(bool, bool)>,
 }
 
 /// [`cnp_tail`] with the push `m_1350` run (seal.cpp's ComputeNextPosition, lane pplayer2): airborne,
@@ -836,8 +843,43 @@ pub fn cnp_tail_push(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: 
             }
         }
     }
-    if i.hit_1120 {
-        return Err("the held wall m_1120 (func_0054A3D0)");
+    // (lane n50) func_0054A3D0 on m_1120 (seal.cpp): the push off a wall ahead -- the next place raised 5, a step of 10
+    // into the hit's plane; what the plane cuts off within 1.3, 0.6 of it along the normal, PushOut into m_f44's x and z
+    // (func_005B3890(seal, 1) when either moved: the wall hold m_1090 dropped -- not kept here), then the weapon put in
+    // state 2 and the controller's weapon timer restarted and run out; the hit let go when the push is under 0.1 or
+    // nothing is cut off. p11-dive-hf 1167: SEAL 3's hips ahead of SEAL 4 pushed it 4.7 back
+    let mut push_1120 = None;
+    if i.hit_1120 || i.hit_1120_at.is_some() {
+        let Some((hp, hn)) = i.hit_1120_at else {
+            return Err("the held wall m_1120 (func_0054A3D0): the record's word alone (no point, no normal)");
+        };
+        let mut p = add(&i.pos, &f44);
+        p[1] += 5.0;
+        let r = 10.0f32;
+        let n = scale(&hn, -r);
+        let mut q = add(&p, &n);
+        q[1] = p[1];
+        // LineIntersectPlane(PlaneConstant(n, hit), n, p, q)
+        let dc = -(hn[0] * hp[0] + hn[1] * hp[1] + hn[2] * hp[2]);
+        let t =
+            (-dc - (hn[0] * p[0] + hn[1] * p[1] + hn[2] * p[2])) / (hn[0] * (q[0] - p[0]) + hn[1] * (q[1] - p[1]) + hn[2] * (q[2] - p[2]));
+        if t < 1.3 {
+            let push = scale(&hn, r * (1.3 - t) * 0.6);
+            for k in [0, 2] {
+                let v = push[k];
+                if v >= 0.0 {
+                    if f44[k] < v {
+                        f44[k] = v;
+                    }
+                } else if v < 0.0 && f44[k] > v {
+                    f44[k] = v;
+                }
+            }
+            let small = push[0] * push[0] + push[1] * push[1] + push[2] * push[2] < 0.01;
+            push_1120 = Some((true, small));
+        } else {
+            push_1120 = Some((false, true));
+        }
     }
     // the player's step against the nearest solid wall across the item's line
     if i.m_1340 == 0.0
@@ -854,7 +896,7 @@ pub fn cnp_tail_push(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: 
             clear_258 |= wall_step_c30(i, ws, &p, &h, &mut f44, d);
         }
     }
-    Ok(CnpTail { f44, m_1350, next_velw_xz, clear_258, alt_chars, collided })
+    Ok(CnpTail { f44, m_1350, next_velw_xz, clear_258, alt_chars, collided, push_1120 })
 }
 
 /// GetIntersects' hits nearest the ray's tail that are no volumetric or liquid material's.
@@ -1124,6 +1166,7 @@ pub fn run_chain_posed(
             alt_norm: a.alt_norm,
             hit_1100: a.pp.as_ref().filter(|p| p.held[0]).map(|_| (apq.m_1100_pos, apq.m_1100_norm)),
             hit_1120: a.pp.as_ref().is_some_and(|p| p.held[1]),
+            hit_1120_at: None,
             animset_44d410: bpp.animset_44d410,
             vel_w: a.vel_w,
             m_1344: apq.m_1344,

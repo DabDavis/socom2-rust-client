@@ -3200,6 +3200,7 @@ pub fn drive_with(
                                     alt_norm: b.alt_norm,
                                     hit_1100: None,
                                     hit_1120: false,
+                                    hit_1120_at: None,
                                     animset_44d410: false,
                                     vel_w: b.vel_w,
                                     m_1344: bq.m_1344,

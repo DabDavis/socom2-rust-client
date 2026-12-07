@@ -801,6 +801,8 @@ pub trait Env {
     fn ok_to_stand(&mut self, b: &Body, state: i32) -> R<bool>;
     /// `func_0054D620(seal, back, a, h)`: something before or behind the SEAL at its speed.
     fn probe_54d620(&mut self, b: &Body, back: f32, a: f32, h: f32) -> R<bool>;
+    /// (lane n50) `func_005B0BB0(seal, 0)`: the kept wall hit `m_1120` let go (the prone's probe met something).
+    fn clear_1120(&mut self) {}
     /// `func_005B56C0`: the throttles turned down by the ground's slope (and the water).
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()>;
     /// The posed root's place (`m_root->m_pos`, func_00577EA0's pose of the top blend).
@@ -2034,7 +2036,8 @@ impl Body {
                     return Ok(false);
                 }
                 if self.stack.state != PRONE && env.probe_54d620(self, 11.2, 8.0, 0.5 * cx.step_height)? {
-                    // func_005B0BB0(seal, 0): m_1120 let go (the step's, not the machine's)
+                    // func_005B0BB0(seal, 0): m_1120 let go
+                    env.clear_1120();
                     return Ok(false);
                 }
                 if !self.can_prone() {
