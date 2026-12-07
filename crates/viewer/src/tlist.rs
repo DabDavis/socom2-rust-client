@@ -233,6 +233,10 @@ pub(crate) struct Own {
     /// `ceil(data_006510F0 * func_005750D0(2))`, OnSetVisible(true)'s and SetTarget's copy on a change)
     pub n40: Option<i32>,
     pub noise: [f32; 3],
+    /// (lane n50) CAiTarget's m_44 as the controller last wrote it (its m_6c0: the target sits at 0x67C) -- None while
+    /// the constructor's count stands. InitAiBrain's Navy arm writes 0 (the caller's `ctor`), func_00565D30 on a valid
+    /// own target `m_navyseal ? 0 : data_006501F0` (4), a one-mode kind 101 `data_006501F8` (2)
+    pub n44: Option<i32>,
 }
 
 /// (lane aibody4) What OnSetTargetVisible and SensorTick's SetTarget read and write on the AI's side.
@@ -1197,7 +1201,18 @@ impl Live {
         };
         if let Some(m) = new_mode {
             kit.set_cur_fire_mode(m);
-            self.attack_unapplied.insert("func_00565D30's m_6c0 (no reader in the decomp)".into());
+        }
+        // m_6c0 is the own target's m_44 (0x67C + 0x44): ModifyAimDir's wide-shot count, copied to m_40 at each sighting
+        // (cb-shoot-5's Navy shots: n44 0). Control N50_N44_CTOR=1 (delete at merge): the constructor's count for all
+        if c.valid && std::env::var_os("N50_N44_CTOR").is_none() {
+            let n = if navy {
+                0
+            } else if c.id == 101 && c.max_mode < sim::airand::BURST {
+                2
+            } else {
+                4
+            };
+            self.own.entry(census).or_default().n44 = Some(n);
         }
         tr.roll(&mut G(&mut *rand));
         self.attack.get_mut(&census).unwrap().tr = tr;
@@ -1268,7 +1283,9 @@ impl Live {
                 Some(sim::aifire::SpreadIn {
                     weapon_acc: if deploy { 1.0 } else { w.ai_accuracy(q.dist, false) },
                     row: i.row0.ok_or("the tail's spread: data_0064FE60 (the difficulty table) not read")?,
-                    navy: false,
+                    // (lane n50) func_0055F0A0's Navy figure 1.5 for the row's (cb-shoot-5's bravo1: acc 1, no noise) --
+                    // control N50_SPREAD_NAVY0=1 (delete at merge): the row for all
+                    navy: i.navy && std::env::var_os("N50_SPREAD_NAVY0").is_none(),
                     target_down: tstate == 2,
                     acc_factor: sim::aifire::accuracy_factor(d4, stance as u8, fv, m70c),
                 })
@@ -1938,7 +1955,7 @@ impl Live {
     /// (`m_target.ModifyAimDir(v, m_fire.m_spread)`: the own target's range, m_40 / m_44 and its noise -- held by
     /// aifire_record), turned back by m_quat. Returns each projectile's (from, world direction); `n44` the
     /// constructor's count, `draw` the game's stream.
-    pub(crate) fn ai_rounds(&mut self, census: usize, play: &mut crate::play::Play, n: u32, n44: i32, draw: &mut dyn FnMut() -> i32) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
+    pub(crate) fn ai_rounds(&mut self, census: usize, play: &mut crate::play::Play, n: u32, n44: i32, at: Option<[f32; 3]>, draw: &mut dyn FnMut() -> i32) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
         let spread = self.attack.get(&census).ok_or("the AI's fire parameters (m_fire) not carried")?.fire.spread;
         let tg = self.own_tg(census);
         let own = self.own.entry(census).or_default();
@@ -1947,10 +1964,13 @@ impl Live {
         if !a.firept {
             return Err("the AI's fire point (m_curr_firept clear: GetFirepointPos by name) not written".into());
         }
-        let from = [a.firepos[0] + p.pos[0], a.firepos[1] + p.pos[1], a.firepos[2] + p.pos[2]];
+        // GetFP: m_curr_firepos + m_posW as the kit's fire frame sees it -- before the body's Tick moves it (`at`)
+        let pos = at.unwrap_or(p.pos);
+        let from = [a.firepos[0] + pos[0], a.firepos[1] + pos[1], a.firepos[2] + pos[2]];
         let quat = sim::body::Quat(p.quat.0);
         let src = sim::aifire::dir_src(a.point_valid, a.dot(), p.body.stack.state as u32, a.point, a.dir, false).map_err(str::to_string)?;
         let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
+        let n44 = own.n44.unwrap_or(n44);
         let mut t = sim::aifire::AimTarget { dist_sq, dist: 0.0, flags: 0, n40: own.n40.unwrap_or(n44), n44, noise: own.noise };
         let mut out = vec![];
         for _ in 0..n {

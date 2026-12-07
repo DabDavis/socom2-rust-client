@@ -1340,7 +1340,7 @@ impl Scene {
     /// (lane ai21) Each enemy body's kit pulls of this frame (CZKit::Tick's HandleFireWeapon in its tick: `shots`
     /// counted) turned into rounds -- the AI's fire frame (`tlist::Live::ai_rounds`) on the mission's stream -- and
     /// queued through [`crate::combat::Combat::queue_round`] (cast next frame, as the player's).
-    pub(crate) fn followers_rounds(&mut self) {
+    pub(crate) fn followers_rounds(&mut self, pos0: &[(usize, [f32; 3])]) {
         let (Some(live), Some(cb), Some(mz)) = (self.tlive.as_mut(), self.combat.as_mut(), self.mz.as_mut()) else { return };
         // CAiTarget's constructor's m_44: ceil(data_006510F0 * data_0064FE60[data_0066AFD8][2])
         let n44 = (|| {
@@ -1363,7 +1363,14 @@ impl Scene {
             let per = kit.shot.unwrap_or(1).max(0) as u32;
             let r = match n44 {
                 None => Err("CAiTarget's m_44 (data_006510F0, the difficulty row) not read".to_string()),
-                Some(n44) => live.ai_rounds(x.idx, &mut x.play, n * per, n44, &mut || mz.draw()),
+                Some(n44) => {
+                    // (lane n50) InitAiBrain's Navy arm: m_6c0 = 0 -- the own target's m_44 (control N50_N44_CTOR=1)
+                    let navy = mz.free.as_ref().and_then(|f| f.seals.get(x.idx)).is_some_and(|s| client::mzfree::loaded_team(s) & 2 != 0);
+                    let n44 = if navy && std::env::var_os("N50_N44_CTOR").is_none() { 0 } else { n44 };
+                    // control N50_FP_POST=1 (delete at merge): the place after the move, as before
+                    let at = if std::env::var_os("N50_FP_POST").is_some() { None } else { pos0.iter().find(|p| p.0 == x.idx).map(|p| p.1) };
+                    live.ai_rounds(x.idx, &mut x.play, n * per, n44, at, &mut || mz.draw())
+                }
             };
             match r {
                 Ok(rounds) => {

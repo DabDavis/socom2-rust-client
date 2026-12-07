@@ -2220,6 +2220,9 @@ impl Scene {
             if !walked {
                 self.walk_run(p, pad, dt, cross);
             }
+            // (lane n50) each body's place before its Tick moves it: CZKit's fire frame (PreTick's m_kit.PreTick) adds
+            // m_curr_firepos to it -- cb-shoot-5's bravo1 at 1576 fires from its 1575 end place, 0.39 off moving
+            let pos0: Vec<(usize, [f32; 3])> = self.followers.iter().map(|x| (x.idx, x.play.player.pos)).collect();
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
             // (lane n50) each AI body's archive callbacks (CZBodyAnimBlend::CallbackTick in its Tick_0: cold_breath, a death
@@ -2236,7 +2239,7 @@ impl Scene {
                     m.seal_water(x.idx, &ev);
                 }
             }
-            self.followers_rounds();
+            self.followers_rounds(&pos0);
             // (lane ai14) the down probes asked with bodies near, asked again on the frame's end bodies
             self.probe_recheck(p);
             // lane ai8: the player's PostTick (UpdateAiMapLoc: its cell, the snake path its followers lay their goals
