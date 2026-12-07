@@ -691,6 +691,36 @@ pub struct CtlGoal<'a> {
     pub look9: bool,
 }
 
+/// `func_005FD460(ai, .., FollowMode = 6)` (seal_aifollow.cpp, OVL2 0x5FD460): the point MasterSees tests the master's
+/// wedge against -- the follow's m_7c: mode 4, the controller's goal point (m_goal_pos_valid; its cell found); else m_7d:
+/// mode 3, the planned path's last cell (COMPLETE); else none. (lane n50) Ours took mode 3 always: in the hide creep (m_7c)
+/// the point was none and MasterSees false, so CreepTick ran without the walk (p11-dive-hf 1690: able2's creep to its
+/// hide cell, the record's `K 1 1 0` and thg (-1, 1, 0); ours stopped). The controller's goal not carried: the follow's
+/// hide point (the kind-3 goal it mirrors). Control N50_NO_MODE4_POINT=1: mode 3 always, as before.
+fn follow_point(f: &Follower, maps: &AiMaps, g: Option<&CtlGoal<'_>>) -> Option<[f32; 3]> {
+    let mode3 = || {
+        if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
+            maps.cell_center(f.path.points[f.path.points.len() - 1].loc)
+        } else {
+            None
+        }
+    };
+    if std::env::var_os("N50_NO_MODE4_POINT").is_some() {
+        return mode3();
+    }
+    if f.st.m7c {
+        let p = match g {
+            Some(g) => g.goal.pos_valid.then_some(g.goal.pos),
+            None => f.goal.map(|g| g.0),
+        };
+        p.filter(|&p| maps.location(p).is_some())
+    } else if f.st.m7d {
+        mode3()
+    } else {
+        None
+    }
+}
+
 /// (lane ai1) CSealCtrlAi::CreepTick(dT, false) (seal_ai.cpp 0x566F50's body) on the controller's goal where the follow
 /// holds no hide point of its own: no valid part, StopThrottles(false); else CSealCtrl::CreepTick (`crate::ai::creep`,
 /// no walk) and the goal's valid bits as it leaves them -- none left, ClearGoal(kind) (SetAiMode(1) only from mode 4:
@@ -769,11 +799,7 @@ pub fn frame(
     // CSealCtrlAi::PreTick's follow dispatch (func_005FAE70), after the Tick below
     let face = [-body.row2[0], -body.row2[2]];
     let mut goal = [0.0f32; 3];
-    let point = if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
-        maps.cell_center(f.path.points[f.path.points.len() - 1].loc)
-    } else {
-        None
-    };
+    let point = follow_point(f, maps, ctl_goal.as_ref());
     let mut see = followtick::SeeIn {
         team,
         master_weapon_state: m.weapon_state,
@@ -948,12 +974,8 @@ pub fn frame(
         // CAiStateStack::Tick: the follow ran (AI_RUNNING): the stack's clock
         f.timer += dt;
     }
-    // MasterSees' point (FollowMode's: the planned path's last cell) as the Tick left the path
-    see.point = if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
-        maps.cell_center(f.path.points[f.path.points.len() - 1].loc)
-    } else {
-        None
-    };
+    // MasterSees' point (FollowMode's) as the Tick left the path and the goal
+    see.point = follow_point(f, maps, ctl_goal.as_ref());
     // (lane n50) the hide point IS the controller's goal of kind 3 (`Ops::set_hide_goal`): refused only where they part
     let held = |g: &CtlGoal<'_>| {
         std::env::var_os("N50_NO_GOAL3").is_none()
