@@ -37,7 +37,7 @@ pub(crate) struct Live {
     pub refused: Option<String>,
     /// the branches taken (removals, additions, robins) for the bench's line
     pub branches: [usize; 3],
-    /// every list as the LAST frame's update left it (SensorPreTick runs in ai_pre_tick, before PreTickAll)
+    /// every list as the frame's AI work reads it: this frame's update (lane n50; `Live::tick`), none on the first frame
     last: Option<std::collections::HashMap<u32, Vec<sim::tlist::Tgt>>>,
     /// lane sense4: by census place, the AIs whose sightings stopped being computable (sticky; see [`Live::ai_sight`])
     pub sight_lost: std::collections::BTreeMap<usize, String>,
@@ -380,7 +380,18 @@ impl Live {
         if self.refused.is_some() {
             return;
         }
-        self.last = self.seeded.then(|| self.lists.targets.clone());
+        // (lane n50) `last` is the list the frame's AI work reads (SensorPreTick, OnSetTargetVisible's copy, AttackTick,
+        // the shares): THIS frame's update -- the record's `[ai] <id> T cone` lists at frame f carry m_distSq from the
+        // `[sim] S` places of f - 1, and AttackTick's aim (the own target's m_vec, copied at the last sighting) the
+        // sighting frame's update (cb-shoot-5 1547: SEAL 6's SetGoalDir(4) z -76.33 from S 1545; the last update's
+        // -77.04 put its turn throttle at twice the record's). PreTickAll runs UpdateTargetList before every PreTick
+        // (ent_main.cpp); the earlier reading here (the AI pre-tick before it) is not the record's. Set after the
+        // update below; `N50_LIST_LAST=1` keeps the old (before it). The first frame still has none.
+        let had = self.seeded;
+        let old_last = std::env::var("N50_LIST_LAST").is_ok();
+        if old_last {
+            self.last = self.seeded.then(|| self.lists.targets.clone());
+        }
         let mut ents: Vec<Ent> = self
             .turrets
             .iter()
@@ -470,6 +481,9 @@ impl Live {
             }
             Err(e) => self.refused = Some(format!("UpdateTargetList: {e}")),
         }
+        if !old_last {
+            self.last = had.then(|| self.lists.targets.clone());
+        }
     }
 
     /// (lane n50) `CleanupDiPool(seal)` (seal_sensors.cpp, OVL2 0x5CC8A0), CSealCtrlAi::OnDeath's last call: the dying
@@ -514,25 +528,13 @@ impl Live {
 }
 
 impl Live {
-    /// The census SEAL's list as the LAST frame's UpdateTargetList left it (SensorPreTick's): census places of the
-    /// SEALs in it and their m_distSq (turrets left out). Err: refused, or no list made before this frame.
+    /// The census SEAL's list as SensorPreTick reads it (this frame's UpdateTargetList: lane n50): census places of the
+    /// SEALs in it and their m_distSq (turrets left out). Err: refused, or the first frame (no list before it).
     pub(crate) fn last_seals(&self, census: usize) -> Result<Vec<(usize, f32)>, String> {
         if let Some(r) = &self.refused {
             return Err(r.clone());
         }
         let last = self.last.as_ref().ok_or("no target list before this frame")?;
-        // (lane n50) the distances SensorPreTick reads are THIS frame's update's (the frame-start places): cb-shoot-5's
-        // `[ai] <id> T cone` lists at frame f carry m_distSq from the `[sim] S` places of f - 1 (bravo1 -> Road1 at 1153:
-        // 651112.69, S 1152's; the last update's 654050.31 is S 1151's), and so do the enemies' (Road1 -> the player).
-        // The last frame's list put every AI's range crossing a frame late (bravo1's first ray at Road1 1154, the
-        // record's 1153), and with it the pool's rotation. `N50_LIST_LAST=1` reads the last update's (the old way).
-        let cur;
-        let last = if std::env::var("N50_LIST_LAST").is_ok() {
-            last
-        } else {
-            cur = &self.lists.targets;
-            cur
-        };
         Ok(last
             .get(&self.seal_id(census))
             .map(|v| v.iter().filter_map(|t| Some((self.census_of(t.id)?, t.dist_sq))).collect())
