@@ -2162,6 +2162,13 @@ impl Free {
                         if let Some(f) = self.follow.followers.get_mut(&i) {
                             f.leg.mode = k.mode;
                         }
+                        // the frame from here on: mode 1 over an empty stack -- CreepTick with no goal, StopThrottles(false)
+                        // (p12-lift-n50 1343: `Z 0 thr 0 0 0 0 thg 0 0 0`): throttles zero, no stance asked. Left as the
+                        // follower's out (the body ticks on it; nothing renews it), or the body is held: no tick, its anim
+                        // stopped (1342: anim 18's loop wrapped in the record, not in ours). Control N50_NO_POP_OUT=1
+                        if std::env::var_os("N50_NO_POP_OUT").is_none() {
+                            self.follow.outs.insert(i, sim::followai::Out::default());
+                        }
                         Ok(())
                     })();
                     if let Err(e) = r {
