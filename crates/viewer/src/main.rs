@@ -878,6 +878,12 @@ impl Scene {
             }
             // (lane n50) each hit's body work in its place (the flinch, the death's stance and fall)
             cb.land(p, &mut mz, &mut |ev, mz| self.body_event(ev, mz));
+            // (lane n50) CSealCtrlAi::OnWeaponHit's enemy arm, each hit in order (seal_ai.cpp 1894-1913)
+            for (j, shooter, sc) in std::mem::take(&mut cb.owh_enemy) {
+                if let Err(e) = self.owh_enemy(&mut mz, j, shooter, sc) {
+                    cb.refuse(&format!("CSealCtrlAi::OnWeaponHit: {e}"));
+                }
+            }
             // the falls were made as the deaths landed
             cb.fallen = cb.deaths.len();
             // (lane n50) each AI death's CleanupDiPool (OnDeath's last call), in order
@@ -892,6 +898,35 @@ impl Scene {
             self.mz = Some(mz);
         }
         self.player_hit_effects(p);
+    }
+
+    /// (lane n50) CSealCtrlAi::OnWeaponHit's enemy arm after its noise (the caller's draws): func_0055FEE0(2) -- an
+    /// AIE_VOICE event at the victim's m_posW (CreateAiEvent, the default range: `Live::voices`); the shooter's entry in
+    /// the victim's target list flagged 0x400; `m_dicipline *= data_0064FE20`; and, the projectile not a grenade's or an
+    /// explosive's (the rounds landed here are bullets), func_00572240(this, shooter, 0): data_0064FDD8 on m_underfire,
+    /// m_724 the shooter's GetTargetPosW (spinehi), m_730, ScaleRange (`Ctl::take_alert`). cb-shoot-5 1577: bravo1's
+    /// round into Road1 -- the record's `Uf .. ra` OnWeaponHit +2.5 before OnWeaponEvent's +1.01, and the SHOTAT push
+    /// (`Q 19`) at 1578.
+    fn owh_enemy(&mut self, mz: &mut client::mzanim::Mission, j: usize, shooter: u32, sc: Option<usize>) -> Result<(), String> {
+        let live = self.tlive.as_mut().ok_or("the target lists not set up")?;
+        let pos = self.followers.iter().find(|x| x.idx == j).map(|x| x.play.player.pos).ok_or("the victim's body not a follower")?;
+        live.voices.push((j, pos));
+        if let Some(t) = live.lists.targets.get_mut(&live.seal_id(j)).and_then(|v| v.iter_mut().find(|t| t.id == shooter)) {
+            t.flags |= 0x400;
+        }
+        let k = sim::airand::GateConsts::new(&self.ovl.zsealetc).ok_or("data_0064FE20 not read")?;
+        if let Some(a) = live.attack.get_mut(&j) {
+            a.dicipline.value *= k.dicipline_hit;
+        }
+        let sc = sc.ok_or("func_00572240: the shooter not in the census")?;
+        let mut vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
+        let vu0 = vu0.as_mut().ok_or("the VU0 microcode")?;
+        let b = self.collide.bodies.iter().find(|b| b.id == sc as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("GetTargetPosW: the shooter's body not posed")?;
+        let spot = b.part_w(vu0, "spinehi")?.0;
+        let f = mz.free.as_mut().ok_or("no free walk")?;
+        let consts = f.ai_consts.ok_or("the AI's constants not read")?;
+        let c = f.ctls.get_mut(j).and_then(|c| c.as_mut()).ok_or("the victim's controller not made")?;
+        c.take_alert(&consts, shooter, spot, 0.0)
     }
 
     /// (lane n50) A hit's question to an AI body (`combat::BodyEv`), its draws on the mission's stream.
@@ -2140,6 +2175,57 @@ impl Scene {
             match r {
                 Ok(made) => eprintln!("[combat] the player's kit dropped: {made:?}"),
                 Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),
+            }
+        }
+        // (lane n50) an AI's death's kit drop: func_005A2680's callback crossed in a follower's body tick (its parts count
+        // it, as the player's), func_005A0040 here with the follower's kit, team and place -- offline, the mission's own
+        // pickups listed (ftsFixupAiMap: IsWeaponNear and the ids). cb-shoot-5 1583: SEAL 7 (killed at 1530) drops its
+        // box and both weapons (`Kd 7`, `Kp 7 9 12` / `8 13` / `8 14`), drop_item's RANDOM_WEIGHTs in the next walk.
+        // Control N50_NO_AI_DROP=1 (delete at merge)
+        if std::env::var_os("N50_NO_AI_DROP").is_none()
+            && let Some(cb) = self.combat.as_mut()
+        {
+            let teams: Vec<u32> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.seals.iter().map(|s| s.team).collect());
+            for x in self.followers.iter_mut() {
+                if x.play.player.ps.parts.kit_drops.0 == 0 {
+                    continue;
+                }
+                x.play.player.ps.parts.kit_drops = Default::default();
+                let r = match teams.get(x.idx) {
+                    None => Err("the death's kit drop: the AI's team not known"),
+                    Some(&team) => {
+                        let (pos, quat) = (x.play.player.pos, x.play.player.quat.0);
+                        let (parts, vu0) = (&mut x.play.player.ps.parts, &mut x.play.vu0);
+                        let mut place = |n: &'static str| sim::pickup::part_place(parts, vu0, n, pos, quat);
+                        let s = sim::pickup::Dying {
+                            id: x.idx as u32 + 2,
+                            team,
+                            remote: false,
+                            online: false,
+                            spectator: false,
+                            ghost: false,
+                            respawns: false,
+                            pos,
+                            quat,
+                            place: &mut place,
+                        };
+                        sim::pickup::death_drop(&mut cb.pickups, &mut x.play.player.body.kit, s)
+                    }
+                };
+                if let (Ok(made), Some(mz)) = (&r, self.mz.as_mut().filter(|m| m.free.is_some())) {
+                    for m in made {
+                        if let sim::pickup::Made::Ammo { pickup } | sim::pickup::Made::Weapon { pickup, .. } = m {
+                            combat::pickup_anim(pickup, mz, &|i| pickup_box(&self.engine.assets, self.chars.as_ref().map(|c| &c.cast.weapons[..]), i));
+                        }
+                    }
+                }
+                match r {
+                    Ok(made) => eprintln!("[combat] {}: its kit dropped: {made:?}", x.name),
+                    Err(e) => {
+                        eprintln!("[combat] {}: its kit drop refused: {e}", x.name);
+                        *cb.refused.entry(format!("an AI's death's kit drop: {e}")).or_insert(0) += 1;
+                    }
+                }
             }
         }
         if let Some(b) = self.ai_bodies.as_mut() {

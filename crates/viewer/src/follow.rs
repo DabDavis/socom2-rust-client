@@ -599,8 +599,9 @@ impl Scene {
                     let acc = match (k.params.get(&4).map(|&v| f32::from_bits(v)).or(k.ai_params.map(|p| p.accuracy)), combat.map(|c| c.hit.contains(&j))) {
                         (None, _) => Err("m_aiParams.accuracy not read (InitAiBrain's merge)".to_string()),
                         (_, None) => Err("m_dicipline: the rounds' hits not known (no combat)".to_string()),
-                        (_, Some(true)) => Err("m_dicipline: the AI was hit by a round (OnWeaponHit's multiply and its decay not carried)".to_string()),
-                        (Some(a), Some(false)) => Ok((a, 1.0)),
+                        // (lane n50) m_70c is the trigger words' `dicipline` (OnWeaponHit's multiply carried: Scene::owh_enemy)
+                        (_, Some(true)) if std::env::var_os("N50_NO_OWH_ALERT").is_some() => Err("m_dicipline: the AI was hit by a round (OnWeaponHit's multiply and its decay not carried)".to_string()),
+                        (Some(a), Some(_)) => Ok((a, 1.0)),
                     };
                     let r = live.attack_tick(
                         j,

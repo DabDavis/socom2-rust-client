@@ -143,6 +143,11 @@ pub struct Combat {
     /// (lane n50) CSealCtrlAi::OnWeaponHit's m_40c: the frame (`Play::ticks`) each AI was last hit -- nothing done twice
     /// in a frame
     owh_frame: std::collections::HashMap<usize, u64>,
+    /// (lane n50) CSealCtrlAi::OnWeaponHit's enemy arm, taken by the caller after `land` (it needs the target lists and
+    /// the shooter's posed body): (the victim's census, the shooter's entity id, its census) in the hits' order
+    pub owh_enemy: Vec<(usize, u32, Option<usize>)>,
+    /// (lane n50) m_40c: theMission's clock at each AI's last OnWeaponHit (func_00572190's busy test)
+    pub owh_clock: std::collections::HashMap<usize, f32>,
     weapons: std::collections::HashMap<u8, Option<WeaponK>>,
     wr: Option<gamez::rdr::Value>,
     /// (lane n37) ZWEAPON read as the game lists it (the TargetMods' screen shake)
@@ -302,6 +307,8 @@ impl Combat {
             hit: Default::default(),
             own_targets: Default::default(),
             owh_frame: Default::default(),
+            owh_enemy: Vec::new(),
+            owh_clock: Default::default(),
             weapons: Default::default(),
             equip: wr.as_ref().map(ui::equip::Weapons::read),
             marks: gamez::chars::read_rdr(files, b"decals.rdr").map(|d| {
@@ -385,7 +392,7 @@ impl Combat {
         }
     }
 
-    fn refuse(&mut self, why: &str) {
+    pub(crate) fn refuse(&mut self, why: &str) {
         let n = self.refused.entry(why.to_string()).or_insert(0);
         if *n == 0 {
             eprintln!("[combat] refused: {why}");
@@ -947,8 +954,9 @@ impl Combat {
                     // (func_00572D30: m_26c 4, or no team in common) whose shooter is not its own target noises the
                     // shooter's place -- ai::AddNoise(data_0064FDB0 (5, 30)): MakeNoise's sign and size an axis, six
                     // draws, the point then unread. cb-shoot-5's bravo1 into Road1 at 1577 (Road1's target the player).
-                    // Its other effects -- the target entry's 0x400, m_dicipline, the shooter's alert -- not written
-                    // here. Control N50_NO_OWH=1 (delete at merge)
+                    // Its enemy arm's other effects -- func_0055FEE0's AIE_VOICE, the target entry's 0x400, m_dicipline,
+                    // func_00572240's alert -- go to `owh_enemy` for the caller (Scene::combat_land); m_40c to
+                    // `owh_clock`. Controls N50_NO_OWH=1, N50_NO_OWH_ALERT=1 (delete at merge)
                     if alive && Some(i) != self.player && std::env::var_os("N50_NO_OWH").is_none() {
                         let tick = p.ticks as u64;
                         if self.owh_frame.insert(i, tick) != Some(tick) {
@@ -961,6 +969,12 @@ impl Combat {
                                 for _ in 0..6 {
                                     mz.draw();
                                 }
+                            }
+                            if enemy && std::env::var_os("N50_NO_OWH_ALERT").is_none() {
+                                self.owh_enemy.push((i, shooter, own));
+                            }
+                            if let Some(f) = mz.free.as_ref() {
+                                self.owh_clock.insert(i, f.follow.clock);
                             }
                         }
                     }
@@ -1122,6 +1136,24 @@ impl Combat {
                                 }
                                 self.deaths.push(Death { seal: i, killed_by: o.killed_by, anim });
                                 mz.kill(i);
+                                // (lane n50) the kill's NotifyTargetDown on the killer's controller (seal_env.cpp 3989): an
+                                // AI's is PlayAiSound(14 TANGO_DOWN, 1.0, AIE_NONE) -- no gap, no Chance draw, the killer
+                                // alive -- PlayAt queued: a Navy SEAL's from no point, another's at its m_posW (the voice
+                                // queue's PostTick PickSound). The player's (the base CSealCtrl's) plays nothing (1530: the
+                                // player's kill of SEAL 7 drew none). cb-shoot-5 1583: bravo1's on Road1, `B 14 .. ra
+                                // NotifyTargetDown`. Control N50_NO_TANGO=1 (delete at merge)
+                                if let Some(k) = own.filter(|&k| Some(k) != self.player && k != REMOTE)
+                                    && std::env::var_os("N50_NO_TANGO").is_none()
+                                    && self.victims.get(k).and_then(|v| v.as_ref()).is_none_or(|(v, _)| v.health.alive)
+                                {
+                                    let kname = mz.free.as_ref().map_or(vec![], |f| f.seals[k].name.clone());
+                                    let navy = mz.free.as_ref().is_some_and(|f| f.seals[k].team & 2 != 0);
+                                    let pos = if navy { Ok(None) } else { self.body_pos(k, &kname, mz, bodies).map(Some) };
+                                    match pos {
+                                        Ok(pos) => client::vocal::play_at(k, 14, pos),
+                                        Err(e) => self.refuse(&format!("NotifyTargetDown: the killer's m_posW: {e}")),
+                                    }
+                                }
                             }
                         }
                         Err(e) => self.refuse(e),

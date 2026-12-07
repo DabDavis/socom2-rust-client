@@ -338,6 +338,8 @@ pub struct GateConsts {
     /// takes it back toward its goal 1 (linear, the constructor's CAiDecay) at `data_00650038` (`data_00650040` a Navy SEAL's)
     pub dicipline_shot: f32,
     pub dicipline_rate: [f32; 2],
+    /// lane n50: CSealCtrlAi::OnWeaponHit's enemy arm multiplies m_dicipline by `data_0064FE20`
+    pub dicipline_hit: f32,
 }
 
 impl GateConsts {
@@ -352,6 +354,7 @@ impl GateConsts {
             choose_below: one(0x0065_0270)?,
             dicipline_shot: one(0x0064_FE28)?,
             dicipline_rate: [one(0x0065_0038)?, one(0x0065_0040)?],
+            dicipline_hit: one(0x0064_FE20)?,
         })
     }
 }
