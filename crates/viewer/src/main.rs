@@ -2211,6 +2211,13 @@ impl Scene {
             }
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
+            // (lane n50) each AI body's archive callbacks (CZBodyAnimBlend::CallbackTick in its Tick_0: cold_breath, a death
+            // anim's vomit_blood, seal_thud, toss_radio), queued for the next walk as the player's are (`body_zcalls`): every
+            // body's blend runs them, not only the player's. cb-shoot-5: SEAL 7's death anim 7 calls vomit_blood at 1531, its
+            // `IF RANDOM_WEIGHT 0.3` the record's 1532 draw (82556cf, 1536206949)
+            for x in self.followers.iter_mut() {
+                Self::body_zcalls(self.mz.as_mut(), &format!("#seal_ai{}", x.idx), &mut x.play.player);
+            }
             // (lane ai7) HandleWater's ripple anims, where each follower's Tick asked them
             if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
                 for x in self.followers.iter_mut() {
