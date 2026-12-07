@@ -900,6 +900,62 @@ impl Scene {
         self.player_hit_effects(p);
     }
 
+    /// (lane n50) An AI's death's kit drop, right after the followers' tick (inside the body's Tick in the game:
+    /// its drop_item in the next walk).
+    fn ai_kit_drops(&mut self) {
+        // (lane n50) an AI's death's kit drop: func_005A2680's callback crossed in a follower's body tick (its parts count
+        // it, as the player's), func_005A0040 here with the follower's kit, team and place -- offline, the mission's own
+        // pickups listed (ftsFixupAiMap: IsWeaponNear and the ids). cb-shoot-5 1583: SEAL 7 (killed at 1530) drops its
+        // box and both weapons (`Kd 7`, `Kp 7 9 12` / `8 13` / `8 14`), drop_item's RANDOM_WEIGHTs in the next walk.
+        // Control N50_NO_AI_DROP=1 (delete at merge)
+        if std::env::var_os("N50_NO_AI_DROP").is_none()
+            && let Some(cb) = self.combat.as_mut()
+        {
+            let teams: Vec<u32> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.seals.iter().map(|s| s.team).collect());
+            for x in self.followers.iter_mut() {
+                if x.play.player.ps.parts.kit_drops.0 == 0 {
+                    continue;
+                }
+                x.play.player.ps.parts.kit_drops = Default::default();
+                let r = match teams.get(x.idx) {
+                    None => Err("the death's kit drop: the AI's team not known"),
+                    Some(&team) => {
+                        let (pos, quat) = (x.play.player.pos, x.play.player.quat.0);
+                        let (parts, vu0) = (&mut x.play.player.ps.parts, &mut x.play.vu0);
+                        let mut place = |n: &'static str| sim::pickup::part_place(parts, vu0, n, pos, quat);
+                        let s = sim::pickup::Dying {
+                            id: x.idx as u32 + 2,
+                            team,
+                            remote: false,
+                            online: false,
+                            spectator: false,
+                            ghost: false,
+                            respawns: false,
+                            pos,
+                            quat,
+                            place: &mut place,
+                        };
+                        sim::pickup::death_drop(&mut cb.pickups, &mut x.play.player.body.kit, s)
+                    }
+                };
+                if let (Ok(made), Some(mz)) = (&r, self.mz.as_mut().filter(|m| m.free.is_some())) {
+                    for m in made {
+                        if let sim::pickup::Made::Ammo { pickup } | sim::pickup::Made::Weapon { pickup, .. } = m {
+                            combat::pickup_anim(pickup, mz, &|i| pickup_box(&self.engine.assets, self.chars.as_ref().map(|c| &c.cast.weapons[..]), i));
+                        }
+                    }
+                }
+                match r {
+                    Ok(made) => eprintln!("[combat] {}: its kit dropped: {made:?}", x.name),
+                    Err(e) => {
+                        eprintln!("[combat] {}: its kit drop refused: {e}", x.name);
+                        *cb.refused.entry(format!("an AI's death's kit drop: {e}")).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// (lane n50) CSealCtrlAi::OnWeaponHit's enemy arm after its noise (the caller's draws): func_0055FEE0(2) -- an
     /// AIE_VOICE event at the victim's m_posW (CreateAiEvent, the default range: `Live::voices`); the shooter's entry in
     /// the victim's target list flagged 0x400; `m_dicipline *= data_0064FE20`; and, the projectile not a grenade's or an
@@ -2004,6 +2060,15 @@ impl Scene {
             let me = ch.cast.chars.types.iter().find(|t| t.name == b"UiCharType1").map(|t| (t.health, p.child));
             let mut cb = combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref(), me);
             cb.set_tracer_models(self.engine.assets.find_model(b"tracer_ally").is_some(), self.engine.assets.find_model(b"tracer_enemy").is_some());
+            // (lane n50) CMission::Open's ftsFixupAiMap on every AI map: the mission's own pickups listed
+            if std::env::var_os("N50_NO_AI_DROP").is_none()
+                && let Some(am) = self.aimaps.as_ref()
+            {
+                let owner = f.seals.iter().position(|s| s.player).map_or(0, |c| c as u32 + 2);
+                let made = mission_pickups(am, &ch.cast.weapons, &|m| self.engine.assets.find_model(m).is_some(), owner);
+                eprintln!("[combat] ftsFixupAiMap: {} pickups listed: {:?}", made.list.len(), made.list.iter().map(|p| (p.id, p.kind, p.item, p.pos)).collect::<Vec<_>>());
+                cb.pickups = made;
+            }
             self.combat = Some(cb);
         }
         // (lane combat4) SetCurAccuracy's inputs: the world camera's scrZ, the game camera's matrix and zoom aspect (its
@@ -2177,57 +2242,6 @@ impl Scene {
                 Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),
             }
         }
-        // (lane n50) an AI's death's kit drop: func_005A2680's callback crossed in a follower's body tick (its parts count
-        // it, as the player's), func_005A0040 here with the follower's kit, team and place -- offline, the mission's own
-        // pickups listed (ftsFixupAiMap: IsWeaponNear and the ids). cb-shoot-5 1583: SEAL 7 (killed at 1530) drops its
-        // box and both weapons (`Kd 7`, `Kp 7 9 12` / `8 13` / `8 14`), drop_item's RANDOM_WEIGHTs in the next walk.
-        // Control N50_NO_AI_DROP=1 (delete at merge)
-        if std::env::var_os("N50_NO_AI_DROP").is_none()
-            && let Some(cb) = self.combat.as_mut()
-        {
-            let teams: Vec<u32> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.seals.iter().map(|s| s.team).collect());
-            for x in self.followers.iter_mut() {
-                if x.play.player.ps.parts.kit_drops.0 == 0 {
-                    continue;
-                }
-                x.play.player.ps.parts.kit_drops = Default::default();
-                let r = match teams.get(x.idx) {
-                    None => Err("the death's kit drop: the AI's team not known"),
-                    Some(&team) => {
-                        let (pos, quat) = (x.play.player.pos, x.play.player.quat.0);
-                        let (parts, vu0) = (&mut x.play.player.ps.parts, &mut x.play.vu0);
-                        let mut place = |n: &'static str| sim::pickup::part_place(parts, vu0, n, pos, quat);
-                        let s = sim::pickup::Dying {
-                            id: x.idx as u32 + 2,
-                            team,
-                            remote: false,
-                            online: false,
-                            spectator: false,
-                            ghost: false,
-                            respawns: false,
-                            pos,
-                            quat,
-                            place: &mut place,
-                        };
-                        sim::pickup::death_drop(&mut cb.pickups, &mut x.play.player.body.kit, s)
-                    }
-                };
-                if let (Ok(made), Some(mz)) = (&r, self.mz.as_mut().filter(|m| m.free.is_some())) {
-                    for m in made {
-                        if let sim::pickup::Made::Ammo { pickup } | sim::pickup::Made::Weapon { pickup, .. } = m {
-                            combat::pickup_anim(pickup, mz, &|i| pickup_box(&self.engine.assets, self.chars.as_ref().map(|c| &c.cast.weapons[..]), i));
-                        }
-                    }
-                }
-                match r {
-                    Ok(made) => eprintln!("[combat] {}: its kit dropped: {made:?}", x.name),
-                    Err(e) => {
-                        eprintln!("[combat] {}: its kit drop refused: {e}", x.name);
-                        *cb.refused.entry(format!("an AI's death's kit drop: {e}")).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
         if let Some(b) = self.ai_bodies.as_mut() {
             for n in b.take_kit_drops() {
                 let why = "an AI's death's kit drop (func_005A0040): the AI body's kit and the mission's own pickups (ftsFixupAiMap) not here";
@@ -2315,6 +2329,7 @@ impl Scene {
             let pos0: Vec<(usize, [f32; 3])> = self.followers.iter().map(|x| (x.idx, x.play.player.pos)).collect();
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
+            self.ai_kit_drops();
             // (lane n50) each AI body's archive callbacks (CZBodyAnimBlend::CallbackTick in its Tick_0: cold_breath, a death
             // anim's vomit_blood, seal_thud, toss_radio), queued for the next walk as the player's are (`body_zcalls`): every
             // body's blend runs them, not only the player's. cb-shoot-5: SEAL 7's death anim 7 calls vomit_blood at 1531, its
@@ -6749,6 +6764,39 @@ impl VlanRemote {
 
 /// (lane n37) A network pickup's instance box: CreateNetWeaponPickup's weapon model (zweapon.rdr's ModelName for the item)
 /// or CreateNetAmmoPickup's `fiftycal_box` (`None`), the model's node box as CreateInstance copies it.
+/// (lane n50) ftsFixupAiMap (fts_mission.cpp, offline) on every AI map in the set's order: each reader whose script has
+/// a PICKUP and whose cell has a centre -- its WEAPON (the item by its name, CZWeapon::GetWeaponId; made only when the
+/// weapon is listed and its model loaded) a weapon pickup, then its AMMO (a count above 0) a `fiftycal_box` pickup;
+/// CPickup::Create's ids from 1, the owner the player's id. NOT the game's height: aiMapPlaceItem sets each down on the
+/// ground under the cell (a collision query, not run here); the place is the cell's centre (plus the weapon's `pos`
+/// offset, unrotated) -- read only by IsWeaponNear's 50-unit test at a death. The stash's contents are not kept.
+fn mission_pickups(am: &sim::aimap::AiMaps, weapons: &[(Vec<u8>, u8, Vec<u8>)], has_model: &dyn Fn(&[u8]) -> bool, owner: u32) -> sim::pickup::Pickups {
+    use gamez::rdr;
+    let mut pk = sim::pickup::Pickups::default();
+    for m in std::iter::once(&am.first).chain(am.rest.iter()) {
+        for r in &m.readers {
+            let Some(pickup) = r.script.as_ref().and_then(|s| rdr::findtag(s, b"PICKUP")).and_then(|f| f.value()) else { continue };
+            let Some(pos) = m.cell_center(r.loc, am.action_offset) else { continue };
+            if let Some(weap) = rdr::findtag(pickup, b"WEAPON").and_then(|f| f.value()) {
+                let name = weap.item(0).and_then(|v| v.string());
+                let mut off = [0f32; 3];
+                rdr::find_real(weap, b"pos", &mut off);
+                if let Some(w) = name.and_then(|n| weapons.iter().find(|w| w.0.eq_ignore_ascii_case(n)))
+                    && has_model(&w.2)
+                {
+                    let p = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
+                    pk.create(sim::pickup::Pickup { owner, kind: sim::pickup::PU_WEAPON, id: 0, item: w.1 as i32, pos: p, quat: [0.0, 0.0, 0.0, 1.0], secondary: false, stash: vec![] });
+                }
+            }
+            if rdr::findtag(pickup, b"AMMO").and_then(|f| f.value()).is_some_and(|a| a.count() > 0) && has_model(b"fiftycal_box") {
+                pk.create(sim::pickup::Pickup { owner, kind: sim::pickup::PU_AMMO, id: 0, item: -1, pos, quat: [0.0, 0.0, 0.0, 1.0], secondary: false, stash: vec![] });
+            }
+        }
+    }
+    pk.start_made = true;
+    pk
+}
+
 fn pickup_box(assets: &gamez::world::Assets, weapons: Option<&[(Vec<u8>, u8, Vec<u8>)]>, item: Option<u8>) -> Option<[f32; 6]> {
     let name: Vec<u8> = match item {
         None => b"fiftycal_box".to_vec(),

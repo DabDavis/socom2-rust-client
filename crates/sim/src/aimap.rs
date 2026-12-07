@@ -78,6 +78,14 @@ impl Region {
     }
 }
 
+/// (lane n50) A reader (`CAiMap::reader`, 0x10 in the file: the cell, the script's pointer, the flags, the bytes).
+#[derive(Clone, Debug)]
+pub struct Reader {
+    pub loc: Loc,
+    pub flags: u32,
+    pub script: Option<gamez::rdr::Value>,
+}
+
 /// One map: the header's box, size and cell pitch, the cells' words, the rows' runs.
 #[derive(Clone, Debug)]
 pub struct Map {
@@ -98,6 +106,9 @@ pub struct Map {
     /// (m_start, m_end, m_index): read_scanlines numbers each run's first cell on from the last
     pub runs: Vec<(u16, u16, i32)>,
     pub actions: Vec<Action>,
+    /// (lane n50) `m_readerTable`: each reader's cell and its packed script (`CRdrFile::ReadPacked`: the bytes
+    /// resolved as a file; `None` where it will not read -- the game frees it and keeps a null reader)
+    pub readers: Vec<Reader>,
     /// the region table (`m_regionTable`), its cells given the map's id (ValidateCells)
     pub regions: Vec<Region>,
     /// (lane pworld) the names table (`m_namesTable`: each name's cell and its 16 bytes), in the file's order --
@@ -241,11 +252,18 @@ impl Map {
         // reader's packed script of its bytes
         let n = u32_at(b, o).ok_or("readers")? as i32;
         o += 4;
-        let mut scripts = 0usize;
+        let mut readers = vec![];
+        let mut at = o + 0x10 * n.max(0) as usize;
         for i in 0..n.max(0) as usize {
-            scripts += u32_at(b, o + 0x10 * i + 0xc).ok_or("reader")? as usize;
+            let size = u32_at(b, o + 0x10 * i + 0xc).ok_or("reader")? as usize;
+            let mut loc = Loc::from_word(u32_at(b, o + 0x10 * i).ok_or("reader")?);
+            loc.map = id;
+            let flags = u32_at(b, o + 0x10 * i + 8).ok_or("reader")?;
+            let script = if size == 0 { None } else { b.get(at..at + size).and_then(gamez::rdr::create) };
+            readers.push(Reader { loc, flags, script });
+            at += size;
         }
-        o += 0x10 * n.max(0) as usize + scripts;
+        o = at;
         // read_routes: the count, each route's two regions and flags, its waypoints and its path
         let n = u32_at(b, o).ok_or("routes")?;
         o += 4;
@@ -294,6 +312,7 @@ impl Map {
             cells,
             runs,
             actions,
+            readers,
             regions,
             names,
             name_kinds,
