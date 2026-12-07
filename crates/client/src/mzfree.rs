@@ -2282,6 +2282,15 @@ impl Free {
                                 }
                                 fo.bit2 = Some(bit2);
                             }
+                            // (lane n50) the follow uncovered: CAiSFollow::OnSignal(3)'s host part (UpdatePhase(0), the path flag, the
+                            // collision) at the pop, as the shot-at state's -- left for a later pass it ran a frame late (cb-shoot-5
+                            // 1585: bravo1's follow Tick from step 0, SetRoute's ClearLook(AIL_DEPLOY)). Control N50_NO_POP_SIGNAL=1
+                            if std::env::var_os("N50_NO_POP_SIGNAL").is_none() {
+                                suspend_effects(k, &mut self.follow, i, rand);
+                                if let Some(e) = &k.refused {
+                                    return Err(e.clone());
+                                }
+                            }
                         } else {
                             k.starget = Some(st);
                             k.stack_timer += dt;
@@ -2446,6 +2455,15 @@ impl Free {
                                     fo.asked = stance;
                                 }
                                 fo.bit2 = Some(bit2);
+                            }
+                            // (lane n50) the follow uncovered: CAiSFollow::OnSignal(3)'s host part (UpdatePhase(0), the path flag, the
+                            // collision) at the pop, as the shot-at state's -- left for a later pass it ran a frame late (cb-shoot-5
+                            // 1585: bravo1's follow Tick from step 0, SetRoute's ClearLook(AIL_DEPLOY)). Control N50_NO_POP_SIGNAL=1
+                            if std::env::var_os("N50_NO_POP_SIGNAL").is_none() {
+                                suspend_effects(k, &mut self.follow, i, rand);
+                                if let Some(e) = &k.refused {
+                                    return Err(e.clone());
+                                }
                             }
                         } else {
                             k.spursue = Some(st);
