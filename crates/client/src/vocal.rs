@@ -173,6 +173,15 @@ impl Vocal {
         self.sounds.game.remove(census as u32 + 2, true, true, all);
     }
 
+    /// (lane n50) Whether PlayAt(kind)'s pain arm would draw for this SEAL now (a landing's pain cry, drawn inside the
+    /// body's tick): its sound a CSndGroup and its m_painWait 0. None: its character type not read.
+    pub fn pain_draws(&self, census: usize, kind: usize) -> Option<bool> {
+        let s = self.types.get(census).filter(|s| !s.is_empty())?;
+        let Some(snd) = s.get(kind).copied().flatten() else { return Some(false) };
+        let wait = self.pain_wait.get(census).copied().unwrap_or(0.0);
+        Some(wait == 0.0 && self.sounds.game.sounds[snd].group.is_some())
+    }
+
     /// (lane n50) A PlayAiSound of a pain kind that played (the gap 0, the chance 1 or more: OnSetHealth's 59, OnDeath's
     /// 60/61) -- `CCharacterType::PlayAt`'s damage and death arm, played at once (not queued): `GetSound(kind)` null,
     /// nothing; else only while the SEAL's `m_painWait` is 0, which it sets to 3.0 -- at `pos` (PlaySound3D) or, a Navy

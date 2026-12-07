@@ -1997,7 +1997,11 @@ impl Player {
         s.m_2e0 = dt;
         let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
             Some(match &inp.draws {
-                Some(d) => d[p].clone(),
+                Some(d) => {
+                    let mut x = d[p].clone();
+                    x.origin = Some(*rand);
+                    x
+                }
                 None => {
                     let mut d = crate::machine::Draws::default();
                     d.live = Some(*rand);
@@ -2254,7 +2258,11 @@ impl Player {
         };
         let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
             Some(match &inp.draws {
-                Some(d) => d[p].clone(),
+                Some(d) => {
+                    let mut x = d[p].clone();
+                    x.origin = Some(*rand);
+                    x
+                }
                 None => {
                     let mut d = crate::machine::Draws::default();
                     d.live = Some(*rand);

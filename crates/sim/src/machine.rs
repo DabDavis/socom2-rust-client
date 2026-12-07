@@ -78,6 +78,13 @@ pub struct Body {
     /// (lane pplayer11) The SEAL's health for HandleFallingDamage (`m_ffc`, `m_1014`, `m_health`, `m_isAlive`):
     /// the caller's copy in before the tick and out after (None: a hurting landing refused).
     pub fall_health: Option<crate::damage::Health>,
+    /// (lane n50) CSealCtrl::OnSetHealth's pain cry on a landing's SetHealth (PlayAiSound(59, 1.0): PlayAt's pain arm)
+    /// and OnDeath's (60) on a landing that kills: whether each draws -- its sound a CSndGroup and the body's m_painWait
+    /// 0 -- the caller's, from the voices, in before the tick (None: a landing that changes the health refused); and the
+    /// draw it made, (the kind, the stream's state before, the value), out after it (the caller plays the cry on that
+    /// draw: the group's weights, m_painWait)
+    pub fall_pain: Option<[bool; 2]>,
+    pub fall_pain_drawn: Option<(usize, u64, i32)>,
     /// (lane aibody19) ai::ANIMATE's anims the mission's walk asked this frame (anim, the block's stance byte), pushed
     /// by the body's frame after its PreTick (`Player::walk_anims_run`), and the top blend's m_animType the walk read
     /// (state 4's wait) -- the frame's start: the walk runs after entity_pre_tick, so a PreTick that changes the top
@@ -533,6 +540,19 @@ pub struct Ctx<'a> {
     pub draws: std::cell::RefCell<Option<Draws>>,
 }
 
+/// newlib's LCG multiplier's inverse mod 2^64 ([`Draws::own`] steps the stream back).
+const LCG_A_INV: u64 = {
+    let a: u64 = 6_364_136_223_846_793_005;
+    let mut x = a;
+    let mut i = 0;
+    while i < 6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(x)));
+        i += 1;
+    }
+    x
+};
+const _: () = assert!(6_364_136_223_846_793_005u64.wrapping_mul(LCG_A_INV) == 1);
+
 /// The record's weighted PickVariant draws for a phase, consumed in order ([`Ctx::draws`]).
 #[derive(Clone, Debug, Default)]
 pub struct Draws {
@@ -555,6 +575,8 @@ pub struct Draws {
     pub taken: usize,
     /// (lane n5) The console's shared stream as a record prints it ([`Stream`]): each draw from `live` re-seeded first.
     pub stream: Option<std::rc::Rc<std::cell::RefCell<Stream>>>,
+    /// (lane n50) The game's stream at the phase's start (a record's phase: `taken` moves it after), for [`Draws::own`].
+    pub origin: Option<crate::ai::Lcg>,
 }
 
 /// (lane n5) The console's one `rand()` as a record prints it (the port's `PLAT_RAND_TRACE=2 PLAT_RAND_STATE=1`: the
@@ -629,6 +651,28 @@ impl Draws {
             ..Default::default()
         }
     }
+    /// (lane n50) A plain `rand()` of the body's tick the record brackets nowhere (a landing's pain cry's PickSound): the
+    /// live stream's next, or in a record's phase the stream at its start (`origin`) moved by the draws taken so far --
+    /// either way one more taken. Ok((the stream's state before the draw, the value)).
+    pub fn own(&mut self) -> R<(u64, i32)> {
+        self.taken += 1;
+        if let Some(l) = self.live.as_mut() {
+            let v = match &self.stream {
+                Some(s) => s.borrow_mut().draw(l),
+                None => l.rand(),
+            };
+            // the state before: the LCG stepped back (A is odd)
+            let before = l.0.wrapping_sub(1).wrapping_mul(LCG_A_INV);
+            return Ok((before, v));
+        }
+        let mut g = self.origin.ok_or("a plain rand() of the body's tick: the phase's stream not known")?;
+        for _ in 1..self.taken {
+            g.rand();
+        }
+        let before = g.0;
+        Ok((before, g.rand()))
+    }
+
     /// (lane pplayer12) A plain `rand()` of the body's tick (HandleLanding's hard pick): the record's (`raw`,
     /// in order), else the live stream's.
     pub fn raw(&mut self) -> R<i32> {
@@ -1150,7 +1194,7 @@ impl Body {
                 // (lane pplayer11) func_00580360: the jump flag cleared, the fall's damage at 1.2 times
                 // the speed (the player neither invincible nor remote)
                 self.fall.jumped = false;
-                self.falling_damage(1.2 * speed)?;
+                self.falling_damage(cx, 1.2 * speed)?;
                 return Ok(());
             }
             self.fall.m_135c = 0.4;
@@ -1191,7 +1235,7 @@ impl Body {
     /// a weapon change cut (func_005A5DA0), the ladder and the climb let go and unstunned: what of them this
     /// side keeps (a held part, a change on top, a ladder refused, as `die`'s).
     fn handle_landing(&mut self, cx: &Ctx, speed: f32) -> R<()> {
-        let mut sev = self.falling_damage(speed)?;
+        let mut sev = self.falling_damage(cx, speed)?;
         if std::env::var_os("LAND_DBG").is_some() {
             eprintln!("[land] speed {speed} sev {sev} land_speed {:?} hard {}", self.fall.land_speed, self.fall.land_hard_fall_rate);
         }
@@ -1262,7 +1306,7 @@ impl Body {
     /// (lastkiller, HandleKiller) and func_00547A90's kind 253 are the caller's. The sounds and AdrenalineIncr are not
     /// this side's. Without the SEAL's health (`fall_health` None: the record-fed callers) a graded-none landing
     /// passes, any other is refused.
-    fn falling_damage(&mut self, speed: f32) -> R<i32> {
+    fn falling_damage(&mut self, cx: &Ctx, speed: f32) -> R<i32> {
         let ls = self.fall.land_speed;
         let st = self.stack.state;
         let none = st == 8 || st == 10;
@@ -1289,6 +1333,7 @@ impl Body {
             return Err("a landing's damage (HandleFallingDamage) without the SEAL's health");
         };
         let alive = h.alive;
+        let old = h.health;
         for i in 0..6 {
             h.ffc[i] -= h.max[i] * frac;
             if h.ffc[i] < 0.0 {
@@ -1296,6 +1341,28 @@ impl Body {
             }
         }
         crate::damage::update_health(h, 3, crate::damage::DeathType::Falling);
+        // (lane n50) SetHealth told the controller (a change, the SEAL still alive): CSealCtrl::OnSetHealth's
+        // PlayAiSound(59, 1.0) -- PlayAt's pain arm, one PickSound draw when the cry is a group and m_painWait is 0
+        // (`fall_pain`, the caller's from the voices); the draw in its place, before HandleLanding's own rand()
+        // ... or, the SEAL killed, CSealCtrl::OnDeath's cry: PlayAiSound(60, 1.0) for every death type but the knife's,
+        // CQB's, a head shot's (61) and a ghost's (none) -- a fall's included (the AI's OnDeath has none for it)
+        let kind = if h.alive && h.health != old {
+            Some(0)
+        } else if alive && !h.alive {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(k) = kind.filter(|_| std::env::var_os("N50_NO_FALL_PAIN").is_none()) {
+            match self.fall_pain {
+                Some(d) if d[k] => {
+                    let (st, v) = cx.draws.borrow_mut().as_mut().ok_or("a landing's cry (PickSound) without a stream")?.own()?;
+                    self.fall_pain_drawn = Some((if k == 0 { 59 } else { 60 }, st, v));
+                }
+                Some(_) => {}
+                None => return Err("a landing's SetHealth: the controller's OnSetHealth / OnDeath (its cry's PickSound) not known"),
+            }
+        }
         if alive && !h.alive {
             self.alive = false;
             if frac > 0.0 {
@@ -2994,7 +3061,7 @@ impl Body {
             self.fall.bit9 = false;
             self.fall.bit10 = false;
             self.fall.jumped = false;
-            self.falling_damage(1.2 * self.fall.m_1364)?;
+            self.falling_damage(cx, 1.2 * self.fall.m_1364)?;
             self.fall.m_1364 = 0.0;
         }
         if self.fall.gravity != 0.0 {

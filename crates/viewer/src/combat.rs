@@ -1036,6 +1036,35 @@ impl Combat {
                                     self.refuse(&e);
                                 }
                             }
+                            // (lane n50) the player's own controller told too: CSealCtrl::OnSetHealth (seal_control.cpp) --
+                            // PlayAiSound(59 DAMAGE, 1.0, AIE_NONE): no gap, a chance of 1 draws nothing -- so PlayAt's pain
+                            // arm at its m_posW, one PickSound draw while its m_painWait is 0 (and the pad's rumble)
+                            // -- or, killed, CSealCtrl::OnDeath's PlayAiSound: 61 for a knife, CQB or head shot, none for a
+                            // ghost, 60 for any other
+                            let cry = if now_alive && now_health != old_health {
+                                Some(59)
+                            } else if !now_alive {
+                                match o.update.as_ref().and_then(|u| u.died) {
+                                    Some(damage::DeathType::KnifeKill | damage::DeathType::Cqb | damage::DeathType::Headshot) => Some(61),
+                                    Some(damage::DeathType::Ghost) => None,
+                                    _ => Some(60),
+                                }
+                            } else {
+                                None
+                            };
+                            if let (false, true, Some(kind)) = (ai, alive, cry)
+                                && std::env::var_os("N50_NO_PLAYER_PAIN").is_none()
+                            {
+                                let r = self.body_pos(i, &name, mz, bodies).and_then(|pos| {
+                                    let client::mzanim::Mission { vocal, ps, .. } = &mut *mz;
+                                    let v = vocal.as_mut().ok_or("the voices not loaded: the player's OnSetHealth / OnDeath cry (PickSound) not taken")?;
+                                    let state = ps.rand.state;
+                                    v.pain(i, kind, Some(pos), state, &mut || ps.rand.next() as u32).map(|_| ())
+                                });
+                                if let Err(e) = r {
+                                    self.refuse(&e);
+                                }
+                            }
                             // (lane combat4) UpdateHealth's damage anim on a living SEAL: WeaponHitAnim(FindRandomDamageAnim)
                             if let (true, Some(damage::Anim::Damage(w))) = (now_alive, o.update.and_then(|u| u.anim)) {
                                 if Some(i) == self.player {

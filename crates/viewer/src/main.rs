@@ -1936,6 +1936,13 @@ impl Scene {
         // (lane pplayer11) the player's health in and out of its ticks (a landing's HandleFallingDamage)
         p.player.body.fall_health = self.combat.as_ref().and_then(|c| c.player_health());
         // (lane n50) HandleBloodDrip on the player's PrePostTick (its health known: the combat's)
+        // (lane n50) a landing's SetHealth: CSealCtrl::OnSetHealth's pain cry -- whether its PickSound draws (the body draws
+        // it in its tick, in place)
+        p.player.body.fall_pain = self.mz.as_ref().and_then(|m| {
+            let me = m.free.as_ref()?.seals.iter().position(|x| x.player)?;
+            let v = m.vocal.as_ref()?;
+            Some([v.pain_draws(me, 59)?, v.pain_draws(me, 60)?])
+        });
         if p.player.blood.is_none() && p.player.body.fall_health.is_some() {
             p.player.blood = self.blood_textures.map(|textures| sim::play::BloodDrip { textures, ..Default::default() });
         }
@@ -2023,6 +2030,20 @@ impl Scene {
                 eprintln!("[play] tick {}: a landing's damage at speed {} (HandleFallingDamage): {:?} health {} alive {}", p.ticks, p.player.body.fall.speed, h.ffc, h.health, h.alive);
             }
             cb.set_player_health(h);
+        }
+        // (lane n50) the landing's pain cry drawn in the tick: PlayAt's pain arm played on that draw (m_painWait 3, the
+        // group's weights), at the player's m_posW
+        if let Some((kind, state, v)) = p.player.body.fall_pain_drawn.take() {
+            let pos = p.player.pos;
+            let r = self.mz.as_mut().ok_or("the mission not loaded").and_then(|m| {
+                let me = m.free.as_ref().and_then(|f| f.seals.iter().position(|x| x.player)).ok_or("the player's census place not known")?;
+                let voc = m.vocal.as_mut().ok_or("the voices not loaded")?;
+                let mut once = Some(v as u32);
+                voc.pain(me, kind, Some(pos), state, &mut || once.take().unwrap_or(u32::MAX)).map_err(|_| "the landing's pain cry: the voices' pick and the tick's draw differ")
+            });
+            if let Err(e) = r {
+                p.refused.get_or_insert(e);
+            }
         }
         // (lane pplayer12) a landing that killed the player: its credit and kind, the valve, the death camera; then
         // OnDeath's local arm (the body's m_isAlive the landing cleared; the zoom here, after the tick)
