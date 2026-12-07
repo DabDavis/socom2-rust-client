@@ -2738,7 +2738,24 @@ impl Free {
                     k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
                 }
                 // StateTick over an empty stack returns at once (the script is pushed by the walk's `<name>_start`)
-                None if k.stack.is_some() => {}
+                // (lane n50) ... but PreTick's mode dispatch still runs (seal_ai.cpp ~7480: func_00556370, StateTick, then the
+                // switch on m_3f4): a follower popped off a dead master is mode 1 over an empty stack -- func_00567690 (the
+                // glance's countdown, CreepTick on the controller's goal: ScanTick's SetGoalDir(1) turns it, p12-lift-hf 1343
+                // `G 1 1 ..`, anim 21 at 1344) and func_0056A760. Its mover is the follow's (kept in `followers` by the pop).
+                // Control N50_NO_EMPTY_MOVE=1
+                None if k.stack.is_some() => {
+                    if (k.mode == 1 || k.mode == 2)
+                        && self.follow.bodies.contains_key(&i)
+                        && self.follow.followers.contains_key(&i)
+                        && std::env::var_os("N50_NO_EMPTY_MOVE").is_none()
+                    {
+                        let av = aware.map(|a| a.1);
+                        let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, target(i).map(|v| v.valid), dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                            k.refused.get_or_insert(e);
+                        }
+                    }
+                }
                 None => {
                     k.refused.get_or_insert("CSealCtrlAi::Tick: the state stack not computed".into());
                 }
@@ -3392,7 +3409,9 @@ fn goto_frame(
     let group = k.group;
     let stack: Vec<i32> = k.stack.as_ref().ok_or("the AI's frame: the state stack not computed")?.kinds.clone();
     let stack_m10 = k.stack.as_ref().map(|s| s.m10);
-    let top = *stack.first().ok_or("the AI's frame on an empty stack")?;
+    // (lane n50) an empty stack's top is 0 (AI_STATE_NONE: the record's `L` line prints `top 0 n 0` for a follower popped off
+    // its dead master, p12-lift-hf 1343) -- AiStateIs answers false for every kind; PreTick's mode dispatch runs all the same
+    let top = stack.first().copied().unwrap_or(0);
     let cc = sim::followai::Consts { front: &fc, steps: &kc.steps, plan: &kc.plan, ai: &kc.ai, follow: &kc.follow, ladder_anims: kc.ladder_anims, hide: &kc.hide };
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
