@@ -480,9 +480,12 @@ pub fn mode3(
                 f.leg.strafe = out.strafe;
                 goal = out.thg;
             }
-            crate::ai::TickOut::Stop { keep, mode1, popped } => {
+            crate::ai::TickOut::Stop { keep, mode1, popped, walked } => {
                 for _ in 0..popped {
                     f.path.pop_point();
+                }
+                if crate::ai::StopLeg::apply(walked, &mut f.leg) {
+                    f.leg_set = true;
                 }
                 if !keep {
                     f.thr = [0.0; 4];

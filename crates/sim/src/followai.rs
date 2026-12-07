@@ -1101,10 +1101,11 @@ pub fn frame(
                     f.leg.strafe = out.strafe;
                     goal = out.thg;
                 }
-                crate::ai::TickOut::Stop { keep, mode1, popped } => {
+                crate::ai::TickOut::Stop { keep, mode1, popped, walked } => {
                     for _ in 0..popped {
                         f.path.pop_point();
                     }
+                    crate::ai::StopLeg::apply(walked, &mut f.leg);
                     // the path ran out: SetAiMode(1) inside the follow (state 9) is SetAiMode(6) -- the mode it is in, a
                     // no-op (CSealCtrlAi::SetAiMode's first test); StopThrottles(false)
                     let _ = mode1;

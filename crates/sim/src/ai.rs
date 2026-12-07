@@ -685,8 +685,41 @@ pub enum TickOut {
         leg: Option<(V3, V3, f32)>,
     },
     /// StopThrottles(keep): the goals zero, the throttles too unless kept; `mode1` the path ran out
-    /// (SetAiMode(1))
-    Stop { keep: bool, mode1: bool, popped: usize },
+    /// (SetAiMode(1)). (lane n50) `walked`: the leg as the points popped before the stop left it (RouteLegBack's new
+    /// leg and its resets) -- the controller keeps it (p11-dive-hf 1492: bravo2 reaches its point and stops on the
+    /// alert hold with the leg (968, 1048) -> (938, 1098) already set; the old leg kept turned it a frame late)
+    Stop { keep: bool, mode1: bool, popped: usize, walked: Option<StopLeg> },
+}
+
+/// (lane n50) What RouteLegBack wrote on the leg before a stop: the new leg (if one was set) and the words it resets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StopLeg {
+    pub leg: Option<(V3, V3, f32)>,
+    pub leg_dot: f32,
+    pub leg_done: f32,
+    pub strafe: f32,
+    pub strafe_time: f32,
+}
+
+impl StopLeg {
+    fn of(popped: usize, set: Option<(V3, V3, f32)>, leg: &LegIn) -> Option<StopLeg> {
+        (popped > 0).then_some(StopLeg { leg: set, leg_dot: leg.leg_dot, leg_done: leg.leg_done, strafe: leg.strafe, strafe_time: leg.strafe_time })
+    }
+
+    /// Applied on the controller's leg (control N50_NO_STOP_LEG=1: dropped, as before).
+    pub fn apply(w: Option<StopLeg>, leg: &mut LegIn) -> bool {
+        let Some(w) = w.filter(|_| std::env::var_os("N50_NO_STOP_LEG").is_none()) else { return false };
+        if let Some((from, to, len)) = w.leg {
+            leg.leg_from = from;
+            leg.leg_to = to;
+            leg.leg_len = len;
+        }
+        leg.leg_dot = w.leg_dot;
+        leg.leg_done = w.leg_done;
+        leg.strafe = w.strafe;
+        leg.strafe_time = w.strafe_time;
+        w.leg.is_some()
+    }
 }
 
 /// The SEAL's line walk toward its point (OVL2 0x56A130 with its callback 0x56A2E0, a reach of 30):
@@ -798,6 +831,7 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
                 keep: false,
                 mode1: true,
                 popped,
+                walked: StopLeg::of(popped, set, &leg),
             });
         }
         let Some(Some(cur)) = tail.first().copied() else {
@@ -888,6 +922,7 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
                     keep: true,
                     mode1: false,
                     popped,
+                    walked: StopLeg::of(popped, set, &leg),
                 });
             }
         } else if let Some((at, met)) = walk {
@@ -928,6 +963,7 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
                     keep: true,
                     mode1: false,
                     popped,
+                    walked: StopLeg::of(popped, set, &leg),
                 });
             }
         } else if leg.stamp != 0 {
@@ -940,6 +976,7 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
                     keep: true,
                     mode1: false,
                     popped,
+                    walked: StopLeg::of(popped, set, &leg),
                 });
             }
         }
