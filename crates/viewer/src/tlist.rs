@@ -472,6 +472,30 @@ impl Live {
         }
     }
 
+    /// (lane n50) `CleanupDiPool(seal)` (seal_sensors.cpp, OVL2 0x5CC8A0), CSealCtrlAi::OnDeath's last call: the dying
+    /// SEAL's own requests released (`CDiPool::Release`: state 1, no DiIntersect), then for each target in ITS list the
+    /// target's CTarget for it (`FindTarget`) unhooked -- its request dropped, m_unk28 0. Before this a ray another SEAL had
+    /// asked at the corpse stayed queued, was registered a frame later and never taken (SensorPreTick skips a dead target):
+    /// cb-shoot-5's pool rotation after SEAL 7's death at 1530. A turret in the list: its CTarget's request is the turret's
+    /// own sensing (veh_turret.cpp), not modelled -- none of the records' turrets asks rays.
+    pub(crate) fn cleanup_di_pool(&mut self, census: usize) {
+        if self.refused.is_some() || !self.seeded {
+            return;
+        }
+        let me = self.seal_id(census);
+        self.pool.release(me);
+        let ids: Vec<u32> = self.lists.list(me).iter().map(|t| t.id).collect();
+        for id in ids {
+            let Some(j) = self.census_of(id) else { continue };
+            if !self.lists.list(id).iter().any(|t| t.id == me) {
+                continue;
+            }
+            if let Some(sl) = self.slots.get_mut(&(j, census)) {
+                self.pool.drop(&mut sl.ray);
+            }
+        }
+    }
+
     /// The census SEAL's target list (its m_targets in order: entity ids and m_distSq), as the last update left it.
     pub(crate) fn list_of(&self, census: usize) -> Result<Vec<(u32, f32)>, String> {
         if let Some(r) = &self.refused {
@@ -497,6 +521,18 @@ impl Live {
             return Err(r.clone());
         }
         let last = self.last.as_ref().ok_or("no target list before this frame")?;
+        // (lane n50) the distances SensorPreTick reads are THIS frame's update's (the frame-start places): cb-shoot-5's
+        // `[ai] <id> T cone` lists at frame f carry m_distSq from the `[sim] S` places of f - 1 (bravo1 -> Road1 at 1153:
+        // 651112.69, S 1152's; the last update's 654050.31 is S 1151's), and so do the enemies' (Road1 -> the player).
+        // The last frame's list put every AI's range crossing a frame late (bravo1's first ray at Road1 1154, the
+        // record's 1153), and with it the pool's rotation. `N50_LIST_LAST=1` reads the last update's (the old way).
+        let cur;
+        let last = if std::env::var("N50_LIST_LAST").is_ok() {
+            last
+        } else {
+            cur = &self.lists.targets;
+            cur
+        };
         Ok(last
             .get(&self.seal_id(census))
             .map(|v| v.iter().filter_map(|t| Some((self.census_of(t.id)?, t.dist_sq))).collect())

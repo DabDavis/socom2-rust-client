@@ -240,6 +240,8 @@ struct Scene {
     hear: hear::Hearing,
     /// lane sense4: the camera's m_mid_plane this frame (the world's plus SeeFarther's factor; None: not known)
     sn4_far: Option<f32>,
+    /// (lane n50) the player's view range and FOV tan as its controller's constructor set them (`follow.rs`'s sense pass)
+    player_vis: Option<(f32, f32)>,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -374,6 +376,7 @@ impl Scene {
             ai_brain: Default::default(),
             hear: Default::default(),
             sn4_far: None,
+            player_vis: None,
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -873,6 +876,14 @@ impl Scene {
             cb.land(p, &mut mz, &mut |ev, mz| self.body_event(ev, mz));
             // the falls were made as the deaths landed
             cb.fallen = cb.deaths.len();
+            // (lane n50) each AI death's CleanupDiPool (OnDeath's last call), in order
+            for i in std::mem::take(&mut cb.di_cleanups) {
+                if std::env::var("N50_NO_CLEANUP").is_err()
+                    && let Some(l) = self.tlive.as_mut()
+                {
+                    l.cleanup_di_pool(i);
+                }
+            }
             self.combat = Some(cb);
             self.mz = Some(mz);
         }

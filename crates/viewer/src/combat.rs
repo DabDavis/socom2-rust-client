@@ -216,6 +216,10 @@ pub struct Combat {
     /// (lane n33) The Hits this console reported on a LAN round's remote SEAL (func_005A5A80's online arm:
     /// ReportWeaponHitDamage -> SendHitMessage), in order -- taken by the caller (the live harness sends them).
     pub net_hits: Vec<net::app::Hit>,
+    /// (lane n50) the AIs whose CSealCtrlAi::OnDeath ran this frame, in order: its last call, CleanupDiPool (the dying
+    /// SEAL's requests released, every target's request at it dropped), is the target lists' -- taken by the caller
+    /// (`tlist::Live::cleanup_di_pool`)
+    pub di_cleanups: Vec<usize>,
     /// (lane n33) the remote SEAL's id, the shooter's and its place for this frame's casts (`Play::cast_remote`)
     remote: Option<(u16, u16, [f32; 3], bool)>,
     /// (lane n33) the remote SEAL's `m_lastprojectile` on this console (the round's key: a head or body hit sets it)
@@ -366,6 +370,7 @@ impl Combat {
                 kill_valve_steps: 0,
             },
             net_hits: vec![],
+            di_cleanups: vec![],
             remote: None,
             remote_last: None,
             net_killer: None,
@@ -1191,6 +1196,8 @@ impl Combat {
                 let _ = mz.draw();
             }
         }
+        // the rest of OnDeath draws nothing; its last call, CleanupDiPool, is the pool's (the caller's)
+        self.di_cleanups.push(i);
         Ok(())
     }
 

@@ -699,9 +699,21 @@ impl Scene {
             let pk = sim::sense::PlayerConeK::new(&self.ovl.zsealetc);
             let vc = sim::sense::ViewConsts::new(&self.ovl.zsealetc);
             let wmid = self.world.as_ref().and_then(sim::play::world_mid_plane);
-            let pvis = vc.zip(wmid).map(|(vc, m)| {
-                (sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(m))), sim::sense::set_view_fov(&vc, 1.3962634).1)
-            });
+            // (lane n50) CSealCtrl's constructor's SetViewRange(1000) -- capped by the camera's reach AS IT WAS THEN -- and
+            // SetViewFOV are the player's only ones (InitAiBrain's are the AI's; ReCreate keeps the controller): taken once.
+            // Recomputed every frame, the world camera's mid plane as it moved (cb-shoot-5 f820-849: 850 -> 1200, while the
+            // HUD shows RANGE(m); what moves it not chased) raised the player's range 807.5 -> 1000, and it asked rays at
+            // Road1 (940 off) the game's never did (the record's first player ray is 1011), which set the pool's rotation
+            let pvis = match self.player_vis {
+                Some(x) if std::env::var("N50_PVIS_LIVE").is_err() => Some(x),
+                _ => {
+                    let x = vc.zip(wmid).map(|(vc, m)| {
+                        (sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(m))), sim::sense::set_view_fov(&vc, 1.3962634).1)
+                    });
+                    self.player_vis = x;
+                    x
+                }
+            };
             if let (Some(me), true, true) = (me_at, live.seeded, part == SensePart::PlayerPre) {
                 let cone = (|| -> Result<sim::sense::Cone, String> {
                     let (m, zoom, _) = pview.ok_or("the player's view not given")?;
