@@ -112,6 +112,16 @@ pub struct FireFeed {
     pub infinite: bool,
 }
 
+/// (lane n50) HandleBloodDrip's inputs and state: `m_blooddriptexhandles`' count (decals.rdr's BLOOD_DRIP_DECALS entries
+/// whose TEXTURENAME resolves: InitDecalHandles) and `m_blooddriptimer` (CZSealBody 0x214, the constructor's 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BloodDrip {
+    pub textures: usize,
+    pub timer: f32,
+    /// the decals applied (ApplyDecal is not modelled: counted)
+    pub drips: usize,
+}
+
 /// `m_last_altitude`: the ground the SEAL stands on (its polygon's flag word, 0 for none; its first
 /// word, the region the next probe searches).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -620,6 +630,8 @@ pub struct Player {
     pub online_moved: usize,
     /// (lane snd7) HandleSealStep's footfalls (an observation: nothing in the simulation reads them).
     pub steps: Steps,
+    /// (lane n50) HandleBloodDrip's state ([`BloodDrip`]); `None`: not modelled (no draws -- a record-seeded body).
+    pub blood: Option<BloodDrip>,
     /// (lane ai7) HandleWater's ripple anims as SealProcessAltitude asks them since the caller last drained them (the
     /// anims are the mission's ZAnim's: `client::mzfree`'s `seal_water`).
     pub water: Vec<Water>,
@@ -1202,6 +1214,7 @@ impl Player {
             online: None,
             online_moved: 0,
             steps: Steps::default(),
+            blood: None,
             water: vec![],
             node_quat: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
@@ -1397,6 +1410,7 @@ impl Player {
             online: None,
             online_moved: 0,
             steps: Steps::default(),
+            blood: None,
             water: vec![],
             node_quat: None,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
@@ -1550,6 +1564,52 @@ impl Player {
         gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
         m[12..15].copy_from_slice(&self.pos);
         m
+    }
+
+    /// (lane n50) `CZSealBody::HandleBloodDrip` (seal_env.cpp, OVL2 0x5A33B0; PrePostTick's last call): a wounded SEAL
+    /// (m_health below 1), offline, drips blood on its timer: run down by dT while above 0, else drawn again
+    /// (`3 * Rand01()`), a decal picked (`rand() % n` with more than one), and with m_last_altitude's node -- GetVisualNode
+    /// of none is none, of any node a node (its visual, or the world's child) -- its size drawn (RandSize's Rand01: the
+    /// range lost, `min + r * (max - max)`) and the decal applied (ApplyDecal: not modelled -- it draws nothing). The
+    /// altitude's node: none after TeleportTo (no polygon, region -1), a polygon's with a flag word; a ground with no
+    /// polygon otherwise (a SEAL's node or none) is refused.
+    fn blood_drip(&mut self, dt: f32) -> R<()> {
+        let Some(b) = self.blood.as_mut() else { return Ok(()) };
+        if self.online.is_some() || self.remote {
+            return Ok(());
+        }
+        let h = self.body.fall_health.as_ref().ok_or("HandleBloodDrip: the SEAL's health (m_health) not known")?;
+        if !(h.health < 1.0) {
+            return Ok(());
+        }
+        if b.timer > 0.0 {
+            b.timer -= dt;
+            return Ok(());
+        }
+        let n = b.textures;
+        let node = if self.alt.flags != 0 {
+            true
+        } else if self.alt.region == u32::MAX {
+            false
+        } else {
+            return Err("HandleBloodDrip: m_last_altitude with no polygon (a SEAL's node or none: GetSeal not modelled)");
+        };
+        let draw = |p: &mut Player| match &p.stream {
+            Some(x) => x.borrow_mut().draw(&mut p.rand),
+            None => p.rand.rand(),
+        };
+        let r = draw(self);
+        let timer = 3.0f32 * (4.656_613e-10f32 * r as f32);
+        if n > 1 {
+            draw(self);
+        }
+        if n > 0 && node {
+            draw(self);
+        }
+        let b = self.blood.as_mut().unwrap();
+        b.timer = timer;
+        b.drips += (n > 0 && node) as usize;
+        Ok(())
     }
 
     /// (lane snd7) `CZSealBody::HandleSealStep`: on a looping top blend, the left foot's step as its phase
@@ -3024,6 +3084,8 @@ impl Player {
         out.d = Some(self.snap());
         // (lane snd7) HandleSealStep (after the kit's Tick and TickStun): an observation for the sound
         self.seal_step(st, vu0, inp)?;
+        // (lane n50) HandleBloodDrip, PrePostTick's last call
+        self.blood_drip(dt)?;
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
         // (lane ai13) m_altitude_characters (CollidePlayers met a prone or dead SEAL upright) puts the characters

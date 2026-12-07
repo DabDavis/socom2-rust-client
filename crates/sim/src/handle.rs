@@ -515,6 +515,18 @@ mod tests {
 
 /// theMission's `ai_params.ambient_noise` (CMission::AI_PARAMS at 0x144, +0x30: theMission+0x174, Reset's 1.0,
 /// mission.rdr's `ai_params { ambient_noise }` over it) -- the CanSeePoint range's factor in HandleEvent.
+/// (lane n50) theMission's `ai_params.recycle_time` (CMission::AI_PARAMS at 0x144, +0xC: theMission+0x150, the
+/// `times[3]` CSealCtrlAi::PostMortemPreTick holds a corpse's m_6f0 to): Read sets it to `respawn_time` (Reset's
+/// data_003DE5F0, 10, and never below it), so mission.rdr's `respawn_time` decides it; Reset's own 60 is overwritten.
+pub fn recycle_time(mission: &gamez::rdr::Value) -> f32 {
+    const MIN: f32 = 10.0;
+    let mut x = [MIN];
+    if let Some(ai) = gamez::rdr::findtag(mission, b"ai_params").and_then(|f| f.value()) {
+        gamez::rdr::find_real(ai, b"respawn_time", &mut x);
+    }
+    if x[0] < MIN { MIN } else { x[0] }
+}
+
 pub fn ambient_noise(mission: &gamez::rdr::Value) -> f32 {
     let mut x = [1.0f32];
     if let Some(ai) = gamez::rdr::findtag(mission, b"ai_params").and_then(|f| f.value()) {

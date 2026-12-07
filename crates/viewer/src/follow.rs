@@ -16,6 +16,7 @@ macro_rules! body_cx {
             combat: $s.combat.as_ref(),
             tick_dt: $s.replay_dt.then_some($s.sn4_dt),
             asleep_dt: if $s.replay_dt { $s.sn4_dt } else { 1.0 / 60.0 },
+            blood_textures: $s.blood_textures,
         }
     };
 }
@@ -330,7 +331,8 @@ impl Scene {
                 }
             }
             let was = live.refused.is_none();
-            live.tick(&ins);
+            live.recycle_time = self.recycle_time;
+            live.tick(&ins, if self.replay_dt { self.sn4_dt } else { 1.0 / 60.0 });
             if was && let Some(r) = &live.refused {
                 eprintln!("[sn4] the target lists stop: {r}");
             }
@@ -414,7 +416,8 @@ impl Scene {
             let awake: Vec<usize> = (0..f.seals.len())
                 // (lane aibody9) a dozing AI's PreTick returns before SensorPreTick too (now that the doze's push is
                 // computed, its controller is not refused)
-                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none() && !k.pretick_held(f.ai_enabled)))
+                // (lane n50) and alive: a dead AI's PreTick takes its dead arm (`Live::dead_tick`)
+                .filter(|&j| f.seals[j].alive && matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none() && !k.pretick_held(f.ai_enabled)))
                 .collect();
             // (lane aibody5) an awake AI whose controller is refused senses nothing more here: said once, as its sightings' loss
             // (lane ai18's "Road3 stops checking the player after frame 3" was this: its controller refused by the walk)
@@ -544,6 +547,20 @@ impl Scene {
             // (lane ai3) one AI's at a time (`SensePart::Ai`): the walk's ai_tick runs each AI's whole PreTick in turn
             for j in (0..f.seals.len()).filter(|&j| part == SensePart::Ai(j)) {
                 if !awake.contains(&j) {
+                    // (lane n50) PreTick's dead arm (after the suspended arm's early return): the spray alone
+                    if !f.seals[j].alive
+                        && matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && !(k.stack.as_ref().is_some_and(|st| st.is(sim::stack::SUSPENDED)) && k.pretick_held(f.ai_enabled)))
+                    {
+                        let navy = client::mzfree::loaded_team(&f.seals[j]) & 2 != 0;
+                        let body = self.followers.iter_mut().find(|x| x.idx == j && x.refused.is_none()).map(|x| &mut x.play);
+                        let had = live.attack_refused.contains_key(&j);
+                        if let Err(e) = live.dead_tick(j, navy, body, dt)
+                            && !had
+                        {
+                            eprintln!("[n50] seal {j}: {e}");
+                        }
+                        continue;
+                    }
                     // (lane aibody25) PreTick's suspended arm returns before EventTick
                     if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
                         event_tick!(j);
@@ -2173,6 +2190,10 @@ impl Scene {
         }
         // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
         x.play.player.body.fall_health = bc.combat.and_then(|c| c.victim_health(x.idx));
+        // (lane n50) HandleBloodDrip on its PrePostTick (its health known: the combat's)
+        if x.play.player.blood.is_none() && x.play.player.body.fall_health.is_some() {
+            x.play.player.blood = bc.blood_textures.map(|textures| sim::play::BloodDrip { textures, ..Default::default() });
+        }
         x.play.tick_dt = bc.tick_dt;
         true
     }
@@ -2541,6 +2562,8 @@ pub(crate) struct BodyCx<'a> {
     /// the tick's dT (a replay's), and an asleep body's
     pub tick_dt: Option<f32>,
     pub asleep_dt: f32,
+    /// (lane n50) HandleBloodDrip's texture count (`Scene::blood_textures`)
+    pub blood_textures: Option<usize>,
 }
 
 /// (lane ai5) What a body's PreTick reads of its controller's frame (`Scene::body_pre_in`).

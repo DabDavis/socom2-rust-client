@@ -14,8 +14,9 @@
 //! in m_list order, every flag on (the changes since creation then applied as calls).
 //!
 //! Refused (the lists then answer `Err` with the reason, and every consumer refuses rather than guessing): an AI SEAL's
-//! death (lane n29: a remote SEAL's is not -- it has no fade, `SealIn::remote`; lane n36: nor the player's) (the corpse's fade -- seal_ai.cpp's m_6f0 against times[3] while appCamera->m_bc -- takes it out of the
-//! lists later: not modelled), a turret whose yaw joint or fire point was not found (its m_posW), and anything
+//! death's END (lane n50: the corpse stays in the lists, its update off, until PostMortemPreTick's m_6f0 reaches
+//! times[3], the mission's recycle_time -- that drop, the fade and RecycleEntity are not modelled; lane n29: a remote
+//! SEAL has no fade, `SealIn::remote`; lane n36: nor the player), a turret whose yaw joint or fire point was not found (its m_posW), and anything
 //! `Lists::update` refuses.
 
 use sim::tlist::{Ent, Lists, ENT_TYPE_SEAL};
@@ -46,6 +47,10 @@ pub(crate) struct Live {
     pub ins: Vec<SealIn>,
     /// (lane n48) `data_0066B008`: the enemy's first SetTarget on a SEAL-side target said ENEMY_AWARE (once a mission)
     aware_said: bool,
+    /// (lane n50) theMission's `ai_params.recycle_time` (`sim::handle::recycle_time`); None: mission.rdr not read
+    pub recycle_time: Option<f32>,
+    /// (lane n50) by census place, a dead AI's m_6f0 (PostMortemPreTick's `+= dT` each tick after the death)
+    dead_for: std::collections::BTreeMap<usize, f32>,
     /// (lane aibody2) the AIs' cone tests made live (an enemy within range) and how many perceived nothing
     pub cone_tests: usize,
     /// (lane aibody3) the sensor rays' pool (CDiPool) and each (AI, target) CTarget's slot by census places
@@ -370,7 +375,7 @@ impl Live {
     }
 
     /// UpdateTargetList for this frame (PreTickAll's) over the turrets and the census's SEALs.
-    pub(crate) fn tick(&mut self, seals: &[SealIn]) {
+    pub(crate) fn tick(&mut self, seals: &[SealIn], dt: f32) {
         self.ins = seals.to_vec();
         if self.refused.is_some() {
             return;
@@ -395,17 +400,34 @@ impl Live {
             // (lane n36) the player's death is CSealCtrl::OnDeath's: no flag cleared (only CSealCtrlAi::OnDeath's
             // SetUpdateTargetList(false)) and no fade (the AI controller's PostMortemPreTick) -- it stays in the lists,
             // updating and included, m_isAlive 0 (ckl1/1's 1157: `[sn] E 102 2 1 1 0`)
-            if !s.alive && !s.remote && !s.player {
-                self.refused = Some(format!(
-                    "SEAL {j} died (the corpse's fade out of the target lists -- m_6f0 against times[3] -- not modelled)"
-                ));
-                return;
+            // (lane n50) an AI's corpse: CSealCtrlAi::OnDeath's SetUpdateTargetList(false), still included until its
+            // PostMortemPreTick (each tick after the death, after this update: `m_6f0 += dT` while appCamera->m_bc)
+            // reaches times[3] (recycle_time) and calls SetIncludeInTargetList(false) -- then FadeToward and
+            // RecycleEntity take it off m_list. Its first PostMortemPreTick is the tick after the death's, so the
+            // timer this update reads is the earlier ticks' dTs. Neither that drop nor the fade is modelled: refused
+            // there (and the arm's conditions -- nofade's m_aibit5, the group, a respawn count, aiEnabled -- are not
+            // read: each only delays or stops the drop, and nothing before it differs)
+            let corpse = !s.alive && !s.remote && !s.player;
+            if corpse {
+                let Some(rt) = self.recycle_time else {
+                    self.refused = Some(format!("SEAL {j} died (the mission's recycle_time not read)"));
+                    return;
+                };
+                let t = self.dead_for.entry(j).or_insert(0.0);
+                if *t >= rt {
+                    self.refused = Some(format!(
+                        "SEAL {j}'s corpse leaves the target lists (m_6f0 {t} >= recycle_time {rt}: the drop, the fade and \
+                         RecycleEntity not modelled)"
+                    ));
+                    return;
+                }
+                *t += dt;
             }
             let on = s.player || !s.asleep;
             ents.push(Ent {
                 id: self.seal_id(j),
                 ty: ENT_TYPE_SEAL,
-                upd: on && s.upd,
+                upd: on && s.upd && !corpse,
                 inc: on && s.inc,
                 alive: s.alive,
                 team: s.team,
@@ -865,6 +887,33 @@ impl Live {
         if r == Ok(true) {
             let me = self.seal_id(census);
             self.pool.request_done(me);
+        }
+        r
+    }
+
+    /// (lane n50) CSealCtrlAi::PreTick's dead arm (m_isAlive clear: the slices widened -- mzfree's --, func_005659E0,
+    /// return true): no target look, no SensorPreTick, so no AttackTick. The spray kept up: run down, or -- with a timer
+    /// and ammunition -- its trigger held on a dead body (SetTrigger(true): the kit fires): refused by name.
+    pub(crate) fn dead_tick(&mut self, census: usize, navy: bool, body: Option<&mut crate::play::Play>, dt: f32) -> Result<(), String> {
+        if let Some(e) = self.attack_refused.get(&census) {
+            return Err(e.clone());
+        }
+        let Some(a) = self.attack.get_mut(&census) else { return Ok(()) };
+        let r = (|| {
+            let has = match body {
+                Some(p) => p.player.body.kit.cur_item_has_ammo(),
+                None if navy || !(a.spray > 0.0) => false,
+                None => return Err("the dead AI's spray: its body (its kit) not made".to_string()),
+            };
+            let sp = sim::aifire::spray(navy, a.spray, has, dt);
+            a.spray = sp.timer;
+            if sp.fired {
+                return Err("the dead AI's spray fires (func_005659E0's SetTrigger on a dead body: not modelled)".into());
+            }
+            Ok(())
+        })();
+        if let Err(e) = &r {
+            self.attack_refused.insert(census, e.clone());
         }
         r
     }

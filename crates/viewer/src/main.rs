@@ -144,6 +144,10 @@ struct Scene {
     msound: Option<msound::MissionSound>,
     /// (lane aibody7) theMission's m_ai_active_limit / m_ai_unsnoozable_limit (mission.rdr)
     snooze_limits: Option<(i32, i32)>,
+    /// (lane n50) theMission's ai_params.recycle_time (a corpse's time in the target lists)
+    recycle_time: Option<f32>,
+    /// (lane n50) HandleBloodDrip's m_blooddriptexhandles' count (None: decals.rdr not read)
+    blood_textures: Option<usize>,
     sight_k: Option<(sim::sight::Vision, sim::vis::Consts)>,
     sight_mats: Option<sim::material::Materials>,
     light_grid: Option<pkt::frame::LightGrid>,
@@ -328,6 +332,8 @@ impl Scene {
             pview: None,
             msound: None,
             snooze_limits: None,
+            recycle_time: None,
+            blood_textures: None,
             sight_k: None,
             sight_mats: None,
             light_grid: None,
@@ -495,6 +501,24 @@ impl Scene {
             let z = gamez::zar::Zar::open(&f, 0, 1)?;
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::aievent::stealth_noise(&m))
+        })();
+        // (lane n50) CZSealBody::InitDecalHandles' blood drips: decals.rdr's BLOOD_DRIP_DECALS whose TEXTURENAME the
+        // libraries hold (CWorld::GetTexHandle)
+        self.blood_textures = gamez::chars::read_rdr(&mut self.files, b"decals.rdr").map(|d| {
+            gamez::rdr::findtag(&d, b"BLOOD_DRIP_DECALS").and_then(|f| f.value()).map_or(0, |l| {
+                l.items()
+                    .iter()
+                    .filter(|e| gamez::rdr::find_string(e, b"TEXTURENAME").flatten().is_some_and(|t| self.engine.assets.find_texture(t).is_some()))
+                    .count()
+            })
+        });
+        eprintln!("[n50] blood drip textures: {:?}", self.blood_textures);
+        // (lane n50) theMission's ai_params.recycle_time (PostMortemPreTick's times[3])
+        self.recycle_time = (|| {
+            let f = self.files.open(&format!("run/{}/{db}/readerm.zar", run_dir(&db)))?;
+            let z = gamez::zar::Zar::open(&f, 0, 1)?;
+            let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
+            Some(sim::handle::recycle_time(&m))
         })();
         // (lane aibody7) theMission's AI limits (the snoozer's)
         self.snooze_limits = (|| {
@@ -1805,6 +1829,10 @@ impl Scene {
         }
         // (lane pplayer11) the player's health in and out of its ticks (a landing's HandleFallingDamage)
         p.player.body.fall_health = self.combat.as_ref().and_then(|c| c.player_health());
+        // (lane n50) HandleBloodDrip on the player's PrePostTick (its health known: the combat's)
+        if p.player.blood.is_none() && p.player.body.fall_health.is_some() {
+            p.player.blood = self.blood_textures.map(|textures| sim::play::BloodDrip { textures, ..Default::default() });
+        }
         // (lane pplayer18) the walk -- the mission's CZAnims, priority 3.0 -- between the player's PreTick
         // (entity_pre_tick 1.0) and its Tick (entity_tick 4.6), st_core.cpp's AddTask list: the tick parked after
         // PreTick, the walk run, the Tick on what it left (m51bs's otc_init: the controllers off, the menu state 5)

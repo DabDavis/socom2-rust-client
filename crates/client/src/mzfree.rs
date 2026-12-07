@@ -1977,7 +1977,9 @@ impl Free {
                     s.widen(id);
                 }
             }
-            if k.asleep || k.snoozing {
+            // (lane n50) the dead arm returns there too (after func_005659E0, the viewer's `dead_tick` at the seat): no
+            // target look, no SensorPreTick, no movement (cb-shoot-5 1531: SEAL 7's AttackTick let-go pair was extra)
+            if k.asleep || k.snoozing || !alive {
                 seat(Seat::Sense(i), self);
                 continue;
             }
