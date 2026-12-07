@@ -137,6 +137,12 @@ pub struct Combat {
     victims: Vec<Option<(Victim, usize)>>,
     /// (lane ai20) the victims a round has hit (by free-walk index): an AI's OnWeaponHit multiplies its m_dicipline
     pub hit: std::collections::BTreeSet<usize>,
+    /// (lane n50) each AI's own target (CAiTarget's entity id, 0 none) as the frame's AIs left it -- the caller's, set
+    /// before `land`: CSealCtrlAi::OnWeaponHit noises the shooter's place unless the shooter is it
+    pub own_targets: std::collections::HashMap<usize, u32>,
+    /// (lane n50) CSealCtrlAi::OnWeaponHit's m_40c: the frame (`Play::ticks`) each AI was last hit -- nothing done twice
+    /// in a frame
+    owh_frame: std::collections::HashMap<usize, u64>,
     weapons: std::collections::HashMap<u8, Option<WeaponK>>,
     wr: Option<gamez::rdr::Value>,
     /// (lane n37) ZWEAPON read as the game lists it (the TargetMods' screen shake)
@@ -294,6 +300,8 @@ impl Combat {
             weak_done: false,
             victims,
             hit: Default::default(),
+            own_targets: Default::default(),
+            owh_frame: Default::default(),
             weapons: Default::default(),
             equip: wr.as_ref().map(ui::equip::Weapons::read),
             marks: gamez::chars::read_rdr(files, b"decals.rdr").map(|d| {
@@ -934,6 +942,29 @@ impl Combat {
                     }
                     let alive = v.health.alive;
                     let old_health = v.health.health;
+                    // (lane n50) CZSealBody::OnWeaponHit's first call on a living body: the controller's. An AI's
+                    // (CSealCtrlAi::OnWeaponHit, OVL2 0x572330) does nothing twice in a frame (m_40c); a shot from an enemy
+                    // (func_00572D30: m_26c 4, or no team in common) whose shooter is not its own target noises the
+                    // shooter's place -- ai::AddNoise(data_0064FDB0 (5, 30)): MakeNoise's sign and size an axis, six
+                    // draws, the point then unread. cb-shoot-5's bravo1 into Road1 at 1577 (Road1's target the player).
+                    // Its other effects -- the target entry's 0x400, m_dicipline, the shooter's alert -- not written
+                    // here. Control N50_NO_OWH=1 (delete at merge)
+                    if alive && Some(i) != self.player && std::env::var_os("N50_NO_OWH").is_none() {
+                        let tick = p.ticks as u64;
+                        if self.owh_frame.insert(i, tick) != Some(tick) {
+                            let team = |c: usize| mz.free.as_ref().and_then(|f| f.seals.get(c)).map(client::mzfree::loaded_team);
+                            let mine = team(i).unwrap_or(0);
+                            let navy = mine & 2 != 0;
+                            let m26c4 = !navy && (mine & 0x4000000 != 0 || mine & 0x20000 != 0);
+                            let enemy = m26c4 || own.and_then(team).is_some_and(|t| t & mine == 0);
+                            if enemy && self.own_targets.get(&i).copied().unwrap_or(0) != shooter {
+                                for _ in 0..6 {
+                                    mz.draw();
+                                }
+                            }
+                        }
+                    }
+                    let (v, _) = self.victims[i].as_mut().unwrap();
                     match damage::on_weapon_hit(v, &shot, Some(&h.0), self.key) {
                         Ok(o) => {
                             self.hits += 1;
@@ -1133,15 +1164,21 @@ impl Combat {
     }
 
     /// (lane n50) CSealCtrlAi::OnSetHealth (hurt: `old > health`), inside SetHealth: CSndInstance::Remove(m_id, true, true,
-    /// false), then PlayAiSound(59 DAMAGE, 2.0, AIE_NONE) -- the gap 0 (data_0066AE80 InitAi's memset), the chance 2 draws
+    /// false), then PlayAiSound(59 DAMAGE, 2.0, AIE_NONE) -- the gap 1.25 s shared by every AI (`client::vocal::ai_sound_gap`), the chance 2 draws
     /// nothing, the SEAL alive -- so PlayAt's pain arm: a Navy SEAL's from no point, another's at its m_posW (one PickSound
     /// draw when its m_painWait is 0). cb-shoot-5 1530: SEAL 7's first hit's `B 59 .. nd 1` (849307e), its second's nd 0.
     fn ai_on_set_health(&mut self, i: usize, name: &[u8], mz: &mut client::mzanim::Mission, bodies: &mut dyn FnMut(BodyEv, &mut client::mzanim::Mission) -> Result<BodyAns, String>) -> Result<(), String> {
         let navy = mz.free.as_ref().is_some_and(|f| f.seals[i].team & 2 != 0);
         let pos = if navy { None } else { Some(self.body_pos(i, name, mz, bodies)?) };
+        let clock = mz.free.as_ref().map_or(0.0, |f| f.follow.clock);
+        mz.vocal.as_mut().ok_or("the voices not loaded: OnSetHealth's pain cry (PickSound) not taken")?.remove(i, false);
+        // (lane n50) PlayAiSound's gap (shared by every AI: SEAL 7's 59 at 1530 refuses Road1's at 1577)
+        if !client::vocal::ai_sound_gap(59, clock) {
+            return Ok(());
+        }
+        client::vocal::ai_sound_stamp(59, clock);
         let client::mzanim::Mission { vocal, ps, .. } = mz;
         let v = vocal.as_mut().ok_or("the voices not loaded: OnSetHealth's pain cry (PickSound) not taken")?;
-        v.remove(i, false);
         let state = ps.rand.state;
         v.pain(i, 59, pos, state, &mut || ps.rand.next() as u32).map(|_| ())
     }
@@ -1165,10 +1202,13 @@ impl Combat {
         let band = mz.free.as_ref().and_then(|f| f.ctls.get(i).and_then(|c| c.as_ref())).map(|c| c.aware.band());
         let pos = if navy || kind.is_none() { None } else { Some(self.body_pos(i, name, mz, bodies)?) };
         {
+            let clock = mz.free.as_ref().map_or(0.0, |f| f.follow.clock);
             let client::mzanim::Mission { vocal, ps, .. } = &mut *mz;
             let v = vocal.as_mut().ok_or("the voices not loaded: OnDeath's cry (PickSound) not taken")?;
             v.remove(i, true);
-            if let Some(k) = kind {
+            // (lane n50) PlayAiSound's gap (`client::vocal::ai_sound_gap`): a dying cry is let through dead
+            if let Some(k) = kind.filter(|&k| client::vocal::ai_sound_gap(k, clock)) {
+                client::vocal::ai_sound_stamp(k, clock);
                 let state = ps.rand.state;
                 v.pain(i, k, pos, state, &mut || ps.rand.next() as u32)?;
             }

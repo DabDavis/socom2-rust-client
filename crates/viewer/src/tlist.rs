@@ -1377,7 +1377,14 @@ impl Live {
         let cx = play.setup.ctx();
         let fired = play.player.ai_will_fire(&cx).map_err(|e| format!("AttackTick's WillFireWeapon: {e}"))?;
         if fired {
-            // PlayAiSound(66) under Bit16OnlyT (an enemy's m_aibit16/17: 0 -- none); m_dicipline multiplied, m_5c0
+            // PlayAiSound(66) under Bit16OnlyT (an enemy's m_aibit16/17: 0 -- none); m_dicipline multiplied, m_5c0.
+            // (lane n50) a Navy SEAL's bits are 16 set, 17 clear (above): its shot's 66 -- the gap data_0066AE80[66] 0,
+            // chance 1 (no draw), PlayAt from no point -- queued for the voice queue's tick (cb-shoot-5's bravo1 at 1576:
+            // the PostTick's PickSound). Control N50_NO_SHOT66=1 (delete at merge)
+            if i.navy && std::env::var_os("N50_NO_SHOT66").is_none() && client::vocal::ai_sound_gap(66, i.clock) {
+                client::vocal::ai_sound_stamp(66, i.clock);
+                client::vocal::play_at(census, 66, None);
+            }
             let k = i.k.ok_or("the shot's m_dicipline: the gate's tunings (OVL2) not read")?;
             self.attack.get_mut(&census).unwrap().dicipline.value *= k.dicipline_shot;
             self.attack_counts_tail[2] += 1;

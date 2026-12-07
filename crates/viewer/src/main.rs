@@ -872,6 +872,10 @@ impl Scene {
             v.pre_tick(dt);
         }
         if let (Some(mut cb), Some(mut mz)) = (self.combat.take(), self.mz.take()) {
+            // (lane n50) each AI's own target for CSealCtrlAi::OnWeaponHit's noise
+            if let Some(live) = self.tlive.as_ref() {
+                cb.own_targets = (0..live.ins.len()).map(|c| (c, live.own_tg(c).ent)).collect();
+            }
             // (lane n50) each hit's body work in its place (the flinch, the death's stance and fall)
             cb.land(p, &mut mz, &mut |ev, mz| self.body_event(ev, mz));
             // the falls were made as the deaths landed

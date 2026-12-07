@@ -52,6 +52,37 @@ pub fn play_squad(seals: Vec<usize>, kind: usize) {
     ADDS.lock().unwrap().push(Add { census: usize::MAX, kind, pos: None, first: seals });
 }
 
+/// (lane n50) CSealCtrlAi::PlayAiSound's gap: `data_0066AD20[sound]` the clock (theMission+0xE0) the sound last went out
+/// from ANY AI -- one table for all, zeroed by AcquireDatabaseHandles' memset at the mission's start -- and the gaps
+/// `data_0066AE80[sound]` that function writes after its own memset (seal_ai.cpp: 5 0.15, 59 1.25, 60 and 61 1.5, 64 3,
+/// 66 3, 71 3.5, 72 2.5, 74 5, 75 3; every other 0). `clock - last < gap` refuses; past it the caller's chance and the
+/// SEAL's life decide, and a sound that goes out (played or not) stamps `last`: call [`ai_sound_gap`] first and
+/// [`ai_sound_stamp`] when the rest passed. cb-shoot-5: Road1's 59 at 1577 refused, SEAL 7's at 1530 47 frames earlier
+/// (1.18 s); bravo1's 66 at 1582 refused, its 1576 one 6 frames before. Control N50_NO_GAP=1 (delete at merge).
+pub fn ai_sound_gap(kind: usize, clock: f32) -> bool {
+    if std::env::var_os("N50_NO_GAP").is_some() {
+        return true;
+    }
+    let gap = match kind {
+        5 => 0.15f32,
+        59 => 1.25,
+        60 | 61 => 1.5,
+        64 | 66 | 75 => 3.0,
+        71 => 3.5,
+        72 => 2.5,
+        74 => 5.0,
+        _ => 0.0,
+    };
+    let last = AI_SOUND_LAST.lock().unwrap().get(&kind).copied().unwrap_or(0.0);
+    !(clock - last < gap)
+}
+
+pub fn ai_sound_stamp(kind: usize, clock: f32) {
+    AI_SOUND_LAST.lock().unwrap().insert(kind, clock);
+}
+
+static AI_SOUND_LAST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, f32>>> = std::sync::LazyLock::new(Default::default);
+
 /// The calls since the last tick (a run without the model drops them).
 pub fn take() -> Vec<Add> {
     std::mem::take(&mut *ADDS.lock().unwrap())
