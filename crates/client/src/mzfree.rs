@@ -2142,6 +2142,32 @@ impl Free {
                 }
                 // lane aigoto2: a follow an ai::STATE pushed with an AI SEAL its master (Road2 behind Road1): the master's
                 // own params, snake path and cell, its body as the caller ticked it
+                // (lane n50) a follow behind the player after its death: CZSealBody::OnDeath's SetFollowMaster(0) left it
+                // inactive, so CAiStateStack::Tick answers AI_DONE without its Tick (no draw) and pops it -- SIGNAL_1's
+                // leaving (`follow_leave`) --, then PreTick's mode-6 dispatch finds no follow: RestoreAiMode (p12-lift-n50
+                // 1342: SEALs 3-5 `P - 9 .. n 0`, `f 0 0 0 0`, `g mode 1`). Control N50_NO_DEAD_MASTER=1
+                Some(sim::stack::FOLLOW)
+                    if am.is_none()
+                        && self.seals.iter().any(|s| s.player && !s.alive)
+                        && std::env::var_os("N50_NO_DEAD_MASTER").is_none() =>
+                {
+                    let r = (|| -> Result<(), String> {
+                        k.pop_follow_inactive()?;
+                        let maps = maps.ok_or("the AI maps")?;
+                        if let Some(r) = follow_leave(&mut self.follow, maps, i) {
+                            r?;
+                        }
+                        let top = on_top_of(&self.follow, i);
+                        k.restore_ai_mode(&c, top);
+                        if let Some(f) = self.follow.followers.get_mut(&i) {
+                            f.leg.mode = k.mode;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        k.refused.get_or_insert(format!("the dead master's follow: {e}"));
+                    }
+                }
                 Some(sim::stack::FOLLOW) if am.is_some() => {
                     let (a, mref) = am.unwrap();
                     let name = self.seals.get(a.idx).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
@@ -3616,24 +3642,7 @@ impl sim::aitask::Host for TaskHost<'_> {
     /// follow's own words are deleted with the state (a later push makes them anew).
     fn follow_end(&mut self, s: usize) -> Option<Result<(), String>> {
         let maps = self.maps.as_deref()?;
-        let occ = self.follow.occupied.clone();
-        let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
-        let w = sim::aipath::World { maps, occupied: &occupied };
-        let f = self.follow.followers.get_mut(&s)?;
-        if f.stance == 2 {
-            return Some(Err("CAiSFollow::OnSignal(1): a prone follower's SetStance(1) not written".into()));
-        }
-        if let Err(e) = f.path.abort_plan(&w) {
-            return Some(Err(format!("CAiSFollow::OnSignal(1): AbortPathPlan: {e}")));
-        }
-        f.path.set_flags20(0, 1);
-        f.path.set_template(None);
-        f.path.flags &= !8;
-        f.collide = true;
-        let off = f.st.off;
-        f.st = sim::followtick::State::pushed(off, 15.0);
-        self.follow.outs.remove(&s);
-        Some(Ok(()))
+        follow_leave(self.follow, maps, s)
     }
     /// Lane ai8: the follow pushed by ai::STATE behind a SEAL: OnSignal(SIGNAL_0) and CTState's SetOffset(cells) on the
     /// controller's words when made; a controller without them gets them at its first follow frame (`Follower::new`
@@ -4332,6 +4341,31 @@ fn stance_bits(follow: &FollowFree, i: usize) -> Option<(i32, Option<bool>)> {
     }
     let b = follow.bodies.get(&i)?;
     matches!(b.state, 0..=2).then_some((b.state, Some(false)))
+}
+
+/// Lane aigoto2: CAiSFollow::OnSignal(1) on the follower's words (TaskHost's `follow_end`; lane n50 the dead master's
+/// pop): AbortPathPlan, the path's m_20 bit 0 and m_1c bit 3 cleared and its template dropped, SetDoAiMapCollide(true); a
+/// prone SEAL's SetStance(1) refused. The follow's own words are deleted with the state (a later push makes them anew).
+/// `None`: the follower's words never made.
+fn follow_leave(follow: &mut FollowFree, maps: &sim::aimap::AiMaps, s: usize) -> Option<Result<(), String>> {
+    let occ = follow.occupied.clone();
+    let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+    let w = sim::aipath::World { maps, occupied: &occupied };
+    let f = follow.followers.get_mut(&s)?;
+    if f.stance == 2 {
+        return Some(Err("CAiSFollow::OnSignal(1): a prone follower's SetStance(1) not written".into()));
+    }
+    if let Err(e) = f.path.abort_plan(&w) {
+        return Some(Err(format!("CAiSFollow::OnSignal(1): AbortPathPlan: {e}")));
+    }
+    f.path.set_flags20(0, 1);
+    f.path.set_template(None);
+    f.path.flags &= !8;
+    f.collide = true;
+    let off = f.st.off;
+    f.st = sim::followtick::State::pushed(off, 15.0);
+    follow.outs.remove(&s);
+    Some(Ok(()))
 }
 
 fn on_top_of(follow: &FollowFree, s: usize) -> Option<bool> {

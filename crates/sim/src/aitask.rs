@@ -1569,6 +1569,28 @@ impl Ctl {
     /// its anim resumed (m_held_once, m_60 0, [`Effect::AnimResume`]), the route's clear; data_0044D630 26 so the
     /// kind-24 test is off. Refused: the held sequence (flag bit 2), m_bit3's route, a moved anim set, saves not kept.
     /// `top`: func_0054F6E0 for the SetAiMode calls. Err once refused (the refusal kept).
+    /// (lane n50) CAiStateStack::Tick over a follow its master's death left inactive (CZSealBody::OnDeath's
+    /// SetFollowMaster(0): `m_active` 0) -- AI_DONE without its Tick, then Pop: SIGNAL_1 to the follow (its own part,
+    /// CAiSFollow::OnSignal(1), the caller's), the state gone. A state left under it would take SIGNAL_3: refused (the
+    /// records' followers hold the follow alone, `P - 9 .. n 0`).
+    pub fn pop_follow_inactive(&mut self) -> Result<(), String> {
+        if !self.stack.as_ref().is_some_and(|s| s.kinds.first() == Some(&crate::stack::FOLLOW)) {
+            self.refuse("CAiStateStack::Pop: the follow not on top".into());
+            return Err(self.refused.clone().unwrap_or_default());
+        }
+        self.debug = false;
+        self.effects.push(Effect::StackSignal(1));
+        self.own_signal_goal(1);
+        let st = self.stack.as_mut().unwrap();
+        st.kinds.remove(0);
+        if !st.kinds.is_empty() {
+            self.refuse("CAiStateStack::Pop: a state under the dead master's follow (its SIGNAL_3) not written".into());
+            return Err(self.refused.clone().unwrap_or_default());
+        }
+        st.update(false);
+        Ok(())
+    }
+
     pub fn pop_target(&mut self, c: &Consts, top: Option<bool>) -> Result<Option<(i32, bool)>, String> {
         // (lane ai24) the pursuit's pop is the same: CAiSPursue::OnSignal(1) does nothing
         // (lane ai27) the rush's too: its OnSignal(1) (the count, func_005628F0) is the caller's, before
