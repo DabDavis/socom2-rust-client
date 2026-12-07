@@ -784,140 +784,151 @@ impl Scene {
             let sightk = c.copied();
             let maps = aimaps;
             let lights = self.light_grid.as_ref();
-            for &j in &awake {
-                let s = &f.seals[j];
-                let k = f.ctls[j].as_ref().unwrap();
-                if live.sight_lost.contains_key(&j) {
-                    continue;
-                }
-                let team = client::mzfree::loaded_team(s);
-                let navy = team & 2 != 0;
-                let group = k.group;
-                // (lane aibody24) the AI's m_aiParams as InitAiBrain leaves them (the difficulty's columns: visual_sens x
-                // column 4 -- 0.95 on m51, the records' sens 0x1.e66666p-2 = 0.475 grouped -- visual_range x column 7; a
-                // Navy SEAL's 1.25 + 0.1 x difficulty): the controller's, not the seal's merged ones (the merged params, 0.5,
-                // differ from every record's enemy sens)
-                let params = k.view.and(k.ai_params);
-                let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
-                let world = self.world.as_ref();
-                let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
-                    let (vision, cs) = sightk.ok_or("SensorTick's constants or the mission's vision not read")?;
-                    let p = params.ok_or("the AI's m_aiParams (InitAiBrain's, the difficulty table) not read")?;
-                    let grouped = group.ok_or("InGroup not known (visual_sens halved in a group)")?;
-                    let tb = body(t).ok_or("the target's body not posed")?;
-                    let maps = maps.ok_or("no AI maps")?;
-                    let lights = lights.ok_or("the world's light grid")?;
-                    let world = world.ok_or("no world")?;
-                    let v = tb.vel_w;
-                    let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                    let pos = tb.node_pos;
-                    // GetFogVisibility(tail, tip) is asked only with the mission's fog weight on (m51's 0): the camera's fog
-                    // terms are not read here
-                    if vision.fog != 0.0 {
-                        return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
+            // (lane n50) the d pass in the entity order: the player's PrePostTick (its sightings' Notify(0) -> ShareTarget,
+            // which puts each Navy SEAL's own target back to its entry's flags) BEFORE the AIs' SensorTicks -- cb-shoot-5
+            // 1573: bravo1's ray at Road1 set its own target's 0x800 and the player's share took it off again before 1574's
+            // AttackTick (the record's `Ta C dp 1` after `[sim] Aq`, its `W 1 6` after the player's `d`). Control
+            // N50_PLAYER_LATE=1 (delete at merge): the AIs first
+            let player_late = std::env::var_os("N50_PLAYER_LATE").is_some();
+            for phase in 0..2u8 {
+            if (phase == 0) == player_late {
+                for &j in &awake {
+                    let s = &f.seals[j];
+                    let k = f.ctls[j].as_ref().unwrap();
+                    if live.sight_lost.contains_key(&j) {
+                        continue;
                     }
-                    let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
-                    let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, pos, maps.location(pos)).map_err(|e| e.to_string())?;
-                    let max = if cs.min_range > p.visual_range { cs.min_range } else { p.visual_range };
-                    Ok(sim::sight::Inputs {
-                            left: 0.0,
-                            range: d.sqrt(),
-                            item190: false,
-                            max,
-                            inv: 1.0 / max,
-                            speed,
-                            vis: 0.0,
-                            stance: Some(tb.stance),
-                            light,
-                            line,
-                            fog: vision.fog,
-                            fog_vis: 0.0,
-                            flags: 0,
-                        sens: if grouped { p.visual_sens * 0.5 } else { p.visual_sens },
-                    })
-                };
-                let Some(mats) = self.sight_mats.as_ref() else { break };
-                let Some((_, cs)) = sightk else { break };
-                let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
-                let aw = aws.get_mut(&j).unwrap();
-                let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, motion: &tmotion, apply: &mut apply, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
-                    .followers
-                    .iter()
-                    .find(|x| x.idx == j && x.refused.is_none())
-                    .map(|x| x.play.player.body.get_stance(&x.play.setup.ctx(), true).map_err(|e| e.to_string())) };
-                let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
-                if let Err(e) = r {
-                    eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
-                }
-            }
-            // (lane aibody7) the player's PostTick: the base SensorTick with its own m_aiParams (visual_sens 2: CSealCtrl::Initalize's,
-            // visual_range SetViewRange's), no group; a seen enemy tells the Navy squads (Notify(0) -> ShareTarget)
-            if let (Some(me), Some(mats), Some((vision, cs))) = (me_at, self.sight_mats.as_ref(), sightk)
-                && live.player.lost.is_none()
-            {
-                let item190 = pview.is_some_and(|v| v.2);
-                let vr = pvis.map(|x| x.0);
-                let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
-                let world = self.world.as_ref();
-                let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
-                    let vr = vr.ok_or("the player's view range")?;
-                    let tb = body(t).ok_or("the target's body not posed")?;
-                    let maps = maps.ok_or("no AI maps")?;
-                    let lights = lights.ok_or("the world's light grid")?;
-                    let world = world.ok_or("no world")?;
-                    // (lane n48) |m_velW| as the player's PostTick finds it: every SEAL's PreTick has run -- ComputeNextPosition
-                    // dropped the y of one whose top blend neither loops nor keeps UseVelY (`sim::play`'s CNP) -- and no AI's
-                    // PrePostTick has put it back (the player's is the d pass's first). A follower's body ticks after the sensing
-                    // here, so the drop is taken from its stack as it stands (its own PreTick not run: a top it changes there is
-                    // not seen) -- cb-shoot-3's SEAL 6: 0.867 at 1492-1493, not the frame start's 1.093
-                    let now = self.followers.iter().find(|x| x.idx == t && x.refused.is_none()).map(|x| {
-                        let mut v = x.play.player.vel_w;
-                        if x.play.player.body.cnp_drops_y(&x.play.setup.ctx()) {
-                            v[1] = 0.0;
+                    let team = client::mzfree::loaded_team(s);
+                    let navy = team & 2 != 0;
+                    let group = k.group;
+                    // (lane aibody24) the AI's m_aiParams as InitAiBrain leaves them (the difficulty's columns: visual_sens x
+                    // column 4 -- 0.95 on m51, the records' sens 0x1.e66666p-2 = 0.475 grouped -- visual_range x column 7; a
+                    // Navy SEAL's 1.25 + 0.1 x difficulty): the controller's, not the seal's merged ones (the merged params, 0.5,
+                    // differ from every record's enemy sens)
+                    let params = k.view.and(k.ai_params);
+                    let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
+                    let world = self.world.as_ref();
+                    let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
+                        let (vision, cs) = sightk.ok_or("SensorTick's constants or the mission's vision not read")?;
+                        let p = params.ok_or("the AI's m_aiParams (InitAiBrain's, the difficulty table) not read")?;
+                        let grouped = group.ok_or("InGroup not known (visual_sens halved in a group)")?;
+                        let tb = body(t).ok_or("the target's body not posed")?;
+                        let maps = maps.ok_or("no AI maps")?;
+                        let lights = lights.ok_or("the world's light grid")?;
+                        let world = world.ok_or("no world")?;
+                        let v = tb.vel_w;
+                        let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                        let pos = tb.node_pos;
+                        // GetFogVisibility(tail, tip) is asked only with the mission's fog weight on (m51's 0): the camera's fog
+                        // terms are not read here
+                        if vision.fog != 0.0 {
+                            return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
                         }
-                        v
-                    });
-                    let v = now.unwrap_or(tb.vel_w);
-                    let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                    if vision.fog != 0.0 {
-                        return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
+                        let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
+                        let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, pos, maps.location(pos)).map_err(|e| e.to_string())?;
+                        let max = if cs.min_range > p.visual_range { cs.min_range } else { p.visual_range };
+                        Ok(sim::sight::Inputs {
+                                left: 0.0,
+                                range: d.sqrt(),
+                                item190: false,
+                                max,
+                                inv: 1.0 / max,
+                                speed,
+                                vis: 0.0,
+                                stance: Some(tb.stance),
+                                light,
+                                line,
+                                fog: vision.fog,
+                                fog_vis: 0.0,
+                                flags: 0,
+                            sens: if grouped { p.visual_sens * 0.5 } else { p.visual_sens },
+                        })
+                    };
+                    let Some(mats) = self.sight_mats.as_ref() else { break };
+                    let Some((_, cs)) = sightk else { break };
+                    let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
+                    let aw = aws.get_mut(&j).unwrap();
+                    let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
+                    let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, motion: &tmotion, apply: &mut apply, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)), own_stance: self
+                        .followers
+                        .iter()
+                        .find(|x| x.idx == j && x.refused.is_none())
+                        .map(|x| x.play.player.body.get_stance(&x.play.setup.ctx(), true).map_err(|e| e.to_string())) };
+                    let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
+                    if let Err(e) = r {
+                        eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
                     }
-                    let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
-                    let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, tb.node_pos, maps.location(tb.node_pos)).map_err(|e| e.to_string())?;
-                    let max = if cs.min_range > vr { cs.min_range } else { vr };
-                    Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190, max, inv: 1.0 / max, speed, vis: 0.0, stance: Some(tb.stance), light, line, fog: vision.fog, fog_vis: 0.0, flags: 0, sens: sim::sense::PLAYER_VISUAL_SENS })
-                };
-                let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
-                match live.player_sense_tick(me, live.frames, mats, &w, &cs, &mut inputs, &invisible) {
-                    Ok(told) => {
-                        // a seen enemy's Notify(0) (CSealCtrl::OnSetTargetVisible, every visible take, no m_UnitsSeenBy gate):
-                        // (lane aibody16) Alpha's DistributeNotify -> ShareTarget over squads 2, 3 and 1 -- the Navy's
-                        // SetTarget (its ChooseWeapon queued) applied; refused, every Navy AI's sightings stop
-                        for t in told {
-                            let r = live.player_notify(me, t, clock).and_then(|_| {
-                                // (lane aibody18) each Navy SEAL's SetTarget ChooseWeapon run where the ShareTarget made it --
-                                // inside the player's PostTick, func_00565D30's draws on the pass's stream in the squads' order
-                                for (c, range) in std::mem::take(&mut live.navy_choose) {
-                                    let x = self.followers.iter_mut().find(|x| x.idx == c && x.refused.is_none()).ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
-                                    let mut rb = rnd.borrow_mut();
-                                    let r = rb.as_mut().ok_or("ChooseWeapon: the game's rand not read")?;
-                                    let mut rd = || r.next();
-                                    live.navy_choose_run(c, range, &mut x.play, &mut rd).map_err(|e| format!("a Navy SEAL's SetTarget (census {c}): {e}"))?;
-                                }
-                                Ok(())
-                            });
-                            if let Err(e) = r {
-                                for &m in &awake {
-                                    if m != me && seals.get(m).is_some_and(|x| x.0 & 2 != 0) {
-                                        live.sight_lost.entry(m).or_insert_with(|| format!("the player's sighting of census {t} told the squads (CSealUnit::Notify(0) -> ShareTarget): {e}"));
+                }
+            } else {
+                // (lane aibody7) the player's PostTick: the base SensorTick with its own m_aiParams (visual_sens 2: CSealCtrl::Initalize's,
+                // visual_range SetViewRange's), no group; a seen enemy tells the Navy squads (Notify(0) -> ShareTarget)
+                if let (Some(me), Some(mats), Some((vision, cs))) = (me_at, self.sight_mats.as_ref(), sightk)
+                    && live.player.lost.is_none()
+                {
+                    let item190 = pview.is_some_and(|v| v.2);
+                    let vr = pvis.map(|x| x.0);
+                    let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
+                    let world = self.world.as_ref();
+                    let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
+                        let vr = vr.ok_or("the player's view range")?;
+                        let tb = body(t).ok_or("the target's body not posed")?;
+                        let maps = maps.ok_or("no AI maps")?;
+                        let lights = lights.ok_or("the world's light grid")?;
+                        let world = world.ok_or("no world")?;
+                        // (lane n48) |m_velW| as the player's PostTick finds it: every SEAL's PreTick has run -- ComputeNextPosition
+                        // dropped the y of one whose top blend neither loops nor keeps UseVelY (`sim::play`'s CNP) -- and no AI's
+                        // PrePostTick has put it back (the player's is the d pass's first). A follower's body ticks after the sensing
+                        // here, so the drop is taken from its stack as it stands (its own PreTick not run: a top it changes there is
+                        // not seen) -- cb-shoot-3's SEAL 6: 0.867 at 1492-1493, not the frame start's 1.093
+                        let now = self.followers.iter().find(|x| x.idx == t && x.refused.is_none()).map(|x| {
+                            let mut v = x.play.player.vel_w;
+                            if x.play.player.body.cnp_drops_y(&x.play.setup.ctx()) {
+                                v[1] = 0.0;
+                            }
+                            v
+                        });
+                        let v = now.unwrap_or(tb.vel_w);
+                        let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                        if vision.fog != 0.0 {
+                            return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
+                        }
+                        let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
+                        let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, tb.node_pos, maps.location(tb.node_pos)).map_err(|e| e.to_string())?;
+                        let max = if cs.min_range > vr { cs.min_range } else { vr };
+                        Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190, max, inv: 1.0 / max, speed, vis: 0.0, stance: Some(tb.stance), light, line, fog: vision.fog, fog_vis: 0.0, flags: 0, sens: sim::sense::PLAYER_VISUAL_SENS })
+                    };
+                    let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
+                    match live.player_sense_tick(me, live.frames, mats, &w, &cs, &mut inputs, &invisible) {
+                        Ok(told) => {
+                            // a seen enemy's Notify(0) (CSealCtrl::OnSetTargetVisible, every visible take, no m_UnitsSeenBy gate):
+                            // (lane aibody16) Alpha's DistributeNotify -> ShareTarget over squads 2, 3 and 1 -- the Navy's
+                            // SetTarget (its ChooseWeapon queued) applied; refused, every Navy AI's sightings stop
+                            for t in told {
+                                let r = live.player_notify(me, t, clock).and_then(|_| {
+                                    // (lane aibody18) each Navy SEAL's SetTarget ChooseWeapon run where the ShareTarget made it --
+                                    // inside the player's PostTick, func_00565D30's draws on the pass's stream in the squads' order
+                                    for (c, range) in std::mem::take(&mut live.navy_choose) {
+                                        let x = self.followers.iter_mut().find(|x| x.idx == c && x.refused.is_none()).ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
+                                        let mut rb = rnd.borrow_mut();
+                                        let r = rb.as_mut().ok_or("ChooseWeapon: the game's rand not read")?;
+                                        let mut rd = || r.next();
+                                        live.navy_choose_run(c, range, &mut x.play, &mut rd).map_err(|e| format!("a Navy SEAL's SetTarget (census {c}): {e}"))?;
+                                    }
+                                    Ok(())
+                                });
+                                if let Err(e) = r {
+                                    for &m in &awake {
+                                        if m != me && seals.get(m).is_some_and(|x| x.0 & 2 != 0) {
+                                            live.sight_lost.entry(m).or_insert_with(|| format!("the player's sighting of census {t} told the squads (CSealUnit::Notify(0) -> ShareTarget): {e}"));
+                                        }
                                     }
                                 }
                             }
                         }
+                        Err(e) => eprintln!("[ab7] the player's sightings stop being computed (frame {}): {e}", live.frames),
                     }
-                    Err(e) => eprintln!("[ab7] the player's sightings stop being computed (frame {}): {e}", live.frames),
                 }
+            }
             }
             live.rays_post_tick();
             // (lane aibody16) the Navy SEALs' SetTarget ChooseWeapon(CAiWepHint(range), m_mode 1) on each body's kit, as
@@ -1337,7 +1348,10 @@ impl Scene {
             let k = f32::from_le_bytes(self.ovl.zsealetc.at(0x0065_10F0, 4)?.try_into().ok()?);
             Some((k * c.difficulty_table?[c.difficulty as usize][2]).ceil() as i32)
         })();
-        for x in self.followers.iter_mut().filter(|x| x.refused.is_none() && x.enemy) {
+        // (lane n50) a Navy SEAL's pulls too (its AttackTick fires as an enemy's: cb-shoot-5's bravo1 at 1576, its round
+        // in Road1 at 1577) -- control N50_NAVY_NO_FIRE=1 (delete at merge): the enemies' alone
+        let navy_fire = std::env::var_os("N50_NAVY_NO_FIRE").is_none();
+        for x in self.followers.iter_mut().filter(|x| x.refused.is_none() && (x.enemy || navy_fire)) {
             let Some(a) = live.attack.get_mut(&x.idx) else { continue };
             let kit = &x.play.player.body.kit;
             let n = kit.shots.saturating_sub(a.last_shots);
