@@ -10,7 +10,6 @@ cb-shoot-3   ~/.cache/socom-combat/cb-shoot-3  PORT_OLD_LISTENER=1
 cb-shoot-4   ~/.cache/socom-combat/cb-shoot-4  PORT_OLD_LISTENER=1
 cb-die-1     ~/.cache/socom-combat/cb-die-1  PORT_OLD_LISTENER=1
 p11-dive-1   ~/.cache/socom-recsuite/rec/p11-dive-1s2  PORT_OLD_LISTENER=1
-p12-lift-1   ~/.cache/socom-recsuite/rec/p12-lift-1s2  PORT_OLD_LISTENER=1
 p14-lift-2   ~/.cache/socom-recsuite/rec/p14-lift-2s2  PORT_OLD_LISTENER=1
 sn5-shoot    ~/.cache/socom-recsuite/rec/sn5-shoot-s2  PORT_OLD_LISTENER=1
 sn5-meet6A   ~/.cache/socom-recsuite/rec/sn5-meet6A-s2  PORT_OLD_LISTENER=1
@@ -19,3 +18,7 @@ corpseC      ~/.cache/socom-ai25/corpseC  PORT_OLD_LISTENER=1
 # fixed, traced: SIM=2 PLAT_RAND_TRACE=1 PLAT_AI_TRACE=1 PLAT_DI_TRACE=1 PLAT_CB_TRACE=1). The old records' draw stream
 # parts at 1486 (~219 particle draws their older port made); this one's holds to the firefight's end of the stream.
 cb-shoot-5   ~/.cache/socom-recsuite/rec/cb-shoot-5
+# (lane n50) p12-lift-hf replaces p12-lift-1: sim_lift (p12-lift-n50's switches) recorded 2026-12-07 on socom-port
+# 1d9a8f2's hook fix -- every older record's PlayAiSound trace hook dropped the answer, so the squad's death-cry walk
+# (func_005EAF20) never stopped: p12-lift-1 carries three cries where the game makes one. Listener fixed, traced.
+p12-lift-hf  ~/.cache/socom-recsuite/rec/p12-lift-hf

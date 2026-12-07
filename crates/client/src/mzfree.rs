@@ -486,6 +486,9 @@ pub struct Free {
     /// (fts_player.cpp: `m_bNetwork && !m_bSessionMaster`) -- its team valves are the host's game object's
     /// (RemoteGameUpdateCallback: aiteam_00 / aiteam_08 from the flags' counts), `player_valve_alive` untouched
     pub lan_client: bool,
+    /// (lane n50) the squad's cry a member's death queued (`Mission::kill`), said by CSealUnit's tick at the next frame's
+    /// start (`ai_tick`): the walk's SEALs and the sound.
+    pub squad_cry: Option<(Vec<usize>, usize)>,
     /// (lane ai28) ScanTick's constants (with the look's: `scan.look`) -- `None`: the AIs' looks not carried -- and
     /// data_00650DD0, the scan's side every centred sweep flips (one for all SEALs; OVL2 data's word at the load)
     pub scan: Option<sim::scan::Consts>,
@@ -1842,6 +1845,11 @@ impl Free {
         seat: &mut dyn FnMut(Seat, &mut Free),
     ) {
         let Some(c) = self.ai_consts else { return };
+        // (lane n50) CSealUnit's tick (the units tick at the frame's start, before the SEALs' PreTicks -- p12-lift-n50
+        // 1342's `B 58` lines open the frame): a member's death last frame said by the squad
+        if let Some((seals, kind)) = self.squad_cry.take() {
+            crate::vocal::play_squad(seals, kind);
+        }
         // (lane aiframe1) OnMissionStart's ActivateEx(1, true): the start anim activated AND PushAiState(AI_STATE_SCRIPT, 1)
         // before the first frame -- the anim's commands first run in frame 0's walk, but its script state is on the stack
         // for frame 0's PreTick (cb-shoot-3: every enemy's `Q 1` before `[sim] F 0`, frame 0's `p ... as 1` and `SS`;
@@ -4890,6 +4898,34 @@ impl crate::mzanim::Mission {
             let h = f.hookups.clone().unwrap_or_default();
             let extra: Vec<u32> = f.lan_remote.into_iter().collect();
             kill_seal(&mut self.z, &mut f.seals, &h, &extra, i, !f.lan_client);
+            // (lane n50) CSealUnit's tick after a member's death (seal_unit.cpp ~670: m_a3, the dead to m_dead_guys,
+            // `told = m_unit_num - 1 < 3`, offline func_005750A0 false): the top squad's voice, func_005EAF20(TopOf(unit),
+            // dead->IsPlayer() ? 58 : 57, false, 1.0) -- the squad's live AI SEALs, then each squad under it (only
+            // Alpha, 1, has any: 2, 3), a Navy SEAL from no point (p12-lift-n50 1342: `B 58` by SEALs 3, 4, 5).
+            // Control N50_NO_SQUAD_CRY=1
+            let unit = sim::aitask::sp_unit_of(f.seals[i].team);
+            if (1..=3).contains(&unit) && !f.lan_client && std::env::var_os("N50_NO_SQUAD_CRY").is_none() {
+                let mut seals = Vec::new();
+                let mut bad = None;
+                for u in [1, 2, 3] {
+                    for (c, s) in f.seals.iter().enumerate() {
+                        if sim::aitask::sp_unit_of(s.team) == u && !s.player && s.alive {
+                            if s.team & 2 == 0 {
+                                bad.get_or_insert(c);
+                            }
+                            seals.push(c);
+                        }
+                    }
+                }
+                match bad {
+                    None => f.squad_cry = Some((seals, if f.seals[i].player { 58 } else { 57 })),
+                    Some(c) => {
+                        if let Some(Some(k)) = f.ctls.get_mut(c) {
+                            k.refused.get_or_insert(format!("the squad's cry: census {c} is not a Navy SEAL (its m_posW not passed)"));
+                        }
+                    }
+                }
+            }
             // (lane n50) CSealCtrlAi::OnDeath's SetAiAware(0.0f, 3): value and goal to none (the next Tick finds the band
             // changed against the alert valve: func_005604C0). Its asleep guard (IsSleeping && bit 15) is not carried:
             // an asleep AI's death refuses. Control N50_NO_DEATH_AWARE=1
