@@ -1264,7 +1264,14 @@ impl Scene {
         f.follow.bodies.clear();
         f.follow.walk_ok.clear();
         f.follow.mtw.clear();
-        let mut occ: Vec<sim::aimap::Loc> = f.seals.iter().filter(|s| !s.player).filter_map(|s| maps.location(s.pos)).collect();
+        // (lane n50) the occupied cells as UpdateAiMapLoc leaves them: a driven body's from its live place below (its census
+        // place is the spawn's: Road3's spawn cell stayed taken after it walked off, and Road4's smoothing at cb-shoot-5 1535
+        // kept a point the game drops), none for a dead one (CZSealBody::OnDeath's SetOccupied(m_mapLocValid, invalid));
+        // the others' census places. Control N50_OCC_SPAWN=1 (delete at merge): every census place, the dead included
+        let occ_old = std::env::var_os("N50_OCC_SPAWN").is_some();
+        let driven: std::collections::BTreeSet<usize> = if occ_old { Default::default() } else { self.followers.iter().filter(|x| x.refused.is_none()).map(|x| x.idx).collect() };
+        let mut occ: Vec<sim::aimap::Loc> =
+            f.seals.iter().enumerate().filter(|(j, s)| !s.player && !driven.contains(j)).filter_map(|(_, s)| maps.location(s.pos)).collect();
         occ.extend(maps.location(player.pos));
         for fl in self.followers.iter_mut().filter(|x| x.refused.is_none()) {
             // (lane aibody6) func_0057D710's lookups on this body as it stands for the AI's frame: its controller draws a
@@ -1295,7 +1302,9 @@ impl Scene {
             if gear {
                 f.follow.walk_ok.insert(fl.idx);
             }
-            occ.extend(maps.location(p.pos));
+            if occ_old || p.body.alive {
+                occ.extend(maps.location(p.pos));
+            }
             // (lane aibody16) row 0, m_state, m_inside; UpdateAiMapLoc's m_mapLocValid (a traversable cell found)
             f.follow.ai_more.insert(fl.idx, ([m[0], m[1], m[2]], p.body.stack.state as i32, p.inside));
             if let Some(l) = maps.location(p.pos)
