@@ -367,7 +367,12 @@ impl Scene {
                             return;
                         }
                     };
-                    me.sense_pass(crate::follow::SensePart::Ai(i), f, maps, r, clock0);
+                    // (lane n50) the sensing reads theMission's clock past CMission::Tick's += dT, as the views beside it do:
+                    // OnSetTargetVisible's m_unk20 at a fresh sighting is that clock (cb-shoot-5: SEAL 6 sees the player at
+                    // 1515, unk20 35.510765 -- the frame start's was 35.493984, a frame old, and 0x800 came a frame early).
+                    // N50_CLOCK0=1: the lane's control (the frame start's), deleted at merge
+                    let ck = if std::env::var("N50_CLOCK0").is_ok() { clock0 } else { f.follow.clock };
+                    me.sense_pass(crate::follow::SensePart::Ai(i), f, maps, r, ck);
                     // the view and the sensing's answer its StateTick reads (the clock as the Tick reads it: past += dT)
                     if let Some(v) = views.borrow_mut().get_mut(i) {
                         *v = me.target_view(f, maps, f.follow.clock, i);
@@ -390,7 +395,8 @@ impl Scene {
             // (lane ai3) the rest of the sensing frame, after every AI's PreTick
             if let Some(f) = mz.free.as_mut() {
                 let mut r = mz.ps.rand;
-                self.sense_pass(crate::follow::SensePart::Rest, f, mz.aimaps.as_ref(), &mut r, clock0);
+                let ck = if std::env::var("N50_CLOCK0").is_ok() { clock0 } else { f.follow.clock };
+                self.sense_pass(crate::follow::SensePart::Rest, f, mz.aimaps.as_ref(), &mut r, ck);
                 mz.ps.rand = r;
             }
             // (lane ai28) the pursuits' func_0060A5B0 on the own targets
