@@ -225,6 +225,9 @@ struct Ops<'a, 'w> {
     /// mode taken as the creation's 0 and nothing written, as before), and the game's stream for their draws
     ctl_look: Option<(&'a mut crate::goal::Look, &'a crate::goal::LookConsts)>,
     rand: &'a mut dyn FnMut() -> i32,
+    /// (lane n50) the controller's ONE goal (`m_goal`, carried: `None` not), which the hide point is: SetGoalPos(3) and
+    /// ClearGoal(3) write it (`goal` above is the follow's own copy of that point, kept while the goal holds it)
+    ctl_goal: Option<&'a mut crate::goal::Goal>,
 }
 
 impl followtick::PathOps for Ops<'_, '_> {
@@ -367,10 +370,18 @@ impl followtick::PathOps for Ops<'_, '_> {
         }
         Ok(to)
     }
-    /// SetGoalPos(GOAL 3, cell, 5.0): the cell's centre (none: nothing set); no goal of a higher kind here
+    /// SetGoalPos(GOAL 3, cell, 5.0): the cell's centre (none: nothing set). (lane n50) On the controller's goal when
+    /// carried: the point a goal of a higher kind refuses, and it drops the scan's direction (kind 1: the record's `G`
+    /// inside the `H`) -- the scan's SetGoalDir(1) then refused while it holds (cb-shoot-5's bravo1 at 1826).
     fn set_hide_goal(&mut self, to: Loc) -> Result<(), &'static str> {
         if let Some(p) = self.w.maps.cell_center(to) {
-            *self.goal = Some((p, 5.0));
+            let set = match self.ctl_goal.as_deref_mut() {
+                Some(g) if std::env::var_os("N50_NO_GOAL3").is_none() => crate::goal::set_goal_pos(g, 3, Some(p), 5.0),
+                _ => true,
+            };
+            if set {
+                *self.goal = Some((p, 5.0));
+            }
         }
         Ok(())
     }
@@ -383,6 +394,9 @@ impl followtick::PathOps for Ops<'_, '_> {
     }
     fn clear_goal3(&mut self) {
         *self.goal = None;
+        if let Some(g) = self.ctl_goal.as_deref_mut() {
+            crate::goal::clear_goal(g, 3);
+        }
     }
     fn extend(&mut self, from: Loc, to: Loc) -> Result<bool, &'static str> {
         if self.path.template.is_some() {
@@ -900,6 +914,7 @@ pub fn frame(
                     navy: f.navy,
                     ctl_look,
                     rand: &mut *rand,
+                    ctl_goal: ctl_goal.as_mut().map(|g| &mut *g.goal),
                 };
                 // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
                 let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
@@ -927,7 +942,12 @@ pub fn frame(
     } else {
         None
     };
-    if f.goal.is_some() && ctl_goal.as_ref().is_some_and(|g| g.goal.pos_valid || g.goal.dir_valid) {
+    // (lane n50) the hide point IS the controller's goal of kind 3 (`Ops::set_hide_goal`): refused only where they part
+    let held = |g: &CtlGoal<'_>| {
+        std::env::var_os("N50_NO_GOAL3").is_none()
+            && f.goal.is_some_and(|(p, t)| g.goal.kind == 3 && g.goal.pos_valid && !g.goal.dir_valid && g.goal.pos == p && g.goal.tolerance == t)
+    };
+    if f.goal.is_some() && ctl_goal.as_ref().is_some_and(|g| (g.goal.pos_valid || g.goal.dir_valid) && !held(g)) {
         return Err("the follow's CreepTick: the controller's goal (ScanTick's SetGoalDir(1)) and the hide point at once (one m_goal in the game: not merged here)".into());
     }
     if alert_r {
@@ -1114,6 +1134,14 @@ pub fn frame(
         }
     }
     f.thg = goal;
+    // (lane n50) the hide point dropped above (the base CreepTick's ClearGoal at its end, the walk refused) is the
+    // controller's kind-3 goal dropped
+    if f.goal.is_none()
+        && std::env::var_os("N50_NO_GOAL3").is_none()
+        && let Some(g) = ctl_goal.as_mut()
+    {
+        crate::goal::clear_goal(g.goal, 3);
+    }
     // SetDoAiMapCollide(hide): the body's AI-map collision (not modelled by the body: said) -- the dispatch's, after
     // the alert tick's SetDoAiMapCollide(true); with no dispatch the tick's stands
     f.collide = if alert_r { alert_collide || f.collide } else { hide };
