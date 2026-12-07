@@ -1641,15 +1641,16 @@ impl Scene {
             shared_rand_out(&mut self.mz, &x.play);
             // (lane n48) the sightings' func_00605770 order anims (OnSetTargetVisible from the rays' answers): pushed after
             // the body's Tick -- cb-shoot-3's SEAL 6 at 1443 has anim 353 at weight 0 and the old walk's velocity there
-            let late: Vec<(usize, i32, i32)> = self.tlive.as_mut().map_or(vec![], |l| {
+            let late: Vec<(usize, Option<i32>, i32)> = self.tlive.as_mut().map_or(vec![], |l| {
                 let (mine, rest) = std::mem::take(&mut l.orders).into_iter().partition(|o| o.0 == x.idx);
                 l.orders = rest;
                 mine
             });
             if !late.is_empty() && x.play.refused.is_none() {
-                let bf = BodyFx { orders: late.iter().map(|&(_, d, band)| (Some(d), 0u8, 2u32, band, 0)).collect(), ..Default::default() };
                 let mut mz = self.mz.take();
                 if let Some((f, r)) = mz.as_mut().and_then(|m| m.free.as_mut().map(|f| (f, &mut m.ps.rand))) {
+                    // (lane n50) func_00609530(0)'s pick drawn here, at the AI's PrePostTick (`tlist::Live::orders`)
+                    let bf = BodyFx { orders: late.iter().map(|&(_, d, band)| (Some(d.unwrap_or_else(|| r.next())), 0u8, 2u32, band, 0)).collect(), ..Default::default() };
                     Self::body_fx(&mut body_cx!(self), x, bf, false, hk.as_ref(), clock, false, None, f, &mut || r.next());
                 }
                 self.mz = mz;

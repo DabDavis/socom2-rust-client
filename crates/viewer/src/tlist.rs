@@ -65,8 +65,9 @@ pub(crate) struct Live {
     /// target's writers, SetTarget(best)) or refuses the AI's sightings ([`Live::sight_lost`]).
     pub unapplied: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>,
     /// (lane n48) func_00605770's order anims past func_00571010's band test: (census, func_00609530(0)'s draw, the
-    /// band) -- the caller hands them to the AI's controller as `Effect::OrderAnim` (func_00571150 at the body's turn)
-    pub orders: Vec<(usize, i32, i32)>,
+    /// band) -- the caller hands them to the AI's controller as `Effect::OrderAnim` (func_00571150 at the body's turn).
+    /// (lane n50) The draw `None`: not yet taken -- the caller takes it at the AI's PrePostTick (see `sight`)
+    pub orders: Vec<(usize, Option<i32>, i32)>,
     /// (lane aibody4) each AI's own target (CAiTarget at the controller's 0x67C) as its writers here left it
     pub own: std::collections::BTreeMap<usize, Own>,
     /// (lane aibody4) EnemyCallout's first call for (the caller's team, the target): the squad told (Notify(0) ->
@@ -1549,7 +1550,15 @@ impl Live {
             client::vocal::play_at(census, 70, at);
             let st = side.own_stance.clone().ok_or("func_00605770's GetStance(true): the AI's body not made")?;
             if st.map_err(|e| format!("func_00605770's GetStance(true): {e}"))? == 0 {
-                let d = (side.draw)().ok_or("func_00609530(0)'s draw: the game's rand stream not carried")?;
+                // (lane n50) the sightings (CollidePlayers' rays' answers, OnSetTargetVisible) are each AI's PrePostTick's,
+                // after EVERY AI's Tick -- the pick's draw comes after the AIs' ScanTick draws (corpseC 1433: SEAL 6's
+                // ScanTick draw 82f7fb4, then its pick 820f299; ours took the pick first: anim 350 for 352). It is taken
+                // where the caller pushes the order, after the AI's body Tick. Control N50_NO_LATE_PICK=1: drawn here
+                let d = if std::env::var_os("N50_NO_LATE_PICK").is_some() {
+                    Some((side.draw)().ok_or("func_00609530(0)'s draw: the game's rand stream not carried")?)
+                } else {
+                    None
+                };
                 let band = side.aware.band() as i32;
                 if band <= 2 {
                     self.orders.push((census, d, band));
