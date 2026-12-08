@@ -1002,6 +1002,7 @@ impl Scene {
             BodyEv::Pos(name) => Ok(self.followers.iter().find(|x| x.name.as_bytes() == name).map_or(BodyAns::None, |x| BodyAns::Pos(x.play.player.pos))),
             BodyEv::Flinch(name, w, da) => self.ai_body_flinch(&name, w, da, mz).map(BodyAns::Anim),
             BodyEv::Die(name, a) => self.ai_body_die(&name, a, mz).map(|_| BodyAns::None),
+            BodyEv::Twitch(name, da, mate, st) => self.ai_body_twitch(&name, da, mate, st, mz),
         }
     }
 

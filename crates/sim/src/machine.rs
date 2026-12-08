@@ -151,6 +151,9 @@ pub struct Body {
     /// The root's place the tick before (Tick_0's `RootPrev`), when this side posed it.
     pub root_prev: Option<[f32; 3]>,
     pub stunned: bool,
+    /// (lane n50) `m_14d0`: the hits a dead SEAL has shown as twitches (WeaponHitAnim's corpse arm; PostTick zeroes it while
+    /// alive)
+    pub twitches: u8,
     /// `m_curr_firepos` (func_00552EC0's crouch probe's reach).
     pub firepos: [f32; 3],
     /// TurnSetup calls (lane S6: the foot pin's latches cleared), counted.
@@ -1654,6 +1657,64 @@ impl Body {
     /// carry state or a special set; under a looping top only from the base stances (1, 18, 26); else func_005A2390 --
     /// ClearToBase, the anim pushed in the body's state, the blend's bits 4 and 2. A carry, a dead top on a living SEAL
     /// and `m_eb8` (a held entity, not traced) refused. True when pushed.
+    /// (lane n50) `WeaponHitAnim(-1, ..)` on a dead body past its FindRandomDeathAnim pick (seal_env.cpp, OVL2 0x5A2690:
+    /// the caller's draw): Ok(None) where it returns -- `m_state` already 8 (the corpse settled), m_state 9 or 10 with the
+    /// death on top, the stun's or the hang's anims, 0x3DEDB0/B8, or the top blend's fraction outside [0.05, 0.35], or
+    /// `m_14d0` (`twitches`) at 3 -- else Ok(Some(low)): the corpse's twitch, func_005A0950(3, prone) when the root part
+    /// stands below 5 (`low`), FindRandomDeathAnim(3) when that is none, then func_005A2490's push (`die`) and m_14d0++ --
+    /// the caller's. Refused: func_00588030's anims (the top's state set 8), a carry's (DropBody), the top not dead
+    /// (state 8's own arm). Offline: data_0045A0C1 clear.
+    pub fn corpse_twitch(&self, cx: &Ctx) -> R<Option<bool>> {
+        if self.alive {
+            return Err("WeaponHitAnim's corpse arm asked of a living SEAL");
+        }
+        let tt = |n: &str| match cx.t(n) {
+            -2 => Err("an anim type static WeaponHitAnim tests not among InitializeAnimNames'"),
+            t => Ok(t),
+        };
+        if self.is_current(cx, tt("EED0")?) || self.is_current(cx, tt("EED8")?) {
+            return Err("WeaponHitAnim on a dead body in func_00588030's anims (the top's state set 8): not written");
+        }
+        let st = self.stack.state;
+        if st == 8 {
+            return Ok(None);
+        }
+        let top = self.top()?;
+        let dead_top = top.state == 8;
+        if st == 9 {
+            if dead_top {
+                return Ok(None);
+            }
+            return Err("WeaponHitAnim on a dead body in m_state 9 (DropBody): not written");
+        }
+        for n in ["EE08", "EE20", "EE48"] {
+            if self.is_current(cx, tt(n)?) {
+                return Err("WeaponHitAnim on a dead body in a carry's anims (DropBody / DetachBody): not written");
+            }
+        }
+        if self.is_current(cx, tt("EE40")?) {
+            if self.fall.carry {
+                return Err("WeaponHitAnim on a dead stunned body with a carry (DropBody): not written");
+            }
+            return Ok(None);
+        }
+        if st == 10 || ["EE18", "EE30", "EE38"].iter().map(|n| tt(n)).collect::<R<Vec<i32>>>()?.into_iter().any(|t| self.is_current(cx, t)) {
+            return Ok(None);
+        }
+        if !dead_top {
+            return Err("WeaponHitAnim on a dead body whose top is not the death (state 8's re-pick): not written");
+        }
+        if self.is_current(cx, tt("EDB0")?) || self.is_current(cx, tt("EDB8")?) {
+            return Ok(None);
+        }
+        let t = top.tfrac;
+        if !(t <= 0.35) || t < 0.05 || self.twitches >= 3 {
+            return Ok(None);
+        }
+        let root = self.root_prev.ok_or("WeaponHitAnim's corpse twitch: the root part's place (GetRootPart) not posed")?;
+        Ok(Some(root[1] < 5.0))
+    }
+
     pub fn flinch(&mut self, cx: &Ctx, ty: i32) -> R<bool> {
         if !self.alive || ty == -1 {
             return Err("WeaponHitAnim's flinch asked of a dead SEAL or with no anim");

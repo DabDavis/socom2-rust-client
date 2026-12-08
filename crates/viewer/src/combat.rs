@@ -31,6 +31,10 @@ pub enum BodyEv<'a> {
     Flinch(Vec<u8>, usize, &'a damage::DeathAnims),
     /// WeaponHitAnim(anim, stateDead)'s push (func_005A2490)
     Die(Vec<u8>, i32),
+    /// (lane n50) WeaponHitAnim's corpse arm past its pick (`sim::machine::Body::corpse_twitch`): the twitch's re-pick and
+    /// push on a dead body -- the death tables, a teammate's, the dead stance the first pick took. `BodyAns::None` where
+    /// the body is not a driven one
+    Twitch(Vec<u8>, &'a damage::DeathAnims, bool, usize),
 }
 
 #[derive(Debug)]
@@ -1218,12 +1222,32 @@ impl Combat {
                                     Ok(p.player.body.stack.blends.iter().rev().map(|b| b.state).find(|s| (0..=2).contains(s)).unwrap_or(0) as usize)
                                 };
                                 let r = match (death_anims, st) {
-                                    (Some(da), Ok(st)) => da.pick_death(3, st, teammate, &mut || mz.draw()).map_err(str::to_string),
+                                    (Some(da), Ok(st)) => da.pick_death(3, st, teammate, &mut || mz.draw()).map(|_| st).map_err(str::to_string),
                                     (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
                                     (_, Err(e)) => Err(format!("the dead body's stance: {e}")),
                                 };
-                                if let Err(e) = r {
-                                    self.refuse(&format!("OnWeaponHit's dead arm (FindRandomDeathAnim(3)): {e}"));
+                                match r {
+                                    Err(e) => self.refuse(&format!("OnWeaponHit's dead arm (FindRandomDeathAnim(3)): {e}")),
+                                    // (lane n50) past the pick, the corpse's twitch (cb-shoot-3 1589: SEAL 6, 29 frames dead,
+                                    // its death anim at t 0.27 -- the record re-picks and pushes 148). Control N62_NO_TWITCH=1
+                                    Ok(st) if std::env::var_os("N62_NO_TWITCH").is_none() => {
+                                        let da = death_anims.expect("the pick had the tables");
+                                        if ai {
+                                            match bodies(BodyEv::Twitch(name.clone(), da, teammate, st), mz) {
+                                                Ok(BodyAns::None) => self.refuse("the corpse's twitch on a body not driven: not written"),
+                                                Ok(_) => {}
+                                                Err(e) => self.refuse(&format!("the corpse's twitch: {e}")),
+                                            }
+                                        } else {
+                                            let cx = p.setup.ctx();
+                                            match p.player.body.corpse_twitch(&cx) {
+                                                Ok(None) => {}
+                                                Ok(Some(_)) => self.refuse("the player's corpse twitch (its push on the player's machine): not written"),
+                                                Err(e) => self.refuse(&format!("the player's corpse twitch: {e}")),
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {}
                                 }
                             }
                             if alive && !now_alive && Some(i) == self.player {

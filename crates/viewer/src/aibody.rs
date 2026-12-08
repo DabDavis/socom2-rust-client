@@ -245,6 +245,30 @@ impl Scene {
         Ok(())
     }
 
+    /// (lane n50) WeaponHitAnim's corpse arm past its first pick on the driven body `name` (`Body::corpse_twitch`): where
+    /// it twitches, func_005A0950(3, prone) with the root part below 5, FindRandomDeathAnim(3) at the dead stance `st`
+    /// when that is none (the picks on the mission's stream), then func_005A2490's push as `ai_body_die`'s and m_14d0++.
+    /// `BodyAns::None`: not a driven body; `Anim(None)` no twitch, `Anim(Some(a))` the anim pushed.
+    pub(crate) fn ai_body_twitch(&mut self, name: &[u8], da: &sim::damage::DeathAnims, mate: bool, st: usize, mz: &mut client::mzanim::Mission) -> Result<crate::combat::BodyAns, String> {
+        use crate::combat::BodyAns;
+        let Some(x) = self.followers.iter().find(|x| x.name.as_bytes() == name) else { return Ok(BodyAns::None) };
+        let low = match x.play.player.body.corpse_twitch(&x.play.setup.ctx()).map_err(str::to_string)? {
+            None => return Ok(BodyAns::Anim(None)),
+            Some(low) => low,
+        };
+        let mut anim = -1;
+        if low {
+            anim = da.pick_death(3, 2, mate, &mut || mz.draw())?;
+        }
+        if anim == -1 {
+            anim = da.pick_death(3, st, mate, &mut || mz.draw())?;
+        }
+        self.ai_body_die(name, anim, mz)?;
+        let x = self.followers.iter_mut().find(|x| x.name.as_bytes() == name).ok_or("the twitching body gone")?;
+        x.play.player.body.twitches += 1;
+        Ok(BodyAns::Anim(Some(anim)))
+    }
+
     /// (lane combat4) a non-fatal damaging hit at `where_` on the living SEAL `name`: FindRandomDamageAnim offline
     /// (`Body::damage_stance`, `DeathAnims::pick_damage` -- its `rand() % n` on the mission's stream) and WeaponHitAnim's
     /// push (`Body::flinch`, its ClearToBase picks drawn as `ai_body_die`'s) on the body's last stack. Held by
