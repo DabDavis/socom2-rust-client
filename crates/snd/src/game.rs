@@ -1736,6 +1736,19 @@ impl Game {
         h.b = true;
     }
 
+    /// (lane n50) `Headset::Interrupt` (the player's offline OnDeath): `m_b` cleared, and the sound it holds -- neither
+    /// dialog (mode 3) nor bit 6 -- stopped at the next tick (`m_stop`). A stopped stream answers false to IsQueued,
+    /// so the voice queue's next entry plays then.
+    pub fn headset_interrupt(&mut self) {
+        let h = &mut self.headset;
+        h.b = false;
+        if let Some(s) = h.sound
+            && self.sounds.get(s).is_some_and(|x| x.mode != 3 && !x.pd)
+        {
+            h.stop = true;
+        }
+    }
+
     /// `Headset::Reset` (CSnd::Close's).
     pub fn headset_reset(&mut self) {
         let h = &mut self.headset;

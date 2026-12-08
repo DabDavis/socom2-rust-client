@@ -230,6 +230,13 @@ impl Vocal {
     /// the SEAL's m_id the census place + 2), then PostTick whole -- `listener` the camera node's matrix it reads (the
     /// world camera's last tick). PickSound draws on a copy of the game's stream (`state`); each draw is then taken from
     /// the stream itself (`draw`) and checked to be the same value.
+    /// (lane n50) The player's offline OnDeath: `Headset::Interrupt` (seal.cpp 6134).
+    pub fn headset_interrupt(&mut self) {
+        if self.refused.is_none() {
+            self.sounds.game.headset_interrupt();
+        }
+    }
+
     pub fn tick(&mut self, dt: f32, listener: Option<[f32; 16]>, state: u64, draw: &mut dyn FnMut() -> u32) {
         let adds = take();
         if self.refused.is_some() {

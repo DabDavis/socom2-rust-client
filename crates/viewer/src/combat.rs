@@ -1755,6 +1755,16 @@ pub(crate) fn player_on_death(p: &mut crate::play::Play, mz: &mut client::mzanim
     }
     // (lane n40) OnDeath's CSnd::OnListenerDeath: the jukebox's FadeOut
     mz.listener_death();
+    // (lane n50) OnDeath's headset: offline Headset::Interrupt -- the radio voice the headset holds stops at its next
+    // tick, so the voice queue plays its next entry (cb-die-1 1632: SEAL 4's TANGO_DOWN's PickSound right after the
+    // round, the record's 848be1e; ours held the 1631 voice and the flash anim took its draw). Online it is
+    // func_0030E6E0 (the unit message: not written). Control N50_NO_HEADSET_INT=1
+    let online = mz.free.as_ref().is_some_and(|f| f.lan_remote.is_some() || f.lan_client);
+    if !online && std::env::var_os("N50_NO_HEADSET_INT").is_none() {
+        if let Some(v) = mz.vocal.as_mut() {
+            v.headset_interrupt();
+        }
+    }
     // (lane n36) OnDeath's local arm: m_netlife NETLIFE_DOWN; the network's kill (func_00547AA0 -> HandleKiller) counts
     // the victim's Death on its own console (StatCounts: the player)
     p.net_life.life = 2;
@@ -1762,7 +1772,7 @@ pub(crate) fn player_on_death(p: &mut crate::play::Play, mz: &mut client::mzanim
     if net_kill {
         p.net_life.deaths += 1;
     }
-    eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1), SetLensFx(1) (the kit's lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
+    eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1), SetLensFx(1) (the kit's lens effects, heartbeats, rumble, unit message, cry: not modelled)");
 }
 
 /// The player's fall: UpdateHealth's WeaponHitAnim(FindRandomDeathAnim(where), stateDead) -- the pick at the damage
