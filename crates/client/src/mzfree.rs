@@ -966,7 +966,15 @@ impl sim::shotat::Host for ShotTickHost<'_> {
         self.fo.bit2 = Some(if std::env::var_os("N50_BIT2_RAW").is_some() { on } else { sim::aitask::ai_bit2(on, self.team) });
         Ok(())
     }
-    fn clear_718(&mut self) {}
+    /// (lane n50) m_718 is m_underfire's m_value (zseal.h: `CAiDecay m_underfire; // 0x718`): the pop zeroes it, its goal
+    /// kept. Was a no-op: corpseC's able2 left SHOTAT at 1603 with ~2.05 still under fire and CSealCtrlAi::Tick pushed
+    /// SHOTAT again at once (past data_0064FDE8's 1.5), every few frames; the record pushes none until 1633's new take.
+    /// Control N50_KEEP_718=1
+    fn clear_718(&mut self) {
+        if std::env::var_os("N50_KEEP_718").is_none() {
+            self.k.underfire.value = 0.0;
+        }
+    }
 }
 
 /// Lane aibody12: what the reload state reads of and does to its AI -- the controller's stance words (the follower's),
@@ -4485,6 +4493,10 @@ impl Free {
         let fo = self.follow.followers.get_mut(&i).ok_or("ClearAiState: the controller's stance words not made")?;
         // CAiSShotAt::OnSignal(1): Random(0.25, 0.25) -- Rfloat(min, range) -- then SetStanceDelayed(m_stance, d)
         let d = 0.25 + 0.25 * (4.656_613e-10f32 * rand() as f32);
+        // ... ClearLook(6) and m_718 (m_underfire's value) = 0
+        if std::env::var_os("N50_KEEP_718").is_none() {
+            k.underfire.value = 0.0;
+        }
         if st.stance != fo.asked {
             fo.asked = st.stance;
             fo.m280 = d;
