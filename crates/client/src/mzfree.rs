@@ -3599,7 +3599,9 @@ fn goto_frame(
     } else {
         false
     };
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, goal: Some(k.goal), vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
+    // (lane n50) func_0056C550's walk goals scaled by data_006500E0 at look mode 9 outside the follow (SHOTAT's look:
+    // cb-die-1's able2 from 1618) -- ours handed gotoai `false` always. Control N50_NO_LOOK9=1
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: k.look_mode == Some(9) && std::env::var_os("N50_NO_LOOK9").is_none(), restrained: false, goal: Some(k.goal), vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
     let _ = aware;
     // (lane n50) PathFollowTick's turn test reads m_stateStack.m_14 (`ss`): func_005F7470's word -- bit 1 while every
     // state on the stack can attack (`sim::aifire::may_attack`, the pursuit's m_flags as AttackTick reads them), bit 2 a
