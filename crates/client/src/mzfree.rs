@@ -2594,6 +2594,28 @@ impl Free {
                             k.refused.get_or_insert(format!("CAiSPursue's pop to the follow: {e}"));
                         }
                     }
+                    // (lane n50) popped back to the script (cb-die-1 1543: Road1's `P *` at step 5, then `t mode 3 1`): the
+                    // throttles' ramp (func_0056C550) in the same frame, on the goals as they stand -- ours ran none that frame
+                    // and the body turned on the last frame's throttle (the record's body: -0.335 -> -0.2009). The whole mode
+                    // frame (goto_frame) there walked the pursuit's old route at 1544: not that.
+                    // Control N50_NO_POP_MODE=1
+                    if k.refused.is_none()
+                        && popped
+                        && !navy
+                        && k.stack.as_ref().map(|s| s.top()) == Some(sim::stack::SCRIPT)
+                        && self.follow.bodies.contains_key(&i)
+                        && (k.mode == 3 || ((k.mode == 1 || k.mode == 2) && self.follow.followers.contains_key(&i)))
+                        && std::env::var_os("N50_NO_POP_MODE").is_none()
+                    {
+                        if let (Some(a9), Some(fo)) = (self.follow.ai9.as_ref(), self.follow.followers.get_mut(&i)) {
+                            let a = sim::ai::ApproachIn { mode: k.mode, state: sim::stack::SCRIPT, look_mode: k.look_mode.map_or(0, i32::from), thr: fo.thr, goal: fo.thg, thr3: fo.thr[3] };
+                            fo.thr = sim::ai::approach(&a9.ai, &a, dt);
+                            // the body's throttles this frame (the last mode frame's hand-over, else none)
+                            if let Some(o) = self.follow.outs.get_mut(&i) {
+                                o.thr = fo.thr;
+                            }
+                        }
+                    }
                 }
                 // lane ai27: the rush an ai::STATE pushed (CAiStateStack::Tick: its own stack first -- the plan's frame when
                 // one is on it --, then its Tick with the stack empty, the base's Virtual14 (running) while a plan runs;
