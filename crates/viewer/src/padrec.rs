@@ -56,6 +56,10 @@ pub struct PadRec {
     /// zVid.frameNumber at the first frame (the AIs' EventTick parity: `SOCOM_FRAME0`)
     pub frame0: u32,
     pub hits: Vec<Hit>,
+    /// the record carries the port's combat trace (any `[cb] ` line: a traced build prints `[cb] A`/`Ak` every
+    /// mission frame). Without it the record says nothing about hits -- sn5-meet6A's and sn5-shoot's "rec none"
+    /// walls (1548, 1560) were hits whose draws the record's stream holds -- so the hits are not compared.
+    pub traces_hits: bool,
     /// (the recording suite) each mission frame's draws by its F number: the count and the last value
     pub rand: Vec<(u32, Option<i32>)>,
     /// the record's first `[rand] seed` (the RTC seed: the viewer's SOCOM_SEED)
@@ -160,7 +164,7 @@ impl PadRec {
     pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
         use std::io::BufRead;
         let r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], rand: vec![], seed: None, lifts: Default::default(), pending_thr: None, handle_landing: None, pending: Pending::default() };
+        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], traces_hits: false, rand: vec![], seed: None, lifts: Default::default(), pending_thr: None, handle_landing: None, pending: Pending::default() };
         let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
         // the H line waits for its h line (the victim's health after it)
         let mut open_hit: Option<(u32, u32, u32)> = None;
@@ -180,6 +184,9 @@ impl PadRec {
             {
                 r.0 += 1;
                 r.1 = l.rsplit(' ').next().and_then(|v| v.parse().ok()).or(r.1);
+            }
+            if l.starts_with("[cb] ") {
+                pr.traces_hits = true;
             }
             if let Some(x) = l.strip_prefix("[sim] F ") {
                 pr.pending = Pending::default();
@@ -370,6 +377,9 @@ impl PadRec {
     /// (the recording suite) the first hit that parts (a hit in one list and not the other, in order, over the frames
     /// both ran): its frame (the earlier side's) and both hits as text.
     pub fn first_hit_difference(&self, ours: &[Hit], upto: u32) -> Option<(u32, String, String)> {
+        if !self.traces_hits {
+            return None;
+        }
         let rec: Vec<&Hit> = self.hits.iter().filter(|h| h.0 < upto).collect();
         let same = rec.iter().zip(ours).take_while(|(a, b)| ***a == **b).count();
         let (a, b) = (rec.get(same).copied(), ours.get(same));
@@ -386,6 +396,9 @@ impl PadRec {
     /// The comparison over the frames both ran (`upto`): each frame's hits in order, then each victim's death frame.
     /// The lines said; Err with the first difference.
     pub fn compare(&self, ours: &[Hit], upto: u32) -> Result<String, String> {
+        if !self.traces_hits {
+            return Ok(format!("the record traces no hits (no `[cb]` line); ours {} not compared", ours.len()));
+        }
         let rec: Vec<&Hit> = self.hits.iter().filter(|h| h.0 < upto).collect();
         let deaths = |v: &mut dyn Iterator<Item = &Hit>| -> Vec<(u32, u32)> {
             let mut seen = std::collections::BTreeSet::new();
