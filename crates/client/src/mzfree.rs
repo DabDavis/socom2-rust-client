@@ -4232,6 +4232,8 @@ fn avoid_can_push(k: &sim::aitask::Ctl) -> impl Fn() -> Result<bool, &'static st
 struct AvoidHost<'a> {
     rand: Option<&'a mut dyn FnMut() -> i32>,
     maps: &'a sim::aimap::AiMaps,
+    /// (lane n50) the AI's m_path (the follower's): FindDetour's
+    path: Option<&'a mut sim::aipath::Path>,
     clears: Vec<i32>,
     err: Option<&'static str>,
 }
@@ -4252,8 +4254,13 @@ impl sim::avoid::Host for AvoidHost<'_> {
     fn can_travel_line(&self, _: sim::aimap::Loc, _: sim::aimap::Loc) -> Result<bool, &'static str> {
         Err("CAiSAvoid::Begin's side step: AiMaps.CanTravelLine not carried here")
     }
-    fn find_detour(&mut self, _: sim::aimap::Loc, _: [f32; 3], _: sim::aimap::Loc) -> Result<bool, &'static str> {
-        Err("CAiSAvoid::Begin: CAiPath::FindDetour not written")
+    fn find_detour(&mut self, mine: sim::aimap::Loc, pos: [f32; 3], theirs: sim::aimap::Loc) -> Result<bool, &'static str> {
+        // (lane n50) ai->m_path's FindDetour(mine, &m_posW, theirs, 3) (sim::aipath's, lane ai14). Control N50_NO_DETOUR=1
+        if std::env::var_os("N50_NO_DETOUR").is_some() {
+            return Err("CAiSAvoid::Begin: CAiPath::FindDetour not written");
+        }
+        let p = self.path.as_mut().ok_or("CAiSAvoid::Begin: the AI's m_path not carried here")?;
+        p.find_detour(self.maps, mine, pos, theirs, 3)
     }
     fn set_goal_pos(&mut self, _: i32, _: [f32; 3], _: f32) {
         self.err.get_or_insert("CAiSAvoid: SetGoalPos (the side step's goal) not carried here");
@@ -4333,12 +4340,14 @@ fn avoid_push(
         mine: fo.here,
         mode: k.mode_prev as i32,
         follow: Some((fo.st.m7c, fo.st.m7d)),
-        path_points: !fo.path.points.is_empty(),
+        // HasPoints(): points, and the path COMPLETE
+        path_points: fo.path.has_points(),
         goal_pos: k.goal.pos_valid.then_some(k.goal.pos),
         goal_type: k.goal.kind,
         goal_dir: k.goal.dir_valid.then_some(k.goal.dir),
     };
-    let mut h = AvoidHost { rand: Some(rand), maps, clears: vec![], err: None };
+    let path = follow.followers.get_mut(&i).map(|f| &mut f.path);
+    let mut h = AvoidHost { rand: Some(rand), maps, path, clears: vec![], err: None };
     let mut s = sim::avoid::Avoid::begin(&bi, &mut h)?;
     if let Some(e) = h.err {
         return Err(e.into());
