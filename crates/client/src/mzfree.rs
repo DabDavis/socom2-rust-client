@@ -2429,6 +2429,7 @@ impl Free {
                 // when one is on it --, then its Tick once that stack is empty, else Virtual14; done, the pop: its own
                 // stack PopAll'd (the plan left), SIGNAL_3 to the state under it)
                 Some(sim::stack::RELOAD) => {
+                    let popped_now = std::cell::Cell::new(false);
                     let r = (|| -> Result<(), String> {
                         let mut st = k.sreload.ok_or("the reload's words (pushed before this side kept them)")?;
                         let v = target(i)?;
@@ -2457,6 +2458,7 @@ impl Free {
                             }
                             k.sreload = None;
                             self.reloads_done += 1;
+                            popped_now.set(true);
                             let top = on_top_of(&self.follow, i);
                             if let Some((stance, bit2)) = k.pop_target(&c, top)? {
                                 let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
@@ -2477,7 +2479,11 @@ impl Free {
                         k.refused.get_or_insert(format!("CAiSReload: {e}"));
                     }
                     // the mode's frame (the plan's CopyPlan: 3, the route walked; 1 standing) on the body's path words
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RELOAD)) {
+                    // (lane n50) -- the pop's frame too: the mode dispatch follows StateTick whatever it left on top
+                    // (cb-die-1 1652: SEAL 6's `P - 20`, then mode 1's CreepTick with no goal, StopThrottles). Control
+                    // N50_NO_POP_MODE_FRAME=1
+                    let pop_frame = popped_now.get() && std::env::var_os("N50_NO_POP_MODE_FRAME").is_none();
+                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && (pop_frame || k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RELOAD))) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, target(i).map(|v| v.valid), dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
