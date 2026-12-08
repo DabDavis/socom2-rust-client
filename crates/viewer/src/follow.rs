@@ -289,7 +289,7 @@ impl Scene {
         if let Some(person) = self.collide.person {
             let (bodies, clean) = (&self.collide.bodies, &self.collide.clean);
             let pc = |id: u32, at: [f32; 3]| {
-                crate::collide::probe_chars(bodies, clean, person, id, at, PROBE_54D620_REACH).ok_or("func_0054D620's rays: a body near not posed here")
+                crate::collide::probe_chars(bodies, clean, person, id, at, PROBE_54D620_REACH).map(|p| p.0).ok_or("func_0054D620's rays: a body near not posed here")
             };
             if let Some(id) = player_id {
                 player.pre_chars = Some(pc(id, player.pos));
@@ -1703,7 +1703,9 @@ impl Scene {
                     && let Some(person) = cs.person
                 {
                     let f = sim::play::Player::mid_f44(m);
-                    m.chars = crate::collide::probe_chars(&cs.bodies, &cs.clean, person, id, pl.pos, (f[0] * f[0] + f[2] * f[2]).sqrt());
+                    let pc = crate::collide::probe_chars(&cs.bodies, &cs.clean, person, id, pl.pos, (f[0] * f[0] + f[2] * f[2]).sqrt());
+                    m.chars_stand = pc.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+                    m.chars = pc.map(|p| p.0);
                     counts.probe_chars += 1;
                 }
                 Ok(())
@@ -2572,7 +2574,7 @@ impl Scene {
                 let mut col = sim::collide::Collide::new(w, &self.engine.assets);
                 col.materials = Some(&p.setup.mats);
                 // the bodies whose box reaches the probe (its tail the stepped place)
-                let Some(nodes) = crate::collide::probe_chars(&now, &self.collide.clean, person, me, set.tail, 0.0) else {
+                let Some((nodes, _)) = crate::collide::probe_chars(&now, &self.collide.clean, person, me, set.tail, 0.0) else {
                     self.collide.counts.probe_unposed += 1;
                     continue;
                 };

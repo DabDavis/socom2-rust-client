@@ -278,6 +278,9 @@ pub struct Mid {
     /// SEAL's SetPosition: hitbox_record's early rays) -- this SEAL's own left out (its set's m_Node marks the
     /// set done for its whole tree). The caller's, when `alt_chars` and not `chars_far`; None refuses then.
     pub chars: Option<Vec<gamez::node::Node>>,
+    /// (lane n50) for each of `chars`, whether its SEAL is down or dead (m_state 2 or 8): SealProcessAltitude stands
+    /// only on such a SEAL's parts
+    pub chars_stand: Vec<bool>,
     /// (lane pplayer16) the body dead at PreTick: its Tick returned early (m_f40 0), PrePostTick returns at once
     pub dead: bool,
 }
@@ -2373,7 +2376,7 @@ impl Player {
             out.f44 = f44;
             out.interp1_cnp = s.stack.interp1;
             out.b = Some(self.snap());
-            return Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, dead: true })));
+            return Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, chars_stand: vec![], dead: true })));
         }
         *cx.draws.borrow_mut() = draws(1, &mut self.rand);
         attach_stream(cx, &self.stream);
@@ -2827,13 +2830,13 @@ impl Player {
         out.f44 = f44;
         out.b = Some(self.snap());
         self.cnp_last = Some((f44, f50, next_quat, next_velw, vel_r, wlin));
-        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: online_alt.unwrap_or(false), chars_far: true, chars: None, dead: false })))
+        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: online_alt.unwrap_or(false), chars_far: true, chars: None, chars_stand: vec![], dead: false })))
     }
 
     /// (lane ai13) The tick from CollidePlayers on: PrePostTick and after, on the motion `m_f44` as the
     /// collide left it.
     fn tick_b(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, mid: Mid) -> R<Frame> {
-        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, dead } = mid;
+        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, chars_stand, dead } = mid;
         let cx = st.cx;
         let dt = inp.dt;
         // (lane snd7) PostCheckDIDown's m_onMaterial (this frame's Tick: the held ground as the last PostTick left it), and
@@ -2926,7 +2929,7 @@ impl Player {
             // nor kit Tick; PostTick: no batch of this body's, func_005B0420 with m_down_di -1 (its last answer's)
             // only SetLanded(false). The node, m_velW and m_last_altitude as they were
             // (PostPreTick's probes were asked: their answers are the step's, which does not run)
-            let _ = (sets, f50, next_velw, feed, g, wlin, alt_chars, chars_far, chars);
+            let _ = (sets, f50, next_velw, feed, g, wlin, alt_chars, chars_far, chars, chars_stand);
             out.gunner = self.gunner_last.ok_or("the body dead before any step (the gunner's place unknown)")?;
             out.d = Some(self.snap());
             out.m_alt = self.body.fall.m_alt;
@@ -3230,6 +3233,29 @@ impl Player {
         down.insert(at, Set { word0, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] });
         let ign: Vec<*const gamez::node::Node> = down.iter().map(|_| std::ptr::null()).collect();
         col.batch(vu0, &mut down, &ign);
+        // (lane n50) SealProcessAltitude passes over a hit on a SEAL's part unless that SEAL is down or dead (none for a
+        // player): which body each hit met, while the bodies are still in the collide world. Control
+        // N50_ALT_ANY_SEAL=1 (every body a ground, as before).
+        let mut skip: Vec<bool> = vec![];
+        if with_chars && !std::env::var("N50_ALT_ANY_SEAL").is_ok_and(|v| v == "1") {
+            let player = !s.ai.0 && !self.remote;
+            skip = down[at]
+                .hits
+                .iter()
+                .map(|h| {
+                    let mut owner = None;
+                    for (k, c) in col.chars.iter().enumerate() {
+                        let mut found = false;
+                        c.node.walk(&mut |n| found |= std::ptr::eq(n, h.node_ptr));
+                        if found {
+                            owner = Some(k);
+                            break;
+                        }
+                    }
+                    owner.is_some_and(|k| player || !chars_stand.get(k).copied().unwrap_or(false))
+                })
+                .collect();
+        }
         if with_chars {
             col.set_chars(vec![]);
         }
@@ -3281,7 +3307,7 @@ impl Player {
         if wasin && !s.inwater {
             self.water.push(Water::Left);
         }
-        if let Some(hit) = crate::step::process_altitude(&down[0].hits, &tail, 1.0, gunner[1], st.mats)? {
+        if let Some(hit) = crate::step::process_altitude_skip(&down[0].hits, &skip, &tail, 1.0, gunner[1], st.mats)? {
             // func_0059AD30 (lane pplayer3: whole -- the 0x3DEF08 anim's air, the airborne branch and
             // the landing with bit 9)
             let h = st.dy.ground_touch;

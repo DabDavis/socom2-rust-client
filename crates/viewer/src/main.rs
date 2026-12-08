@@ -1889,7 +1889,9 @@ impl Scene {
                 && let Some(person) = person
             {
                 let f = sim::play::Player::mid_f44(m);
-                m.chars = collide::probe_chars(bodies, clean, person, id, pl.pos, (f[0] * f[0] + f[2] * f[2]).sqrt());
+                let pc = collide::probe_chars(bodies, clean, person, id, pl.pos, (f[0] * f[0] + f[2] * f[2]).sqrt());
+                m.chars_stand = pc.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+                m.chars = pc.map(|p| p.0);
                 *probes += 1;
             }
             let mut at = pl.collide_other(false);

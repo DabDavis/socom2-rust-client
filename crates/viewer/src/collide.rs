@@ -261,7 +261,8 @@ impl BodySrc {
 
 /// The bodies `me`'s down probe can meet (`at` its place, `step` its motion's horizontal length): every other SEAL
 /// whose node tree's box reaches the probe (`chars_far`'s test), posed for the collision in the cells' list order
-/// (the later entity first, as `common::chars`' order); None (refused) when one of them is not posed here.
+/// (the later entity first, as `common::chars`' order), each with whether its SEAL is down or dead; None (refused)
+/// when one of them is not posed here.
 pub(crate) fn probe_chars(
     bodies: &[ProbeBody],
     seals: &std::collections::HashMap<usize, gamez::chars::Seal>,
@@ -269,7 +270,7 @@ pub(crate) fn probe_chars(
     me: u32,
     at: [f32; 3],
     step: f32,
-) -> Option<Vec<gamez::node::Node>> {
+) -> Option<(Vec<gamez::node::Node>, Vec<bool>)> {
     let mut near: Vec<&ProbeBody> = bodies
         .iter()
         .filter(|b| {
@@ -285,5 +286,7 @@ pub(crate) fn probe_chars(
             let shown: &[&[u8]] = if s.satchel { &[b"Satchel"] } else { &[] };
             sim::aipose::char_node(seals.get(&s.child)?, &s.parts, s.quat, b.pos, person, s.held, shown).ok()
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        // (lane n50) each body's m_state down (2) or dead (8): SealProcessAltitude stands only on such a SEAL
+        .map(|n| (n, near.iter().map(|b| b.src.as_ref().is_some_and(|s| s.stance == 2 || s.stance == 8)).collect()))
 }

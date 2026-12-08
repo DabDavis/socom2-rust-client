@@ -557,10 +557,20 @@ pub fn seal_get_altitude(
 /// `SealProcessAltitude`'s choice over a set's hits (the side effects -- smoke, gas, the region --
 /// change no place).
 pub fn process_altitude(hits: &[Hit], pos: &P, f: f32, node_y: f32, m: &Materials) -> Result<Option<Hit>, &'static str> {
+    process_altitude_skip(hits, &[], pos, f, node_y, m)
+}
+
+/// (lane n50) [`process_altitude`] with the hits on a SEAL's body it passes over (`skip`, by the hit's index; none
+/// past its end): SealProcessAltitude takes a SEAL's part (`GetSeal(hit->m_node)`) as ground only when that SEAL is
+/// down (m_state 2) or dead (8), and never for a player.
+pub fn process_altitude_skip(hits: &[Hit], skip: &[bool], pos: &P, f: f32, node_y: f32, m: &Materials) -> Result<Option<Hit>, &'static str> {
     let top = pos[1] + f;
     let mut best: Option<&Hit> = None;
     let mut lowest: Option<&Hit> = None;
-    for h in hits {
+    for (i, h) in hits.iter().enumerate() {
+        if skip.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let mat = m.ex(m.of_poly(h.material()));
         // a volumetric hit's smoke and gas, a liquid's water (HandleWater: m_inwater, the depth,
         // the ripples) are kept by the game apart: neither is a ground
