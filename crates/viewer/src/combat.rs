@@ -842,6 +842,11 @@ impl Combat {
             }
         }
         col.set_chars(nodes);
+        // (lane n50) each body's own world child is the character above, not a second (material-less) atom. Control
+        // N50_BODY_TWICE=1: walked twice (equals WIP 51)
+        if std::env::var_os("N50_BODY_TWICE").is_none() {
+            col.stand_ins = idx.iter().filter_map(|&i| self.victims.get(i)?.as_ref().map(|(_, c)| *c)).collect();
+        }
         for q in pending {
             let (round, own) = (&q.round, q.owner);
             let mut s = sim::collide::Set {

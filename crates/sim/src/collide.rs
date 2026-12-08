@@ -244,6 +244,11 @@ pub struct Collide<'w> {
     /// (lane aibody23) the asking SEAL's own world child: its sets' `m_Node` (SealGetAltitude's
     /// `di->m_Node = seal->GetNode()`, the wall and step probes' the same) -- never met by its own walks
     pub own: Option<usize>,
+    /// (lane n50) the world children the `chars` stand for (a SEAL's body is ONE node in the game: its world child,
+    /// linked into the cells' lists -- `walk_chars`' atoms): walked only as the character, never again as a world
+    /// atom (whose bones carry no PERSON material and no owner: cb-die-1 1623, bravo1's world copy listed first at
+    /// the same distance stopped the round)
+    pub stand_ins: HashSet<usize>,
 }
 
 impl<'w> Collide<'w> {
@@ -275,6 +280,7 @@ impl<'w> Collide<'w> {
             char_seen: HashSet::new(),
             ladder_hits: 0,
             own: None,
+            stand_ins: HashSet::new(),
         }
     }
 
@@ -726,7 +732,7 @@ impl<'w> Collide<'w> {
         self.stack = vec![m::IDENTITY];
         self.char_seen.clear();
         for (c, a) in self.walk() {
-            if self.own == Some(a) && a != c {
+            if (self.own == Some(a) || self.stand_ins.contains(&a)) && a != c {
                 continue;
             }
             let root = &self.world.tree.children[a];
@@ -952,7 +958,7 @@ impl<'w> Collide<'w> {
                 let c = self.cell_at(x, z);
                 let list: Vec<usize> = self.atoms(c).collect();
                 for a in list {
-                    if self.own == Some(a) && a != c {
+                    if (self.own == Some(a) || self.stand_ins.contains(&a)) && a != c {
                         continue;
                     }
                     let ent = &self.world.tree.children[a];
