@@ -1543,6 +1543,7 @@ impl Scene {
                     continue;
                 }
             }
+            Self::shotat_late(&mut self.mz, x);
             shared_rand_in(&self.mz, &mut x.play);
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             shared_rand_out(&mut self.mz, &x.play);
@@ -1559,6 +1560,7 @@ impl Scene {
                 if x.refused.is_some() {
                     continue;
                 }
+                Self::shotat_late(&mut self.mz, x);
                 shared_rand_in(&self.mz, &mut x.play);
                 x.play.resume_pre(w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
                 shared_rand_out(&mut self.mz, &x.play);
@@ -2313,6 +2315,26 @@ impl Scene {
     /// PreTick left it, after its ScanTick: each blend's representative looked up again for the weapon kind, the
     /// weighted lookups' PickVariant draws from the game's stream now (the record: `sC`, then 83c3e32, then the speed's
     /// `s` line). A failure refuses the body.
+    /// (lane n50) a SHOTAT push's OnSignal(0) draws at the AI's Tick half (`Free::shotat_late`): the wait,
+    /// `Random(0.05, 0.2)` (min, range), then CSealCtrl::PlayAiSound(13, 0.15)'s Chance -- played, PlayAt queues the
+    /// voice at the body's m_posW.
+    fn shotat_late(mz: &mut Option<client::mzanim::Mission>, x: &Follower) {
+        let Some(m) = mz.as_mut() else { return };
+        if !m.free.as_ref().is_some_and(|f| f.shotat_late.contains(&x.idx)) {
+            return;
+        }
+        let a = m.draw();
+        let b = m.draw();
+        let Some(f) = m.free.as_mut() else { return };
+        f.shotat_late.retain(|&i| i != x.idx);
+        if let Some(s) = f.ctls.get_mut(x.idx).and_then(|k| k.as_mut()).and_then(|k| k.sshotat.as_mut()) {
+            s.time = 0.05 + 0.2 * sim::shotat::unit(a);
+        }
+        if 0.0f32 + 1.0f32 * (4.656_613e-10f32 * b as f32) <= 0.15 {
+            client::vocal::play_at(x.idx, 13, Some(x.play.player.pos));
+        }
+    }
+
     fn tick_take(mz: &mut Option<client::mzanim::Mission>, ab: &mut AbCounts, x: &mut Follower, ws: &[i32]) {
         let r = (|| -> Result<usize, String> {
             let m = mz.as_mut().ok_or("no mission")?;

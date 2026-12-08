@@ -507,6 +507,12 @@ pub struct Free {
     /// (lane aibody14) CSealCtrlAi::Tick's SHOTAT pushes made / refused (CanPushAiState false: the alert at m_724)
     pub shotat_pushes: u32,
     pub shotat_refused: u32,
+    /// (lane n50) the SHOTAT pushes whose OnSignal(0) draws -- Random(0.05, 0.2)'s wait, then PlayAiSound(13)'s
+    /// Chance(0.15) -- are still to be taken: CSealCtrlAi::Tick runs after every AI's PreTick (their looks, let-gos and
+    /// gate chances), so they are drawn at the AI's Tick half (the viewer's `follow`), not in this pass (corpseC 1508:
+    /// ours took AI 7's PreTick look draw for the wait, 0.061 s against the record's 0.127; the reaction 3 frames early).
+    /// Only when no order anim is asked (the alert at GENERAL or above): that arm still draws here
+    pub shotat_late: Vec<usize>,
     /// (lane aibody15) the order anims asked of the bodies (func_00571010 past its band test)
     pub order_anims: u32,
     /// (lane aibody15) the shot-at state's data, its pops, and what its Ticks asked of the bodies (the viewer's)
@@ -2819,6 +2825,14 @@ impl Free {
                             return Err(e.clone());
                         }
                         let fo = self.follow.followers.get(&i).ok_or("CAiSShotAt::OnSignal(0): the controller's stance words not made")?;
+                        if k.aware.band() >= sim::aware::GENERAL && std::env::var("N50_NO_LATE_SHOTAT").map_or(true, |v| v != "1") {
+                            // (lane n50) `shotat_late`: the push's words now, its two draws at the AI's Tick half
+                            k.sshotat = Some(sim::shotat::ShotAt { active: true, p5c: k.m724, stance: fo.stance, ..Default::default() });
+                            k.stack_timer = 0.0;
+                            self.shotat_late.push(i);
+                            self.shotat_pushes += 1;
+                            return Ok(());
+                        }
                         let mut h = ShotHost { stance: fo.stance, aware: k.aware.band(), timer: 0.0, rand: &mut *rand, order: None };
                         let s = sim::shotat::ShotAt::begin(k.m724, &mut h)?;
                         k.sshotat = Some(s);
