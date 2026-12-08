@@ -1970,9 +1970,14 @@ impl Free {
             if k.refused.is_some() {
                 // (lane n48) a refused AI's PreTick: asleep or dead it widens the window (known); awake, its glance's
                 // turn is not known -- the window lost when it holds the AI
+                let dying = dying(&self.follow, i, alive);
                 if let Some(Ok(s)) = self.slice1.as_mut() {
-                    if k.asleep || k.snoozing || !alive {
+                    if k.asleep || k.snoozing || dying == Some(true) {
                         s.widen(id);
+                    } else if !alive && dying.is_none() && s.has(id) {
+                        self.slice1 = Some(Err(format!("ai_slice1: the turn of {} (dead, its body's m_state not known)", String::from_utf8_lossy(&self.seals[i].name))));
+                    } else if !alive {
+                        // stateDead: PostMortemPreTick, no Widen
                     } else if s.has(id) {
                         let why = k.refused.clone().unwrap_or_default();
                         self.slice1 = Some(Err(format!("ai_slice1: the turn of {} (refused: {why})", String::from_utf8_lossy(&self.seals[i].name))));
@@ -2006,11 +2011,15 @@ impl Free {
                     continue;
                 }
             }
-            // (lane n48) PreTick's dead and asleep arms: Widen(ai_slice1, m_id)
-            if k.asleep || k.snoozing || !alive {
+            // (lane n48) PreTick's dead and asleep arms: Widen(ai_slice1, m_id). (lane n50) The dead arm only while the body
+            // is dying: CZSealBody::PreTick sends a body in stateDead to PostMortemPreTick, never ctrl->PreTick
+            let dy = dying(&self.follow, i, alive);
+            if k.asleep || k.snoozing || dy == Some(true) {
                 if let Some(Ok(s)) = self.slice1.as_mut() {
                     s.widen(id);
                 }
+            } else if !alive && dy.is_none() && self.slice1.as_ref().is_some_and(|s| matches!(s, Ok(s) if s.has(id))) {
+                self.slice1 = Some(Err(format!("ai_slice1: the turn of {} (dead, its body's m_state not known)", String::from_utf8_lossy(&self.seals[i].name))));
             }
             // (lane n50) the dead arm returns there too (after func_005659E0, the viewer's `dead_tick` at the seat): no
             // target look, no SensorPreTick, no movement (cb-shoot-5 1531: SEAL 7's AttackTick let-go pair was extra).
@@ -4208,6 +4217,22 @@ fn slice_glance(
         }
     }
     Ok(())
+}
+
+/// (lane n50) Whether a dead AI's controller PreTick runs (its dead arm: the slices widened, func_005659E0):
+/// CZSealBody::PreTick calls it only while the body is not yet in stateDead (8) -- the death anim running --, and
+/// PostMortemPreTick after. corpseC: Road1 (id 6) widened ai_slice1 from its death (~1560) to its stateDead (1706); the
+/// record's window stops at it from then (ids 3-5, then 8-24 the next frame), ours ran on through every AI in one
+/// frame. Some(true) dying, Some(false) not (alive, or stateDead), None a dead AI whose body is not driven here.
+/// Control N50_DEAD_WIDEN=1: every dead AI dying.
+pub fn dying(follow: &FollowFree, i: usize, alive: bool) -> Option<bool> {
+    if alive {
+        return Some(false);
+    }
+    if std::env::var_os("N50_DEAD_WIDEN").is_some() {
+        return Some(true);
+    }
+    follow.bodies.get(&i).map(|b| b.state != sim::body::STATE_DEAD)
 }
 
 /// (lane n47) CanPushAiState(AI_STATE_AVOID, 0) (`sim::stack::can_push`) over the controller's stack as it stands, for

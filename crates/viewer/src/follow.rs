@@ -570,6 +570,10 @@ impl Scene {
                     if !f.seals[j].alive
                         && matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && !(k.stack.as_ref().is_some_and(|st| st.is(sim::stack::SUSPENDED)) && k.pretick_held(f.ai_enabled)))
                     {
+                        // (lane n50) in stateDead the controller's PreTick (and its dead arm) is not called
+                        if client::mzfree::dying(&f.follow, j, false) == Some(false) {
+                            continue;
+                        }
                         let navy = client::mzfree::loaded_team(&f.seals[j]) & 2 != 0;
                         let body = self.followers.iter_mut().find(|x| x.idx == j && x.refused.is_none()).map(|x| &mut x.play);
                         let had = live.attack_refused.contains_key(&j);
