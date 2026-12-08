@@ -642,6 +642,14 @@ pub struct Player {
     /// (lane n50) PrePostTick reached its HandleBloodDrip this frame (its dT): the caller's `blood_drip_later` runs only then
     /// -- PrePostTick returns early on many frames (m_f40, a dead body: p12's player after its landing death)
     pub blood_due: Option<f32>,
+    /// (lane n50) an AI's aim noise as its kit's pull needs it ([`crate::aifire::AimCount`], set by the caller before the
+    /// tick): CZKit::Fire's PerturbAimVector draws come at the pull, inside the body's Tick -- before what the Tick draws
+    /// after it (corpseC 1549: Road1's two `81fcbe4`, then its own HandleBloodDrip's three). The pull's draws are taken
+    /// off `rand` there and the stream's state before them kept in `fire_marks` (with their count) for the caller's
+    /// rounds. None: the caller draws them after the tick (the player, a record-seeded body).
+    pub ai_aim: Option<crate::aifire::AimCount>,
+    /// (lane n50) each pull's stream state and the aim draws taken after it ([`Self::ai_aim`]), the caller's to use
+    pub fire_marks: Vec<(crate::ai::Lcg, u32)>,
     /// (lane n50) func_0054D620's bodies: the other SEALs' posed trees its two rays walk (the word's bit 16, the record's
     /// `[di] B 50002 64`), as the frame's PreTickAll finds them -- every PreTick runs before any Tick, so the last frame's
     /// poses and places. Set by the caller each frame (`Err`: a body near not posed here, refused when the probe is
@@ -1260,6 +1268,8 @@ impl Player {
             blood: None,
             blood_later: false,
             blood_due: None,
+            ai_aim: None,
+            fire_marks: vec![],
             pre_chars: None,
             water: vec![],
             node_quat: None,
@@ -1460,6 +1470,8 @@ impl Player {
             blood: None,
             blood_later: false,
             blood_due: None,
+            ai_aim: None,
+            fire_marks: vec![],
             pre_chars: None,
             water: vec![],
             node_quat: None,
@@ -3177,6 +3189,17 @@ impl Player {
             if s.kit.shots != shots0 {
                 let n = s.kit.shot.unwrap_or(0);
                 out.recoils.extend(std::iter::repeat_n(s.kit.burst_count, n.max(0) as usize));
+                // (lane n50) the pull's PerturbAimVector draws, here (`ai_aim`)
+                let rounds = (s.kit.shots - shots0) as u32 * n.max(1) as u32;
+                if self.stream.is_none()
+                    && let Some(a) = self.ai_aim.as_mut()
+                {
+                    let d = a.draws(rounds);
+                    self.fire_marks.push((self.rand, d));
+                    for _ in 0..d {
+                        self.rand.rand();
+                    }
+                }
             }
         }
         out.d = Some(self.snap());

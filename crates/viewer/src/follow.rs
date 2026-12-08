@@ -1357,57 +1357,121 @@ impl Scene {
 
     /// (lane ai21) Each enemy body's kit pulls of this frame (CZKit::Tick's HandleFireWeapon in its tick: `shots`
     /// counted) turned into rounds -- the AI's fire frame (`tlist::Live::ai_rounds`) on the mission's stream -- and
-    /// queued through [`crate::combat::Combat::queue_round`] (cast next frame, as the player's).
+    /// queued through [`crate::combat::Combat::queue_round`] (cast next frame, as the player's): [`Self::follower_rounds`]
+    /// for each, after every body's Tick.
     pub(crate) fn followers_rounds(&mut self, pos0: &[(usize, [f32; 3])]) {
+        let n44 = self.rounds_n44();
         let (Some(live), Some(cb), Some(mz)) = (self.tlive.as_mut(), self.combat.as_mut(), self.mz.as_mut()) else { return };
-        // CAiTarget's constructor's m_44: ceil(data_006510F0 * data_0064FE60[data_0066AFD8][2])
-        let n44 = (|| {
-            let c = mz.free.as_ref()?.ai_consts.as_ref()?;
-            let k = f32::from_le_bytes(self.ovl.zsealetc.at(0x0065_10F0, 4)?.try_into().ok()?);
-            Some((k * c.difficulty_table?[c.difficulty as usize][2]).ceil() as i32)
-        })();
+        for x in self.followers.iter_mut() {
+            let at = pos0.iter().find(|p| p.0 == x.idx).map(|p| p.1);
+            Self::follower_rounds(live, cb, mz, n44, x, at);
+        }
+    }
+
+    /// CAiTarget's constructor's m_44: ceil(data_006510F0 * data_0064FE60[data_0066AFD8][2])
+    fn rounds_n44(&self) -> Option<i32> {
+        let c = self.mz.as_ref()?.free.as_ref()?.ai_consts.as_ref()?;
+        let k = f32::from_le_bytes(self.ovl.zsealetc.at(0x0065_10F0, 4)?.try_into().ok()?);
+        Some((k * c.difficulty_table?[c.difficulty as usize][2]).ceil() as i32)
+    }
+
+    /// One follower's pulls turned into rounds (its kit's shots since the last call): the aim (PerturbAimVector), the
+    /// rounds queued, Fire's fire anim. (lane n50, WIP 37) The aim's draws are the ones the body's Tick took at the pull
+    /// (`sim::play::Player::fire_marks`): CZKit::Fire is inside the shooter's CZSealBody::Tick, before what that Tick draws
+    /// after it -- corpseC 1549: Road1's two `81fcbe4`, then its own HandleBloodDrip's three (the player hit it at 1548).
+    /// Drawn here, the aim took the drip's values and Road1's round landed by the player (land112, 949, 1648) where the
+    /// record's flew on to land116: its bullet_hit_grass made 43 draws over the record's at 1553.
+    fn follower_rounds(live: &mut crate::tlist::Live, cb: &mut crate::combat::Combat, mz: &mut client::mzanim::Mission, n44: Option<i32>, x: &mut Follower, at0: Option<[f32; 3]>) {
         // (lane n50) a Navy SEAL's pulls too (its AttackTick fires as an enemy's: cb-shoot-5's bravo1 at 1576, its round
         // in Road1 at 1577) -- control N50_NAVY_NO_FIRE=1 (delete at merge): the enemies' alone
         let navy_fire = std::env::var_os("N50_NAVY_NO_FIRE").is_none();
-        for x in self.followers.iter_mut().filter(|x| x.refused.is_none() && (x.enemy || navy_fire)) {
-            let Some(a) = live.attack.get_mut(&x.idx) else { continue };
-            let kit = &x.play.player.body.kit;
-            let n = kit.shots.saturating_sub(a.last_shots);
-            a.last_shots = kit.shots;
-            if n == 0 {
-                continue;
-            }
-            let Some(w) = kit.cur() else { continue };
-            let per = kit.shot.unwrap_or(1).max(0) as u32;
-            let r = match n44 {
-                None => Err("CAiTarget's m_44 (data_006510F0, the difficulty row) not read".to_string()),
-                Some(n44) => {
-                    // (lane n50) InitAiBrain's Navy arm: m_6c0 = 0 -- the own target's m_44 (control N50_N44_CTOR=1)
-                    let navy = mz.free.as_ref().and_then(|f| f.seals.get(x.idx)).is_some_and(|s| client::mzfree::loaded_team(s) & 2 != 0);
-                    let n44 = if navy && std::env::var_os("N50_N44_CTOR").is_none() { 0 } else { n44 };
-                    // control N50_FP_POST=1 (delete at merge): the place after the move, as before
-                    let at = if std::env::var_os("N50_FP_POST").is_some() { None } else { pos0.iter().find(|p| p.0 == x.idx).map(|p| p.1) };
+        if !(x.refused.is_none() && (x.enemy || navy_fire)) {
+            return;
+        }
+        let Some(a) = live.attack.get_mut(&x.idx) else { return };
+        let kit = &x.play.player.body.kit;
+        let n = kit.shots.saturating_sub(a.last_shots);
+        a.last_shots = kit.shots;
+        if n == 0 {
+            return;
+        }
+        let Some(w) = kit.cur() else { return };
+        let per = kit.shot.unwrap_or(1).max(0) as u32;
+        let r = match n44 {
+            None => Err("CAiTarget's m_44 (data_006510F0, the difficulty row) not read".to_string()),
+            Some(n44) => {
+                // (lane n50) InitAiBrain's Navy arm: m_6c0 = 0 -- the own target's m_44 (control N50_N44_CTOR=1)
+                let navy = mz.free.as_ref().and_then(|f| f.seals.get(x.idx)).is_some_and(|s| client::mzfree::loaded_team(s) & 2 != 0);
+                let n44 = if navy && std::env::var_os("N50_N44_CTOR").is_none() { 0 } else { n44 };
+                // control N50_FP_POST=1 (delete at merge): the place after the move, as before
+                let at = if std::env::var_os("N50_FP_POST").is_some() { None } else { at0 };
+                // (lane n50) the pulls' aim draws taken at the kit's pull inside the Tick (`Player::fire_marks`):
+                // drawn from the stream as it stood there; none kept, the stream now (control N50_AIM_AFTER=1)
+                let marks = std::mem::take(&mut x.play.player.fire_marks);
+                if marks.is_empty() {
                     live.ai_rounds(x.idx, &mut x.play, n * per, n44, at, &mut || mz.draw())
-                }
-            };
-            match r {
-                Ok(rounds) => {
-                    let id = live.seal_id(x.idx);
-                    let vel = x.play.player.vel_w;
-                    for (from, dir) in rounds {
-                        eprintln!("[ai21] frame {}: {} fires item {} from {:?} dir {:?}", live.frames, x.name, w.id, from, dir);
-                        cb.queue_round(id, x.idx, w.id, w.id_type, from, dir, vel);
+                } else {
+                    let mut it = marks.into_iter().filter(|m| m.1 > 0);
+                    let mut cur = it.next();
+                    let mut over = 0u32;
+                    let r = live.ai_rounds(x.idx, &mut x.play, n * per, n44, at, &mut || match cur.as_mut() {
+                        Some((g, left)) => {
+                            let v = g.rand();
+                            *left -= 1;
+                            if *left == 0 {
+                                cur = it.next();
+                            }
+                            v
+                        }
+                        None => {
+                            over += 1;
+                            0
+                        }
+                    });
+                    let short = cur.map_or(0, |c| c.1) + it.map(|m| m.1).sum::<u32>();
+                    if over > 0 || short > 0 {
+                        Err(format!("the pulls' aim draws: {over} more than the Tick took, {short} taken and not drawn (sim::aifire::AimCount)"))
+                    } else {
+                        r
                     }
-                    // (lane n48) Fire's fire anim after the projectile
-                    cb.ai_fire_anim(x.idx, w.id, &x.play.player, n as u32, mz);
                 }
-                Err(e) => eprintln!("[ai21] {}: its pull not turned into a round: {e}", x.name),
             }
+        };
+        match r {
+            Ok(rounds) => {
+                let id = live.seal_id(x.idx);
+                let vel = x.play.player.vel_w;
+                for (from, dir) in rounds {
+                    eprintln!("[ai21] frame {}: {} fires item {} from {:?} dir {:?}", live.frames, x.name, w.id, from, dir);
+                    cb.queue_round(id, x.idx, w.id, w.id_type, from, dir, vel);
+                }
+                // (lane n48) Fire's fire anim after the projectile
+                cb.ai_fire_anim(x.idx, w.id, &x.play.player, n as u32, mz);
+            }
+            Err(e) => eprintln!("[ai21] {}: its pull not turned into a round: {e}", x.name),
         }
     }
 
     /// After the AI's frame: each follower's body ticked on its controller's throttles and stance, then posed.
     pub(crate) fn followers_tick(&mut self) {
+        // (lane n50) each AI's aim draw count for a pull in its Tick (`Player::ai_aim`); control N50_AIM_AFTER=1: none, the
+        // rounds draw after every body as before (delete at merge)
+        let aim_after = std::env::var("N50_AIM_AFTER").is_ok_and(|v| v == "1");
+        let n44 = self.rounds_n44();
+        let navy_fire = std::env::var_os("N50_NAVY_NO_FIRE").is_none();
+        for x in self.followers.iter_mut() {
+            x.play.player.fire_marks.clear();
+            x.play.player.ai_aim = None;
+            if aim_after || !(x.enemy || navy_fire) {
+                continue;
+            }
+            let (Some(live), Some(n44)) = (self.tlive.as_ref(), n44) else { continue };
+            let navy = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.get(x.idx)).is_some_and(|s| client::mzfree::loaded_team(s) & 2 != 0);
+            let n44 = if navy && std::env::var_os("N50_N44_CTOR").is_none() { 0 } else { n44 };
+            if live.attack.contains_key(&x.idx) {
+                x.play.player.ai_aim = live.aim_count(x.idx, n44);
+            }
+        }
         let outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| (f.follow.outs.clone(), f.ctls.iter().map(|c| c.as_ref().and_then(|c| c.refused.clone())).collect::<Vec<_>>()));
         let Some((outs, refused)) = outs else { return };
         // (lane aifirst) the controllers' PreTick answers as the frame's PreTickAll saw them (`followers_pre`, before the

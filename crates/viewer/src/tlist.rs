@@ -1979,6 +1979,18 @@ impl Live {
     /// (`m_target.ModifyAimDir(v, m_fire.m_spread)`: the own target's range, m_40 / m_44 and its noise -- held by
     /// aifire_record), turned back by m_quat. Returns each projectile's (from, world direction); `n44` the
     /// constructor's count, `draw` the game's stream.
+    /// (lane n50) What `ai_rounds`' aim draw count reads ([`sim::aifire::AimCount`]), as it stands before the body's
+    /// Tick: the spread, the target's distance, the wide shots left. None: the fire parameters not carried.
+    pub(crate) fn aim_count(&self, census: usize, n44: i32) -> Option<sim::aifire::AimCount> {
+        let spread = self.attack.get(&census)?.fire.spread;
+        let tg = self.own_tg(census);
+        let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
+        let own = self.own.get(&census);
+        let n44 = own.and_then(|o| o.n44).unwrap_or(n44);
+        let n40 = own.and_then(|o| o.n40).unwrap_or(n44);
+        Some(sim::aifire::AimCount::of(dist_sq, n40, spread))
+    }
+
     pub(crate) fn ai_rounds(&mut self, census: usize, play: &mut crate::play::Play, n: u32, n44: i32, at: Option<[f32; 3]>, draw: &mut dyn FnMut() -> i32) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
         let spread = self.attack.get(&census).ok_or("the AI's fire parameters (m_fire) not carried")?.fire.spread;
         let tg = self.own_tg(census);

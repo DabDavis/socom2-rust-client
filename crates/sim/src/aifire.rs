@@ -85,6 +85,42 @@ pub fn modify_aim_dir(t: &mut AimTarget, v: P, accuracy: f32, draw: &mut dyn FnM
     normalize(s)
 }
 
+/// (lane n50) What decides how many draws [`modify_aim_dir`] makes, known before the body's Tick: the wide shots left
+/// (`n40`), the accuracy at 1 (no noise drawn under the wide shots' count) and the range positive. Each projectile draws
+/// two or none, the wide shots counted down as `modify_aim_dir` does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AimCount {
+    pub n40: i32,
+    pub acc_one: bool,
+    pub range_pos: bool,
+}
+
+impl AimCount {
+    /// From the inputs `modify_aim_dir` reads (the target's distance squared, the wide shots left, the spread).
+    pub fn of(dist_sq: f32, n40: i32, accuracy: f32) -> AimCount {
+        let acc = accuracy.clamp(0.0, 1.0);
+        let acc = if accuracy.is_nan() { accuracy } else { acc };
+        AimCount { n40, acc_one: acc == 1.0, range_pos: dist_sq.sqrt() > 0.0 }
+    }
+    /// The draws `rounds` projectiles make (each [`modify_aim_dir`]'s two Rfloats or none), `n40` counted down.
+    pub fn draws(&mut self, rounds: u32) -> u32 {
+        let mut d = 0;
+        for _ in 0..rounds {
+            if self.n40 <= 0 {
+                if !self.acc_one && self.range_pos {
+                    d += 2;
+                }
+            } else {
+                self.n40 -= 1;
+                if self.range_pos {
+                    d += 2;
+                }
+            }
+        }
+        d
+    }
+}
+
 /// Where CZKit's fire frame takes an AI's direction from (seal_kit.cpp's fire, no turret).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DirSrc {
