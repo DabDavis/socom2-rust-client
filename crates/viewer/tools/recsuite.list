@@ -24,3 +24,6 @@ p12-lift-hf  ~/.cache/socom-recsuite/rec/p12-lift-hf
 # (lane n50) p11-dive-hf replaces p11-dive-1 (equal on master and n50 WIP 23, row for row): sim_dive recorded again 2026-12-07 on socom-port 1d9a8f2 (listener and hook fixed, traced:
 # SIM=2 PLAT_RAND_TRACE=1 PLAT_AI_TRACE=1 PLAT_DI_TRACE=1 PLAT_CB_TRACE=1; its binary beside it as socom.bin)
 p11-dive-hf  ~/.cache/socom-recsuite/rec/p11-dive-hf
+# (lane n50) sn5-meet6B: sn5-meet6A's pad (sim_ai_meet6) recorded again 2026-12-08 on the current port (listener fixed,
+# traced as cb-shoot-5). It parts from sn5-meet6A at 1446 by one draw a frame (the voices the old port never played).
+sn5-meet6B   ~/.cache/socom-recsuite/rec/sn5-meet6B

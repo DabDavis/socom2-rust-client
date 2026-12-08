@@ -4616,18 +4616,27 @@ impl Free {
         }
         let Some(c) = self.ai_consts else { return Ok(()) };
         let Some(Some(k)) = self.ctls.get_mut(i) else { return Ok(()) };
-        let Some(st) = k.sshotat.take() else { return Ok(()) };
+        // (lane n50) the pops run whatever is on top: a TARGET over the script (sn5-meet6B's Road1 at 1584, its PLAN
+        // sub-state's OnSignal(1) drawing nothing) pops too, and the uncovered script's SetStanceDelayed(stance, -1)
+        // draws (the record's 83fad85 before the death pick). Was: nothing at all without a SHOTAT on top -- the pick
+        // took that draw. Control N50_POPS_SHOTAT_ONLY=1
+        let shotat = k.sshotat.take();
+        if shotat.is_none() && std::env::var_os("N50_POPS_SHOTAT_ONLY").is_some() {
+            return Ok(());
+        }
         k.splan = None;
         let fo = self.follow.followers.get_mut(&i).ok_or("ClearAiState: the controller's stance words not made")?;
-        // CAiSShotAt::OnSignal(1): Random(0.25, 0.25) -- Rfloat(min, range) -- then SetStanceDelayed(m_stance, d)
-        let d = 0.25 + 0.25 * (4.656_613e-10f32 * rand() as f32);
-        // ... ClearLook(6) and m_718 (m_underfire's value) = 0
-        if std::env::var_os("N50_KEEP_718").is_none() {
-            k.underfire.value = 0.0;
-        }
-        if st.stance != fo.asked {
-            fo.asked = st.stance;
-            fo.m280 = d;
+        if let Some(st) = shotat {
+            // CAiSShotAt::OnSignal(1): Random(0.25, 0.25) -- Rfloat(min, range) -- then SetStanceDelayed(m_stance, d)
+            let d = 0.25 + 0.25 * (4.656_613e-10f32 * rand() as f32);
+            // ... ClearLook(6) and m_718 (m_underfire's value) = 0
+            if std::env::var_os("N50_KEEP_718").is_none() {
+                k.underfire.value = 0.0;
+            }
+            if st.stance != fo.asked {
+                fo.asked = st.stance;
+                fo.m280 = d;
+            }
         }
         let top = on_top_of(&self.follow, i);
         let k = self.ctls[i].as_mut().unwrap();
