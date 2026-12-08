@@ -2049,6 +2049,7 @@ impl Scene {
         }
         // (lane combat4) SetCurAccuracy's inputs: the world camera's scrZ, the game camera's matrix and zoom aspect (its
         // [1] the same where zVid's aspect is 1), GetZ's two depths, the HUD's spread as last ticked
+        let mut fire_later: Option<Option<sim::accuracy::AccIn>> = None;
         let acc = (|| {
             let (c, _, _) = p.cam.as_ref()?;
             if c.zoom.vid_aspect != 1.0 {
@@ -2085,7 +2086,15 @@ impl Scene {
             // (lane n50) the player's satchel at its first frame (follow's `src` fills the map only where it poses bodies)
             self.collide.satchel.entry(p.child).or_insert_with(|| collide::satchel_worn(&p.player.body.kit));
             cb.satchels = self.collide.satchel.iter().filter(|x| *x.1).map(|x| *x.0).collect();
-            cb.frame(p, w, &self.engine.assets, mz, acc);
+            // (lane n50) the player's fire is its PrePostTick's (m_kit.Tick), after every body's Tick: here only the rounds'
+            // registration; the shots at the player's turn in the PrePostTick pass below. Control N64_FIRE_EARLY=1 (delete
+            // at merge): fired here, as before
+            if std::env::var_os("N64_FIRE_EARLY").is_some() {
+                cb.frame(p, w, &self.engine.assets, mz, acc);
+            } else {
+                cb.cast_only(p, w, &self.engine.assets);
+                fire_later = Some(acc);
+            }
             // (lane ai16) the AIs' fire, gated on their sighting of the player (none computed yet: refused)
             // (lane aibody3) wired to the AIs' computed sightings of the player (`tlist::Live::seen`: its CTarget's 0x200)
             let me = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().position(|s| s.player));
@@ -2319,6 +2328,10 @@ impl Scene {
             order.sort_unstable();
             for j in order {
                 if Some(j) == me {
+                    // (lane n50) m_kit.Tick before HandleBloodDrip
+                    if let (Some(acc), Some(cb), Some(mz)) = (fire_later.take(), self.combat.as_mut(), self.mz.as_mut()) {
+                        cb.fire(p, mz, acc);
+                    }
                     if p.player.blood_due.is_some() {
                         let h = self.combat.as_ref().and_then(|c| c.player_health());
                         rand_in(p, &self.mz);
@@ -2373,6 +2386,10 @@ impl Scene {
         // (lane n26) a LAN round's remote SEAL ticked after the frame's SEALs (made after the local one), before the camera
         // casts its reticle (CAppCamera's CheckDIShoot meets its body)
         self.lan_frame(p, local_pos);
+        // (lane n50) no PrePostTick pass this frame (the walk paused, no free walk): the shots here
+        if let (Some(acc), Some(cb), Some(mz)) = (fire_later.take(), self.combat.as_mut(), self.mz.as_mut()) {
+            cb.fire(p, mz, acc);
+        }
         self.combat_land(p, dt);
         // (lane n33) the Hits this frame's rounds reported on the remote SEAL: to the live harness (sent in the update
         // after the frame's last tick), else dropped
@@ -6817,3 +6834,4 @@ fn pickup_box(assets: &gamez::world::Assets, weapons: Option<&[(Vec<u8>, u8, Vec
     let (l, m) = assets.find_model(&name)?;
     Some(assets.libs[l].models[m].node.bbox())
 }
+

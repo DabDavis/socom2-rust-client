@@ -924,7 +924,17 @@ impl Play {
                     let acc = sim::accuracy::Accuracy::default();
                     sim::shoot::perturb_aim(pt, acc, &mut || draw().ok_or("PerturbAim's draws: the mission's stream not here")).map(Some)
                 };
-                col.set_chars(self.cast_chars.clone());
+                // (lane n50) the SEALs' bodies as the world holds them, met as characters (a SEAL's world child is no
+                // longer walked as a raw atom where `enter_world` linked it: `sim::collide`'s walk) -- every one but the
+                // player's own, which IntersectsPast and func_005B6240 switch off for their rays (SetActive(false)).
+                // cb-shoot-3 1588: the record's ray meets SEAL 6's corpse (rthigh, rcalf, rfoot, rtoe) before land112;
+                // ours, with the body only at its spawn cells, met the ground and the 1589 round flew past the corpse
+                let mut keys: Vec<usize> = world.clones.keys().copied().filter(|&k| k != self.child).collect();
+                keys.sort_unstable();
+                let mut chars: Vec<gamez::node::Node> = keys.iter().filter_map(|&k| world.tree.children.get(k).cloned()).collect();
+                chars.extend(self.cast_chars.iter().cloned());
+                col.set_chars(chars);
+                col.own = Some(self.child);
                 let o = self.player.check_di_shoot_with(&st, &mut col, &mut self.vu0, &lim, &sc, &mut answer)?;
                 self.cast_seen = Some((sc.from, sc.mat, sc.mid_plane, o.calls.iter().map(|c| c.pt).collect()));
                 Ok(o)

@@ -433,6 +433,19 @@ impl Combat {
         // in their tick and the impacts' after it heard on the next frame; lane pplayer13: no longer cleared here, which
         // dropped the AI's Fire noises queued after the last hearing)
         self.cast(p, world, assets);
+        self.fire(p, mz, acc);
+    }
+
+    /// (lane n50) The rounds' registration alone (`cast`: the PreTick's, against the bodies as they stand): the
+    /// player's shots wait for its PrePostTick (`fire`).
+    pub fn cast_only(&mut self, p: &mut crate::play::Play, world: &gamez::world::World, assets: &gamez::world::Assets) {
+        self.cast(p, world, assets);
+    }
+
+    /// (lane n50) The player's shots this frame: CZSealBody::PrePostTick's m_kit.Tick (HandleFireWeapon: the
+    /// projectiles, PerturbAimVector's draws, the shake, the fire anim) -- after every body's Tick (TickAll: each AI's
+    /// ScanTick draw comes first; cb-shoot-3 1588, SEAL 9's ScanTick Rfloat before the player's two PerturbAim draws).
+    pub fn fire(&mut self, p: &mut crate::play::Play, mz: &mut client::mzanim::Mission, acc: Option<sim::accuracy::AccIn>) {
         let kit = &p.player.body.kit;
         let n = kit.shots.saturating_sub(self.last_shots);
         self.last_shots = kit.shots;

@@ -525,6 +525,13 @@ impl<'w> Collide<'w> {
             let list: Vec<usize> = self.atoms(c).collect();
             for a in list {
                 let n = &self.world.tree.children[a];
+                // (lane n50) a SEAL's world child (`World::clones`) is met only as a character (`chars`, the caller's bodies
+                // with their materials): the grid's atom for it is where `enter_world` linked it, never moved here (the
+                // game's SetMatrix relinks it every tick), and walked raw it has no PERSON material -- corpseC 1965, a
+                // relinked body raised SEAL 4's altitude 9.6 units. Control N64_SEAL_ATOMS=1 (delete at merge)
+                if a != c && self.world.clones.contains_key(&a) && !seal_atoms() {
+                    continue;
+                }
                 if n.flags() & F_ACTIVE != 0 && seen.insert(a) {
                     out.push((c, a));
                 }
@@ -1176,4 +1183,10 @@ pub fn parse_di(line: &str, old: bool) -> Option<DiLine> {
         hits,
         cam,
     })
+}
+
+/// (lane n50) The control: SEALs' world children walked as world atoms too, as before.
+fn seal_atoms() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("N64_SEAL_ATOMS").is_some())
 }
