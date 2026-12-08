@@ -2662,6 +2662,8 @@ impl Free {
                 // (lane aibody15) the shot-at state's frame (CAiStateStack::Tick: its own stack -- the hide plan step 2 pushed
                 // -- first, its Tick or Virtual14, the pop with signal 1) on the controller's words, the mode's frame after
                 Some(SHOTAT) => {
+                    let stack_before = k.stack.as_ref().map(|s| s.kinds.clone());
+                    let mut popped = false;
                     let r = (|| -> Result<(), String> {
                         let mut st = k.sshotat.ok_or("the shot-at state's words (pushed before this side kept them)")?;
                         let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, self.seals.get(i).map(loaded_team).ok_or("the plan's frame: the SEAL's team (SetAiBit2)")?, i, k, &c, dt)? } else { sim::starget::Sub::None };
@@ -2724,6 +2726,7 @@ impl Free {
                                 p.leave(&sim::aipath::World { maps, occupied: &occupied })?;
                             }
                             k.sshotat = None;
+                            popped = true;
                             self.shotat_done += 1;
                             let top = on_top_of(&self.follow, i);
                             if let Some((stance, bit2)) = k.pop_target(&c, top)? {
@@ -2756,6 +2759,26 @@ impl Free {
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, target(i).map(|v| v.valid), dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
+                        }
+                    } else if k.refused.is_none()
+                        && popped
+                        && k.stack.as_ref().map(|s| s.top()) == Some(sim::stack::FOLLOW)
+                        && std::env::var_os("N50_NO_SHOTAT_FOLLOW").is_none()
+                    {
+                        // (lane n50) the shot-at state popped back to a follow (corpseC 1603: able2's `P - 19 .. n 1 s 9`, then
+                        // `t mode 6` and `g` with the follow's throttles, its body moving on): PreTick's dispatch is the
+                        // follow's mode 6 in the same frame -- as the target's pop (cb-shoot-5 1584). Without it the follower
+                        // had no out that frame and its body held still. Control N50_NO_SHOTAT_FOLLOW=1
+                        let r = (|| -> Result<(), String> {
+                            if am.is_some() || !self.follow.bodies.contains_key(&i) {
+                                return Err("over a follow behind an AI master, or no body: not carried".into());
+                            }
+                            let before = stack_before.as_ref().ok_or("the state stack")?;
+                            let cg = Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) });
+                            follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg, None, Some((SHOTAT, before)))
+                        })();
+                        if let Err(e) = r {
+                            k.refused.get_or_insert(format!("CAiSShotAt's pop to the follow: {e}"));
                         }
                     }
                 }
