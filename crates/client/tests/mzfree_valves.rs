@@ -40,7 +40,7 @@ fn mzfree_valves() {
     let seals: Vec<client::mzfree::FreeSeal> = out
         .iter()
         .filter_map(|o| if let sim::mstart::Outcome::Placed(p) = o { Some(p) } else { None })
-        .map(|p| client::mzfree::FreeSeal { name: p.name.clone(), team: p.teams, player: p.player, pos: p.pos, child: None, ai_params: None, alive: true, nosnooze: None })
+        .map(|p| client::mzfree::FreeSeal { name: p.name.clone(), team: p.teams, player: p.player, pos: p.pos, child: None, ai_params: None, alive: true, nosnooze: None, nofade: None })
         .collect();
     let nc = std::env::var("MZ_NC").unwrap_or_default();
     let mut seals = seals;

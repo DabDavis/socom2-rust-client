@@ -90,6 +90,9 @@ pub struct FreeSeal {
     pub alive: bool,
     /// lane aibody7: m_nosnooze (its vehicles.rdr entry's `nosnooze`; `None`: not read)
     pub nosnooze: Option<bool>,
+    /// (lane n50) m_nofade (CSealCtrlAi 0x264 bit 5, `m_aibit5`): its vehicles.rdr entry's `nofade`, which the mission's
+    /// SEAL set-up copies before InitAiBrain (which sets it for a Navy SEAL); `None`: not read
+    pub nofade: Option<bool>,
 }
 
 /// Lane aibody7: what the snoozer's pass reads that the walk does not hold -- the player's (CSealCtrl's) view cone as

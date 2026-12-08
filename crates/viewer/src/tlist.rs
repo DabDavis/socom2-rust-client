@@ -315,6 +315,9 @@ pub(crate) struct SealIn {
     /// controller's) and keeps its flags -- CZSealBody::Destroy's dead remote stays in the lists, updating and included
     /// (ctc4/1's `[sn] E 4294967295 2 1 1 0 0` and `L 102 n 1 4294967295` to the record's end)
     pub remote: bool,
+    /// (lane n50) m_aibit5 -- the entry's `nofade`, or a Navy SEAL (InitAiBrain); `None`: not read. CSealCtrlAi::
+    /// PostMortemPreTick does nothing while it is set: the corpse stays in the lists, unfaded
+    pub nofade: Option<bool>,
 }
 
 impl Live {
@@ -424,7 +427,18 @@ impl Live {
             // there (and the arm's conditions -- nofade's m_aibit5, the group, a respawn count, aiEnabled -- are not
             // read: each only delays or stops the drop, and nothing before it differs)
             let corpse = !s.alive && !s.remote && !s.player;
-            if corpse {
+            // (lane n50) PostMortemPreTick's arm is `!m_aibit5 && aiEnabled && !InGroup()`: a nofade SEAL's corpse (M51's
+            // Road1-6: vehicles.rdr `nofade 1`) never drops -- corpseC's record keeps Road1 included (`[sn] E 6 2 0 1 0`)
+            // and m_list unchanged to its end. Control N50_FADE_ALL=1
+            let nofade = match s.nofade {
+                Some(b) => b && std::env::var_os("N50_FADE_ALL").is_none(),
+                None if corpse => {
+                    self.refused = Some(format!("SEAL {j} died (its m_aibit5 -- the entry's nofade -- not read)"));
+                    return;
+                }
+                None => false,
+            };
+            if corpse && !nofade {
                 let Some(rt) = self.recycle_time else {
                     self.refused = Some(format!("SEAL {j} died (the mission's recycle_time not read)"));
                     return;

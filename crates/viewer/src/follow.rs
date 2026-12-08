@@ -316,6 +316,8 @@ impl Scene {
                     upd: f.ctls.get(j).and_then(|k| k.as_ref()).is_none_or(|k| k.update_targetlist),
                     inc: f.ctls.get(j).and_then(|k| k.as_ref()).is_none_or(|k| k.include_in_targetlist),
                     remote: false,
+                    // m_aibit5: the entry's nofade, set for every Navy SEAL by InitAiBrain
+                    nofade: s.nofade.map(|b| b || (!s.player && s.team & 2 != 0)),
                 })
                 .collect();
             // (lane n24) a LAN round: the personas' teams, the remote SEAL after the census (its body for the sensing only)
@@ -329,7 +331,7 @@ impl Scene {
                 }
                 if let Some((pos, st, quat, vel)) = l.now {
                     let (team, alive) = l.team_alive();
-                    ins.push(crate::tlist::SealIn { pos, team, alive, player: false, asleep: false, upd: true, inc: true, remote: true });
+                    ins.push(crate::tlist::SealIn { pos, team, alive, player: false, asleep: false, upd: true, inc: true, remote: true, nofade: Some(false) });
                     // its parts: its own body's (`lanremote`); the player's pose only before it is made (a STAND-IN, said)
                     let src = crate::collide::BodySrc {
                         child: usize::MAX,

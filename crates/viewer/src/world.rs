@@ -71,7 +71,7 @@ impl Scene {
         // lane aistate: each SEAL's m_aiParams (its vehicles.rdr entry's ai_params over its type's)
         // (lane n48) each entry's character type's sound names (m_arrSoundNames), for the voice queue
         let mut snd_names: std::collections::HashMap<Vec<u8>, Vec<Option<Vec<u8>>>> = Default::default();
-        let rates: std::collections::HashMap<Vec<u8>, (gamez::chars::AiParams, bool)> = {
+        let rates: std::collections::HashMap<Vec<u8>, (gamez::chars::AiParams, bool, bool)> = {
             let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
             let v = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).and_then(|z| {
                 z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
@@ -92,7 +92,7 @@ impl Scene {
             match (v, c) {
                 (Some(v), Some(c)) => sim::mstart::read_vehicles(&v)
                     .iter()
-                    .filter_map(|e| Some((e.name.clone(), (sim::aware::params(e, &c)?, e.nosnooze))))
+                    .filter_map(|e| Some((e.name.clone(), (sim::aware::params(e, &c)?, e.nosnooze, e.nofade))))
                     .collect(),
                 _ => Default::default(),
             }
@@ -108,7 +108,8 @@ impl Scene {
                 let (team, player) = teams.get(i).copied().unwrap_or((0, false));
                 let ai_params = rates.get(s.name.as_bytes()).map(|x| x.0);
                 let nosnooze = rates.get(s.name.as_bytes()).map(|x| x.1);
-                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params, alive: true, nosnooze }
+                let nofade = rates.get(s.name.as_bytes()).map(|x| x.2);
+                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params, alive: true, nosnooze, nofade }
             })
             .collect();
         let n = free.len();
