@@ -1068,7 +1068,11 @@ impl Ctl {
             }
             // (lane aibody12) the target or the pursuit covered by the reload: func_005F6350(2)'s saves (the stance and
             // bit 2 the caller's), the own part; CAiSTarget::OnSignal(2) and CAiSPursue::OnSignal(2) do nothing
-            Some(stack::TARGET) | Some(stack::PURSUE) if state == stack::RELOAD => {
+            // (lane n50) -- whatever is pushed (both OnSignal(2)s are empty): corpseC 1508's SHOTAT over Road1's PURSUE
+            // (the record's `P + 19 .. s 19 12 1`) refused here. Control `N50_NO_SHOTAT_OVER_TP=1`: the reload's alone
+            Some(stack::TARGET) | Some(stack::PURSUE)
+                if state == stack::RELOAD || std::env::var("N50_NO_SHOTAT_OVER_TP").map_or(true, |v| v != "1") =>
+            {
                 self.tp_covered = Some(Covered { stance: None, bit2: None, mode: self.mode, speed: self.speed });
                 self.effects.push(Effect::StackSignal(2));
                 self.own_signal_goal(2);
