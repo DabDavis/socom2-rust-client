@@ -1941,6 +1941,7 @@ impl Free {
                 None => Err("ai_slice1: the entities before the SEALs (the load's turrets and vehicles) not given".into()),
             });
         }
+        let mut aware_ticks: Vec<(usize, bool, bool)> = vec![];
         'ais: for i in 0..self.ctls.len() {
             let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             // lane aigoto2: the AI master this controller follows, as its follow reads it
@@ -2907,15 +2908,36 @@ impl Free {
                     k.refused.get_or_insert(format!("PushAiState(SHOTAT): {e}"));
                 }
             }
-            // Tick's alertness part (awake, so bit 15's guard is off; (lane n50) a dead AI's too: SetAiAware's own arm)
-            if k.refused.is_none()
-                && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive }, navy, dt)
-            {
-                k.refused.get_or_insert(e);
+            // Tick's alertness part (awake, so bit 15's guard is off; (lane n50) a dead AI's too: SetAiAware's own arm).
+            // (lane n50) Run after EVERY AI's PreTick (`aware_ticks` below): CZSealBody::Tick calls ctrl->Tick in the
+            // entity Tick pass, so a later AI's SensorPreTick reads this one's m_aware before its DecayTick -- corpseC
+            // 1668: SEAL 5's AcquireAiAware from SEAL 3 takes 0.95 x 0.94905 (SEAL 3's value before its decay), not the
+            // decayed 0.946. Control N50_AWARE_EARLY=1
+            if std::env::var_os("N50_AWARE_EARLY").is_some() {
+                if k.refused.is_none()
+                    && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive }, navy, dt)
+                {
+                    k.refused.get_or_insert(e);
+                }
+            } else {
+                aware_ticks.push((i, alive, navy));
             }
             // lane aibody6: a band's weapon kind taken there (func_0057D710 inside Tick); (lane ai4) its GetScript draws
             // are the body's Tick's, after its ScanTick (CZSealBody::Tick calls ctrl->Tick at its head): left to the host
             k.defer_takes();
+        }
+        // (lane n50) each AI's CSealCtrlAi::Tick alertness part, in the entity Tick pass's order, after every PreTick
+        for (i, alive, navy) in aware_ticks {
+            if let Some(Some(k)) = self.ctls.get_mut(i)
+                && k.refused.is_none()
+                && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive }, navy, dt)
+            {
+                k.refused.get_or_insert(e);
+            }
+            // the band's weapon take it asked, left to the body's Tick as in the loop
+            if let Some(Some(k)) = self.ctls.get_mut(i) {
+                k.defer_takes();
+            }
         }
         // (lane n48) ai_posttick (task 10.7, after the entities' ticks): Next(m_list.size(), 1)
         if let Some(Ok(s)) = self.slice1.as_mut() {
