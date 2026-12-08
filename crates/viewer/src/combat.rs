@@ -135,6 +135,10 @@ impl Combat {
 pub struct Combat {
     /// Per free-walk SEAL (its index there): its health, `None` for the player or a SEAL with no body.
     victims: Vec<Option<(Victim, usize)>>,
+    /// (lane n50) the world children whose SEAL wears the MP satchel (CZKit::PostSetupItems' EnableMPBombGear(true): the
+    /// `Satchel` aux node active, its own DI polygons -- material 30, penetration 0.85 -- in every ray's way), the caller's
+    /// (`follow::CollideState::satchel`, taken at each SEAL's first frame)
+    pub satchels: std::collections::HashSet<usize>,
     /// (lane ai20) the victims a round has hit (by free-walk index): an AI's OnWeaponHit multiplies its m_dicipline
     pub hit: std::collections::BTreeSet<usize>,
     /// (lane n50) each AI's own target (CAiTarget's entity id, 0 none) as the frame's AIs left it -- the caller's, set
@@ -307,6 +311,7 @@ impl Combat {
         Combat {
             weak_done: false,
             victims,
+            satchels: Default::default(),
             hit: Default::default(),
             own_targets: Default::default(),
             owh_frame: Default::default(),
@@ -784,8 +789,49 @@ impl Combat {
             .unzip();
         // (lane n40) each body's bones the PERSON material (AddDIPolys): the world's trees are the render's, without it
         let person = p.setup.mats.resolve(&self.person_name);
-        for n in nodes.iter_mut() {
+        // (lane n50) AddDIPolys' PERSON is the bones' -- the satchel keeps its own polygons' material (the record's mat 30)
+        fn person_but_satchel(n: &mut gamez::node::Node, person: usize, keep: bool) {
+            if keep && n.name == b"Satchel" {
+                return;
+            }
+            let kids = std::mem::take(&mut n.children);
             sim::aipose::set_person(n, person);
+            n.children = kids;
+            for c in n.children.iter_mut() {
+                person_but_satchel(c, person, keep);
+            }
+        }
+        let keep = std::env::var("N50_NO_SATCHEL_HIT").map_or(true, |v| v != "1");
+        for n in nodes.iter_mut() {
+            person_but_satchel(n, person, keep);
+        }
+        // (lane n50) a worn satchel shown on the body the round meets (corpseC 1511: Road1's round 19 passes through the
+        // player's, `[cb] I .. mat 30 .. seal 2 part -1 di`, before the ground -- its hit anim's sources the 1514 particle
+        // draws). The world's tree keeps it hidden from the making (gamez::chars' EnableMPBombGear(false)). Control
+        // `N50_NO_SATCHEL_HIT=1`
+        if keep {
+            for (k, n) in nodes.iter_mut().enumerate() {
+                let worn = self.victims[idx[k]].as_ref().is_some_and(|(_, c)| self.satchels.contains(c));
+                if worn {
+                    n.walk_mut(&mut |x| {
+                        if x.name == b"Satchel" {
+                            x.set_flags(x.flags() | gamez::node::F_ACTIVE);
+                        }
+                    });
+                    // every node over a DI marked (bit 12, AddChild's UpdateHasDI: `sim::aipose::char_node`'s mark)
+                    fn mark(n: &mut gamez::node::Node) -> bool {
+                        let mut any = !n.dis.is_empty();
+                        for c in n.children.iter_mut() {
+                            any |= mark(c);
+                        }
+                        if any {
+                            n.set_flags(n.flags() | (1 << 12));
+                        }
+                        any
+                    }
+                    mark(n);
+                }
+            }
         }
         // (lane n33) a LAN round's remote SEAL's body as its tick left it (the reticle cast's): a target too
         self.remote = p.cast_remote;
@@ -895,7 +941,11 @@ impl Combat {
                         None => self.refuse("the impact's noise: the weapon's ImpactRadius absent (the constructor's)"),
                     }
                     echo = imp.echo;
-                    let Some(i) = owners[imp.hit] else {
+                    // (lane n50) HandleImpact climbs a hit to the SEAL's node (and its CZSealBody's OnWeaponHit) only for the
+                    // PERSON material: the worn satchel's `di` (material 30) has no extension -- a mark and the hit anim,
+                    // no OnWeaponHit (corpseC 1511: the record's `[cb] I .. seal 2 part -1 di` with no `[cb] H`)
+                    let owner = if rh.material == person || std::env::var("N50_NO_SATCHEL_HIT").is_ok_and(|v| v == "1") { owners[imp.hit] } else { None };
+                    let Some(i) = owner else {
                         // (lane n37) the node's extension: CZAnimEx::OnWeaponHit (a breakable's damage, its anim's copy run
                         // through its damage sequence and activated) is not modelled
                         if let Some(x) = mz.z.weapon_hit_on(&h.0) {

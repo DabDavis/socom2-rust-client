@@ -2130,6 +2130,9 @@ impl Scene {
             })
         })();
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
+            // (lane n50) the player's satchel at its first frame (follow's `src` fills the map only where it poses bodies)
+            self.collide.satchel.entry(p.child).or_insert_with(|| collide::satchel_worn(&p.player.body.kit));
+            cb.satchels = self.collide.satchel.iter().filter(|x| *x.1).map(|x| *x.0).collect();
             cb.frame(p, w, &self.engine.assets, mz, acc);
             // (lane ai16) the AIs' fire, gated on their sighting of the player (none computed yet: refused)
             // (lane aibody3) wired to the AIs' computed sightings of the player (`tlist::Live::seen`: its CTarget's 0x200)

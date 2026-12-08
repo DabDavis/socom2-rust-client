@@ -233,8 +233,16 @@ pub(crate) fn held_node(kit: &sim::kit::Kit) -> Option<&'static [u8]> {
 /// CZKit::PostSetupItems' EnableMPBombGear (`sim::kit::mp_bomb_gear`'s test on the live kit): an item 152 or 154
 /// with a magazine holding rounds. The caller takes it at the SEAL's first frame (the mission's start) and keeps it
 /// (EnableMPBombGear's other callers -- the bomb planted -- not run here).
+/// (lane n50) The item's id is its weapon's (`kit.weapons[i].id`): `kit.items` holds fire classes, so the test read them
+/// before and no SEAL ever wore the satchel here (corpseC's player carries 152 with a round). Control
+/// `N50_SATCHEL_BY_CLASS=1` (the old test).
 pub(crate) fn satchel_worn(kit: &sim::kit::Kit) -> bool {
-    kit.items.iter().enumerate().any(|(i, &(id, _))| (id == 152 || id == 154) && kit.reloads.get(i).is_some_and(|r| r.iter().any(|&n| n > 0)))
+    if std::env::var("N50_SATCHEL_BY_CLASS").is_ok_and(|v| v == "1") {
+        return kit.items.iter().enumerate().any(|(i, &(id, _))| (id == 152 || id == 154) && kit.reloads.get(i).is_some_and(|r| r.iter().any(|&n| n > 0)));
+    }
+    kit.weapons.iter().enumerate().any(|(i, w)| {
+        w.as_ref().is_some_and(|w| w.id == 152 || w.id == 154) && kit.reloads.get(i).is_some_and(|r| r.iter().any(|&n| n > 0))
+    })
 }
 
 impl BodySrc {
