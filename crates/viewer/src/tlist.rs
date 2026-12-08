@@ -1622,7 +1622,7 @@ impl Live {
     /// over the squad's SEALs in the entity order ([`Live::share_target`]); the pointing (PointsOut: m_aibit16 &&
     /// !m_aibit17) never for an enemy (InitAiBrain clears bit 16); then, unless func_00559000 (a HOLD on top with flag
     /// 0x80), PlayAiSound(snd, 1.0, AIE_UNKNOWN): the chance 1 draws nothing, PlayAt queues the sound (not modelled:
-    /// noted), func_0055FEE0 makes the AIE_VOICE event (CreateAiEvent: data_00650380 s, GetEventRange(0) = 200, not
+    /// noted), and -- not a Navy SEAL (PlayAiSound's AIE_GENERIC-only arm) -- func_0055FEE0 makes the AIE_VOICE event (CreateAiEvent: data_00650380 s, GetEventRange(0) = 200, not
     /// visible, at m_posW, userdata AIE_UNKNOWN 0, no sooner than the kind's rate 0 after the last: `now - last > 0`) --
     /// handed to the next frame's hearing ([`Live::voices`]). (lane aibody16) A Navy squad's Notify goes to Alpha's
     /// DistributeNotify ([`notify_units`]); its pointing is inert ([`Live::player_notify`]). Refused: a top state whose
@@ -1669,6 +1669,12 @@ impl Live {
             }
         } else {
             client::vocal::play_at(census, 62, Some(pos));
+        }
+        // (lane n50) CSealCtrlAi::PlayAiSound: a Navy SEAL's makes its AI event only for AIE_GENERIC (`send = event ==
+        // AIE_GENERIC`), and EnemyCallout passes AIE_UNKNOWN -- no voice event, no m_event_time write (corpseC 1667:
+        // able2's callout 39, the record's in-use list empty; ours' voice taken by SEAL 5 as a POINT at 1669)
+        if side.navy && std::env::var_os("N50_NAVY_VOICE").is_none() {
+            return Ok(());
         }
         let last = self.voice_time.get(&census).copied().unwrap_or(0.0);
         if side.clock - last > 0.0 {
