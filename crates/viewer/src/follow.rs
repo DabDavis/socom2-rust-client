@@ -1068,17 +1068,34 @@ impl Scene {
                         Err(e) => eprintln!("[ai22] {name}: frame {}: PushAiState({what}) refused: {e}", pushes_out.1),
                     }
                 }
-                // (lane aibody12) AttackTick's RELOAD pushes
-                for &j in &reloads_out {
-                    let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
-                    match f.reload_push(j) {
-                        Ok(p) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
-                        Err(e) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) refused: {e}", pushes_out.1),
+                // (lane n50) the RELOAD pushes after the goals AttackTick left: the push is AttackTick's last word on the
+                // goal (func_00565B80's ClearGoal(GOAL_SHOOT) after it finds nothing of that kind), so its SIGNAL_0
+                // ClearGoal stands -- written back after it, the turn's kind-1 look goal survived the push and the reload
+                // crept on it (cb-die-1 1631: Road1 turned and stepped; the record's `t` line `gl 0 0 0`, CreepTick's
+                // StopThrottles). Control N50_RELOAD_GOAL_LATE=1: the goals after the pushes (the old order)
+                let late = std::env::var_os("N50_RELOAD_GOAL_LATE").is_some();
+                if late {
+                    for &j in &reloads_out {
+                        let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                        match f.reload_push(j) {
+                            Ok(p) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
+                            Err(e) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) refused: {e}", pushes_out.1),
+                        }
                     }
                 }
                 for (j, g) in goals_out {
                     if let Some(Some(k)) = f.ctls.get_mut(j) {
                         k.goal = g;
+                    }
+                }
+                // (lane aibody12) AttackTick's RELOAD pushes
+                if !late {
+                    for &j in &reloads_out {
+                        let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                        match f.reload_push(j) {
+                            Ok(p) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
+                            Err(e) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) refused: {e}", pushes_out.1),
+                        }
                     }
                 }
             }
