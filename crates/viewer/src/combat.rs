@@ -1192,15 +1192,23 @@ impl Combat {
                             // stateDead) -- the pick on the stream at the body's stance (func_0057DBB0: the first of stand,
                             // crouch, prone from the blends' top), the push none (m_state already 8). cb-shoot-5 1530: one
                             // 844d421 draw for each part the round meets past SEAL 7's death
-                            if ai && !alive && o.dead_hit_anim {
+                            // (lane n50) the player's corpse too (cb-die-1 1631: one 84461c1 draw for each of the four parts
+                            // past the kill): its stance from its own blends, as the remote's round's arm above. Control
+                            // N50_NO_PLAYER_DEAD_ARM=1
+                            let player_arm = !ai && std::env::var_os("N50_NO_PLAYER_DEAD_ARM").is_none();
+                            if (ai || player_arm) && !alive && o.dead_hit_anim {
                                 let teammate = mz.free.as_ref().is_some_and(|f| {
                                     let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
                                     !f.seals[i].player && pt & f.seals[i].team != 0
                                 });
-                                let st = match bodies(BodyEv::DeadStance(name.clone()), mz) {
-                                    Ok(BodyAns::Stance(s)) => Ok(s),
-                                    Ok(_) => Ok(0),
-                                    Err(e) => Err(e),
+                                let st = if ai {
+                                    match bodies(BodyEv::DeadStance(name.clone()), mz) {
+                                        Ok(BodyAns::Stance(s)) => Ok(s),
+                                        Ok(_) => Ok(0),
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    Ok(p.player.body.stack.blends.iter().rev().map(|b| b.state).find(|s| (0..=2).contains(s)).unwrap_or(0) as usize)
                                 };
                                 let r = match (death_anims, st) {
                                     (Some(da), Ok(st)) => da.pick_death(3, st, teammate, &mut || mz.draw()).map_err(str::to_string),
@@ -1219,9 +1227,20 @@ impl Combat {
                                 mz.kill(i);
                                 // (lane combat5) the fall and the death camera's state machine (held by fall_record and
                                 // deathcam_record on cb-die-1; the view: main.rs's GetDeadCamPoints, lane ai30); OnDeath's local-player arm refused
-                                match o.update.and_then(|u| u.anim) {
-                                    Some(damage::Anim::Death(w)) => self.player_death = Some(w),
-                                    a => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
+                                // (lane n50) SetHealth's OnDeath, then WeaponHitAnim's death push, here at the impact -- before
+                                // the impact's mark and the round's later parts (cb-die-1 1631: the record's two PickVariant
+                                // draws right after the kill, then the mark's RandRange, then a dead-body pick a later part).
+                                // Control N50_LATE_PLAYER_FALL=1: after every landing (main.rs's player_hit_effects, the old place)
+                                let late = std::env::var_os("N50_LATE_PLAYER_FALL").is_some();
+                                match (o.update.and_then(|u| u.anim), death_anims) {
+                                    (Some(damage::Anim::Death(w)), Some(da)) if !late => {
+                                        if p.player.body.alive {
+                                            player_on_death(p, mz, self.net_killer.is_some());
+                                        }
+                                        player_fall(p, mz, da, w);
+                                    }
+                                    (Some(damage::Anim::Death(w)), _) => self.player_death = Some(w),
+                                    (a, _) => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
                                 }
                                 let mut dc = sim::deathcam::DeathCam::reset();
                                 dc.start();
@@ -1723,6 +1742,51 @@ pub fn pickup_anim(p: &sim::pickup::Pickup, mz: &mut client::mzanim::Mission, mo
 /// func_003C5AC0's items nor EQUIP_NONE) -- SetProjectile's m_lastHitWasVolumetric and CZKit::Fire's m_tracercount test.
 fn tracer_kind(item: u8, id_type: u8) -> bool {
     matches!(id_type, 31 | 51 | 91 | 141 | 205) && !matches!(item, 67 | 33 | 105 | 62 | 16 | 255)
+}
+
+/// (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared); `net_kill` the
+/// network's kill counted (HandleKiller). Moved out of main.rs's player_hit_effects by lane n50 (called at the killing
+/// impact, `Combat::land_with`).
+pub(crate) fn player_on_death(p: &mut crate::play::Play, mz: &mut client::mzanim::Mission, net_kill: bool) {
+    p.on_death();
+    // (lane n38) OnDeath's lens effects: SetLensFx(1) and ResetLensColors, at the next walk
+    if let Some(f) = mz.free.as_mut() {
+        f.lensfx.died = true;
+    }
+    // (lane n40) OnDeath's CSnd::OnListenerDeath: the jukebox's FadeOut
+    mz.listener_death();
+    // (lane n36) OnDeath's local arm: m_netlife NETLIFE_DOWN; the network's kill (func_00547AA0 -> HandleKiller) counts
+    // the victim's Death on its own console (StatCounts: the player)
+    p.net_life.life = 2;
+    p.net_life.pending = true;
+    if net_kill {
+        p.net_life.deaths += 1;
+    }
+    eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1), SetLensFx(1) (the kit's lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
+}
+
+/// The player's fall: UpdateHealth's WeaponHitAnim(FindRandomDeathAnim(where), stateDead) -- the pick at the damage
+/// stance and the death anim's push (`Body::die`, its ClearToBase picks) on the mission's stream.
+pub(crate) fn player_fall(p: &mut crate::play::Play, mz: &mut client::mzanim::Mission, da: &sim::damage::DeathAnims, w: usize) {
+    let cx = p.setup.ctx();
+    let b = &mut p.player.body;
+    let r: Result<i32, String> = (|| {
+        let st = b.clone().damage_stance(&cx)?;
+        let anim = da.pick_death(w, st, false, &mut || mz.draw())?;
+        *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
+        b.clone().die(&cx, anim)?;
+        let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+        let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+        *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+        let r = b.die(&cx, anim);
+        *cx.draws.borrow_mut() = None;
+        r?;
+        Ok(anim)
+    })();
+    match r {
+        Ok(a) => eprintln!("[combat] the player falls: death anim {a} (where {w})"),
+        Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
+    }
 }
 
 /// The player's flinch (lane combat4): FindRandomDamageAnim and WeaponHitAnim's push on its own machine, the picks on the

@@ -1187,17 +1187,24 @@ impl Scene {
         let ch = self.chars.as_ref().unwrap();
         setup.set = setup.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
         setup.kit_weapons = crate::kit_weapons(&self.ovl, &wl);
+        // (lane n50) seal_create.cpp's PostCreateSeal: the type's own counts when `m_ammoCount * m_magCount` is not 0
+        // (Road1's item 37: 30 a magazine, not zweapon.rdr's 60), else the weapon's capacity and magazines
+        let type_counts = std::env::var_os("N50_AMMO_WEAPON").is_none();
         let items: Vec<(sim::kit::KitWeapon, i32, i32)> = made
             .items
             .iter()
-            .map(|&id| {
+            .enumerate()
+            .map(|(slot, &id)| {
                 let w = setup.kit_weapons.iter().find(|x| x.id == id).copied().ok_or("an item the kit's list lacks")?;
                 let e = wl.list.iter().find(|x| x.id == id).ok_or("an item zweapon.rdr lacks")?;
                 // (SetupBinocular's SetItem: no SetItemAmmo, no magazine)
                 if enemy && id == sim::aipose::EQUIP_BINOCULARS {
                     return Ok((w, 0, 0));
                 }
-                Ok((w, e.ammo_capacity, e.num_mags))
+                match made.item_counts.get(slot) {
+                    Some(&(ac, mc)) if type_counts && ac * mc != 0 => Ok((w, ac, mc)),
+                    _ => Ok((w, e.ammo_capacity, e.num_mags)),
+                }
             })
             .collect::<Result<_, &str>>()?;
         let kit = sim::kit::Kit::created(&items, setup.kit_buttons.ok_or("the layout's buttons")?)?;

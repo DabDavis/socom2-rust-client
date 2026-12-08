@@ -1019,44 +1019,13 @@ impl Scene {
             }
         }
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
-            // (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared)
+            // (lane n50) the fall is taken at the killing impact (`combat::player_death_at`); here only under the control
+            // N50_LATE_PLAYER_FALL=1 (the old place) or where the impact could not
             if cb.player_dead && p.player.body.alive {
-                p.on_death();
-                // (lane n38) OnDeath's lens effects: SetLensFx(1) and ResetLensColors, at the next walk
-                if let Some(f) = mz.free.as_mut() {
-                    f.lensfx.died = true;
-                }
-                // (lane n40) OnDeath's CSnd::OnListenerDeath: the jukebox's FadeOut
-                mz.listener_death();
-                // (lane n36) OnDeath's local arm: m_netlife NETLIFE_DOWN; the network's kill (func_00547AA0 ->
-                // HandleKiller) counts the victim's Death on its own console (StatCounts: the player)
-                p.net_life.life = 2;
-                p.net_life.pending = true;
-                if cb.net_killer.is_some() {
-                    p.net_life.deaths += 1;
-                }
-                eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1), SetLensFx(1) (the kit's lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
+                combat::player_on_death(p, mz, cb.net_killer.is_some());
             }
             if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
-                let cx = p.setup.ctx();
-                let b = &mut p.player.body;
-                let r: Result<i32, String> = (|| {
-                    let st = b.clone().damage_stance(&cx)?;
-                    let anim = da.pick_death(w, st, false, &mut || mz.draw())?;
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
-                    b.clone().die(&cx, anim)?;
-                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
-                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
-                    let r = b.die(&cx, anim);
-                    *cx.draws.borrow_mut() = None;
-                    r?;
-                    Ok(anim)
-                })();
-                match r {
-                    Ok(a) => eprintln!("[combat] the player falls: death anim {a} (where {w})"),
-                    Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
-                }
+                combat::player_fall(p, mz, da, w);
             }
         }
     }

@@ -673,6 +673,10 @@ pub struct Seal {
     /// The kit's items (`CZKit::m_item`) in slot order: each weapon id `SetItem` took. Empty when
     /// [`Cast::weapons`] is.
     pub items: Vec<u8>,
+    /// (lane n50) Each item's type-given `m_ammoCount` and `m_magCount` (chartype.rdr's `ammo_count`, `mag_count`;
+    /// 0 when not written), by slot as [`Seal::items`]: PostCreateSeal fills the magazines with them when their
+    /// product is not 0, else SetItemAmmo(slot, ammo) takes the weapon's `Ammo_Capacity` x `NumMags`.
+    pub item_counts: Vec<(i32, i32)>,
 }
 
 /// The engine's run-long state the SEALs share: the ids, the gears' models once acquired
@@ -1051,6 +1055,7 @@ impl Cast {
         // its model named by its fire class
         let mut kit = vec![];
         let mut items = vec![];
+        let mut item_counts = vec![];
         if !self.weapons.is_empty() {
             kit.push(self.item_model(assets, b"null", b"null"));
             for w in &t.weapons {
@@ -1061,6 +1066,7 @@ impl Cast {
                 let name = item_node_name(fire_class(id));
                 kit.push(self.item_model(assets, &model, name));
                 items.push(id);
+                item_counts.push((w.2, w.3));
             }
         }
         // Create: a player's camera-effects node
@@ -1082,6 +1088,7 @@ impl Cast {
             bind: None,
             kit,
             items,
+            item_counts,
         };
         // func_0058C600's bind: the type's first anim set standing, the top blend's first anim
         // posing the parts at frame 0 (the nodes keep theirs until a tick's OrientParts)
