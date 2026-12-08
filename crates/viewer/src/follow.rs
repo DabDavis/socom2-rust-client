@@ -2327,8 +2327,18 @@ impl Scene {
         let b = m.draw();
         let Some(f) = m.free.as_mut() else { return };
         f.shotat_late.retain(|&i| i != x.idx);
-        if let Some(s) = f.ctls.get_mut(x.idx).and_then(|k| k.as_mut()).and_then(|k| k.sshotat.as_mut()) {
-            s.time = 0.05 + 0.2 * sim::shotat::unit(a);
+        if let Some(k) = f.ctls.get_mut(x.idx).and_then(|k| k.as_mut()) {
+            // (lane n50) the push's own-stack signals (SIGNAL_2 to the covered state, SIGNAL_0 to SHOTAT) each end in
+            // ClearGoal(GOAL_NONE) HERE, after the AI's ScanTick: corpseC 1551's able2 -- `G 1 1` (ScanTick's
+            // SetGoalDir(1)), then `Q 19`, then two `X 0 .. -> 0 0 0` (CAiState::Signal). Cleared only at mzfree's
+            // push, ScanTick's goal stood into the next frame's throttles (a turn where the record stops: 21 for 17).
+            // Control N50_SHOTAT_GOAL_EARLY=1 (the clear at the push alone)
+            if std::env::var("N50_SHOTAT_GOAL_EARLY").map_or(true, |v| v != "1") {
+                sim::goal::clear_goal(&mut k.goal, 0);
+            }
+            if let Some(s) = k.sshotat.as_mut() {
+                s.time = 0.05 + 0.2 * sim::shotat::unit(a);
+            }
         }
         if 0.0f32 + 1.0f32 * (4.656_613e-10f32 * b as f32) <= 0.15 {
             client::vocal::play_at(x.idx, 13, Some(x.play.player.pos));
