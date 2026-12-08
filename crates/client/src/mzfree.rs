@@ -3500,8 +3500,30 @@ fn goto_frame(
     };
     let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, goal: Some(k.goal), vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
     let _ = aware;
+    // (lane n50) PathFollowTick's turn test reads m_stateStack.m_14 (`ss`): func_005F7470's word -- bit 1 while every
+    // state on the stack can attack (`sim::aifire::may_attack`, the pursuit's m_flags as AttackTick reads them), bit 2 a
+    // held script. It was 0 here (gotoai's making): a scripted AI shooting while it walks a GOTO (goal type 4, its
+    // direction valid) took the leg's turn instead of the goal's -- corpseC's Road2 (SEAL 7) at 1570 turned on the spot
+    // (thg 0 0 -2) where the record strafes along the leg facing the player (thg -1 1 0.27, ss 6). A may-attack the
+    // stack cannot answer (an ACTION's m_84, an EVENT's flags) refuses only where the walk reads it. Control
+    // N50_GOTO_SS0=1: the old 0
+    let ss = if std::env::var_os("N50_GOTO_SS0").is_some() {
+        Ok(0)
+    } else {
+        let pf = k.spursue.map(|p| p.m.flags);
+        let states: Vec<(i32, Option<u32>)> = stack.iter().map(|&s| (s, if s == sim::stack::PURSUE { pf } else { None })).collect();
+        let held = k.script.as_ref().is_some_and(|s| s.f.w.hold) && stack.contains(&sim::stack::SCRIPT);
+        sim::aifire::may_attack(&states).map(|may| (may as u32) << 1 | (held as u32) << 2)
+    };
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
+    fo.leg.ss = match ss {
+        Ok(w) => w,
+        Err(e) if k.mode == 3 && k.goal.kind == 4 && (k.goal.dir_valid || k.goal.pos_valid) => {
+            return Err(format!("PathFollowTick's turn test: m_stateStack.m_14's may-attack bit: {e}"));
+        }
+        Err(_) => 0,
+    };
     let r = match k.mode {
         3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &al, &inp, dt).map(|(o, a)| {
             if a.mode1 {
