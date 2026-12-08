@@ -965,7 +965,11 @@ pub fn frame(
                 // the follower's m_aware as every follower's first p line of the eight meets has it (0.599, its goal 0.4)
                 // decays toward 0.4 and stays in band 2 (0.4 <= v < 0.6) unless SetAiAware's callers move it: the sense,
                 // DoReaction, the shots (lane sense's, not run record-free)
-                f.bit2 = Some(o.bit2 || o.bit2_direct);
+                // (n50 WIP 39) through SetAiBit2's own test, on the mask after the load (InitAiBrain's JoinTeam(26) for a
+                // Navy AI SEAL, `client::mzfree::loaded_team`): the squad's follow never holds m_aibit2
+                let loaded = if team & 2 != 0 { team | 1 << 26 } else { team };
+                let on = o.bit2 || o.bit2_direct;
+                f.bit2 = Some(if std::env::var_os("N50_BIT2_RAW").is_some() { on } else { crate::aitask::ai_bit2(on, loaded) });
                 if let Some(t) = o.speed {
                     f.speed = crate::follow::speed_factor(c.follow, t, false);
                 }

@@ -767,6 +767,8 @@ struct ShotTickHost<'a> {
     full_auto: Option<bool>,
     /// (lane n48) the AI's census place (PlayAt's queue)
     census: usize,
+    /// the SEAL's team mask after the load (SetAiBit2's test)
+    team: u32,
 }
 
 impl ShotTickHost<'_> {
@@ -961,7 +963,7 @@ impl sim::shotat::Host for ShotTickHost<'_> {
         Ok(())
     }
     fn set_ai_bit2(&mut self, on: bool) -> Result<(), String> {
-        self.fo.bit2 = Some(on);
+        self.fo.bit2 = Some(if std::env::var_os("N50_BIT2_RAW").is_some() { on } else { sim::aitask::ai_bit2(on, self.team) });
         Ok(())
     }
     fn clear_718(&mut self) {}
@@ -1045,6 +1047,8 @@ struct PlanHost<'a> {
     c: &'a sim::aitask::Consts,
     /// func_0054F6E0 (the SEAL on top of something) for SetAiMode, the body's
     top: bool,
+    /// the SEAL's team mask (SetAiBit2's test)
+    team: u32,
 }
 
 impl sim::splan::Host for PlanHost<'_> {
@@ -1061,7 +1065,7 @@ impl sim::splan::Host for PlanHost<'_> {
             return Err("func_00570F90: the speed's constants not read".into());
         }
         self.fo.speed = self.k.speed;
-        self.fo.bit2 = Some(bit2);
+        self.fo.bit2 = Some(if std::env::var_os("N50_BIT2_RAW").is_some() { bit2 } else { sim::aitask::ai_bit2(bit2, self.team) });
         if bit3 {
             return Err("the plan's hold: m_aibit3 set (the mover keeps it false)".into());
         }
@@ -1089,6 +1093,8 @@ struct PursueHost<'a> {
     lk: Option<&'a sim::goal::LookConsts>,
     counts: &'a mut LookCounts,
     last_pos_update: bool,
+    /// the SEAL's team mask after the load (SetAiBit2's test)
+    team: u32,
 }
 
 impl PursueHost<'_> {
@@ -1173,6 +1179,7 @@ impl sim::pursue::Host for PursueHost<'_> {
         Ok(())
     }
     fn set_bit2(&mut self, b: bool) -> Result<(), String> {
+        let b = if std::env::var_os("N50_BIT2_RAW").is_some() { b } else { sim::aitask::ai_bit2(b, self.team) };
         self.fo()?.bit2 = Some(b);
         Ok(())
     }
@@ -1357,9 +1364,10 @@ impl sim::rush::Host for RushHost<'_> {
         Ok(true)
     }
     fn bits(&mut self) -> Result<(), String> {
+        let team = self.seals.get(self.i).map(loaded_team).ok_or("SetAiBit2: the SEAL")?;
         let fo = self.fo()?;
         fo.bit3 = true;
-        fo.bit2 = Some(true);
+        fo.bit2 = Some(sim::aitask::ai_bit2(true, team));
         Ok(())
     }
     fn route_failed(&mut self) -> Result<bool, String> {
@@ -1430,6 +1438,7 @@ impl sim::rush::Host for RushHost<'_> {
 fn plan_frame(
     f: &mut FollowFree,
     maps: Option<&sim::aimap::AiMaps>,
+    team: u32,
     i: usize,
     k: &mut sim::aitask::Ctl,
     c: &sim::aitask::Consts,
@@ -1457,7 +1466,7 @@ fn plan_frame(
     }
     sim::aipath::tick_planner(&kc.plan, &w, &mut plan.path).map_err(|e| format!("the plan's planner: {e}"))?;
     let r = {
-        let mut h = PlanHost { fo, k, c, top };
+        let mut h = PlanHost { fo, k, c, top, team };
         plan.tick(&kc.plan, &w, here, &mut h)?
     };
     // (lane aibody15) the covered state's step: the shot-at state's when it covers the plan, else the target's
@@ -2272,7 +2281,7 @@ impl Free {
                         let trace = std::env::var("AI23_TRACE").is_ok();
                         let sub = if k.splan.is_some() {
                             k.starget = Some(st);
-                            let s = plan_frame(&mut self.follow, maps, i, k, &c, dt)?;
+                            let s = plan_frame(&mut self.follow, maps, self.seals.get(i).map(loaded_team).ok_or("the plan's frame: the SEAL's team (SetAiBit2)")?, i, k, &c, dt)?;
                             st = k.starget.ok_or("the target state's words")?;
                             if trace {
                                 let fo = self.follow.followers.get(&i);
@@ -2388,7 +2397,7 @@ impl Free {
                     let r = (|| -> Result<(), String> {
                         let mut st = k.sreload.ok_or("the reload's words (pushed before this side kept them)")?;
                         let v = target(i)?;
-                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, self.seals.get(i).map(loaded_team).ok_or("the plan's frame: the SEAL's team (SetAiBit2)")?, i, k, &c, dt)? } else { sim::starget::Sub::None };
                         let before = st.phase;
                         let seal_pos = self.follow.bodies.get(&i).map(|b| b.pos);
                         let plan_c = self.follow.ai9.as_ref().map(|a| a.plan.clone());
@@ -2469,6 +2478,7 @@ impl Free {
                                 lk: self.scan.as_ref().map(|s| &s.look),
                                 counts: &mut self.look_counts,
                                 last_pos_update: false,
+                                team: self.seals.get(i).map(loaded_team).ok_or("the pursuit: the SEAL's team (SetAiBit2)")?,
                             };
                             let r = st.stack_tick(dt, &mut h);
                             if h.last_pos_update {
@@ -2560,7 +2570,7 @@ impl Free {
                         let maps = maps.ok_or("the rush: no AI maps")?;
                         let mut g = self.follow.rush_g.ok_or("the rush's globals (OVL2) not read")?;
                         let trace = std::env::var("AI23_TRACE").is_ok();
-                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, Some(maps), i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, Some(maps), self.seals.get(i).map(loaded_team).ok_or("the plan's frame: the SEAL's team (SetAiBit2)")?, i, k, &c, dt)? } else { sim::starget::Sub::None };
                         let before = st.phase;
                         let top = on_top_of(&self.follow, i);
                         let (res, pushed, pursue) = if !st.active {
@@ -2646,7 +2656,7 @@ impl Free {
                 Some(SHOTAT) => {
                     let r = (|| -> Result<(), String> {
                         let mut st = k.sshotat.ok_or("the shot-at state's words (pushed before this side kept them)")?;
-                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, self.seals.get(i).map(loaded_team).ok_or("the plan's frame: the SEAL's team (SetAiBit2)")?, i, k, &c, dt)? } else { sim::starget::Sub::None };
                         let sub = match sub {
                             sim::starget::Sub::None => sim::shotat::Sub::None,
                             sim::starget::Sub::Running => sim::shotat::Sub::Running,
@@ -2679,6 +2689,7 @@ impl Free {
                                 fx: vec![],
                                 full_auto,
                                 census: i,
+                                team: self.seals.get(i).map(loaded_team).ok_or("the shot-at state: the SEAL's team (SetAiBit2)")?,
                             };
                             // the stamp byte (m_stamp.m_8, the controller's 0x32C): the alert record's level, carried on the
                             // follower's words (lane ai11's CAlertLevel)

@@ -2265,6 +2265,14 @@ pub fn tick(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Hos
 /// Lane aistate2: the single-player squad a SEAL is put in -- CSealUnit::InitalizeSealUnit (OVL2 0x5EC9F0) with no
 /// squad given, over CreateSinglePlayerUnits' squads (1, 2, 3, 28, 17, 18, 4, 29, 5-15: each made, so every lookup
 /// finds one): team bit 3 squad 3, bit 2 squad 2, bit 28, bit 17, bit 18, else the first of bits 5-15, else 4.
+/// (n50 WIP 39) `CSealCtrlAi::SetAiBit2(on)` (seal_ai.cpp, OVL2): false whatever is asked for a SEAL whose team has 0x20000
+/// or 0x4000000 (a friend or a hostage: the player's squad's 0x84000006 has the second) -- or with no item in hand
+/// (`m_kit.GetCurItem()`, not carried: every AI the records meet here holds one). corpseC 1562: able2's hide plan's hold
+/// asks SetAiBit2(true) and its PathFollowTick then takes the leg's turn, not the goal's walk.
+pub fn ai_bit2(on: bool, team: u32) -> bool {
+    on && team & 0x0002_0000 == 0 && team & 0x0400_0000 == 0
+}
+
 pub fn sp_unit_of(team: u32) -> u32 {
     if team & 8 != 0 {
         3
