@@ -3542,13 +3542,30 @@ fn goto_frame(
         2 => sim::gotoai::mode2(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt),
         // lane ai22: mode 4 under the target state (CreepTick on the controller's goal)
         // (lane aibody15) and under the shot-at state (its step 0's SetAiMode(4))
-        4 if top == sim::stack::TARGET || top == sim::stack::SHOTAT => sim::gotoai::mode4(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt).map(|(o, m1)| {
-            if m1 {
-                let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
-                k.set_ai_mode(c, 1, Some(ladder));
-            }
-            o
-        }),
+        4 if top == sim::stack::TARGET || top == sim::stack::SHOTAT => {
+            let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
+            // (n50 WIP 38) SetAiMode(1) between CSealCtrl::CreepTick and the ramp (the goal handed back for its time)
+            let mut goal = k.goal;
+            let mut asked = false;
+            let r = {
+                let k2 = &mut *k;
+                let mut new_mode = |g: &mut sim::goal::Goal| {
+                    k2.goal = *g;
+                    k2.set_ai_mode(c, 1, Some(ladder));
+                    *g = k2.goal;
+                    asked = true;
+                    Some(k2.mode)
+                };
+                sim::gotoai::mode4(&cc, maps, fo, &mut goal, &body, &al, &inp, dt, &mut new_mode)
+            };
+            k.goal = goal;
+            r.map(|(o, m1)| {
+                if m1 && !asked {
+                    k.set_ai_mode(c, 1, Some(ladder));
+                }
+                o
+            })
+        }
         m => Err(format!("the AI's mode-{m} frame not written record-free")),
     };
     match r {

@@ -573,7 +573,7 @@ pub fn mode1(
 /// (answered: the caller's, its top test) and ClearGoal(kind); the ramp and PostTick's stance (`finish`). Returns the
 /// out and whether SetAiMode(1) was asked.
 #[allow(clippy::too_many_arguments)]
-pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, al: &AlertIn, i: &In, dt: f32) -> Result<(Out, bool), String> {
+pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, al: &AlertIn, i: &In, dt: f32, new_mode: &mut dyn FnMut(&mut crate::goal::Goal) -> Option<u8>) -> Result<(Out, bool), String> {
     if let Some(l) = maps.location(body.pos) {
         f.here = Some(l);
     }
@@ -583,7 +583,19 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
     }
     let walk = !alert_r && !i.still;
     let (thg, mode1) = creep_ctl_walk(c, maps, f, goal, body, i, 4, walk, dt)?;
-    let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
+    // (n50 WIP 38) CreepTick's SetAiMode(1) runs BEFORE func_0056C550's ramp: entering mode 1 (or 6) RestThrottles the
+    // goals CSealCtrl::CreepTick just set, and the ramp's gain is the NEW mode's (`data_006500A0[m_3f4]`). The caller
+    // runs SetAiMode (`new_mode`: the mode it left, None for a refusal) between the two.
+    let (mode, thg) = if mode1 && std::env::var_os("N50_MODE1_THR_LATE").is_none() {
+        match new_mode(goal) {
+            Some(m) if m != 4 => (m, [0.0; 3]),
+            Some(_) => (4, thg),
+            None => return Err("CSealCtrlAi::CreepTick's SetAiMode(1): refused by the controller".into()),
+        }
+    } else {
+        (4, thg)
+    };
+    let out = finish(c, maps, f, body, al, i, mode, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
     Ok((out, mode1))
 }
 
