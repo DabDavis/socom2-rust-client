@@ -653,6 +653,15 @@ pub struct Player {
     pub ai_aim: Option<crate::aifire::AimCount>,
     /// (lane n50) each pull's stream state and the aim draws taken after it ([`Self::ai_aim`]), the caller's to use
     pub fire_marks: Vec<(crate::ai::Lcg, u32)>,
+    /// (lane n50, WIP 53) the caller takes the pulls' aim draws itself ([`Self::pre_post_later`]), at this body's turn in
+    /// the PrePostTick pass: CZKit::Tick -- where an AI's HandleFireWeapon draws its PerturbAimVector -- is PrePostTick's
+    /// (seal.cpp: UpdateAimParams, the controller's PostTick, the grenades, m_kit.Tick, TickStun, HandleSealStep,
+    /// HandleBloodDrip), and PostTickAll runs every entity's PrePostTick after every Tick, in the entity list's order.
+    /// cb-die-1 1595: the player's drip (its PrePostTick: entity 2) before Road1's pull (entity 6). False: drawn at the
+    /// pull, in the tick (`fire_marks` there).
+    pub aim_later: bool,
+    /// (lane n50, WIP 53) the pulls' aim draw counts the tick left for [`Self::pre_post_later`]
+    pub aim_due: Vec<u32>,
     /// (lane n50) func_0054D620's bodies: the other SEALs' posed trees its two rays walk (the word's bit 16, the record's
     /// `[di] B 50002 64`), as the frame's PreTickAll finds them -- every PreTick runs before any Tick, so the last frame's
     /// poses and places. Set by the caller each frame (`Err`: a body near not posed here, refused when the probe is
@@ -1273,6 +1282,8 @@ impl Player {
             blood_due: None,
             ai_aim: None,
             fire_marks: vec![],
+            aim_later: false,
+            aim_due: vec![],
             pre_chars: None,
             water: vec![],
             node_quat: None,
@@ -1475,6 +1486,8 @@ impl Player {
             blood_due: None,
             ai_aim: None,
             fire_marks: vec![],
+            aim_later: false,
+            aim_due: vec![],
             pre_chars: None,
             water: vec![],
             node_quat: None,
@@ -1645,6 +1658,19 @@ impl Player {
         let r = self.blood_drip(dt);
         self.body.fall_health = keep;
         r
+    }
+
+    /// (lane n50, WIP 53) This body's PrePostTick draws at its turn in the caller's pass: each pull's aim draws
+    /// ([`Self::aim_later`]: the stream's state kept in `fire_marks` with their count, for the caller's rounds), then
+    /// HandleBloodDrip ([`Self::blood_drip_later`]) on `health`.
+    pub fn pre_post_later(&mut self, health: Option<crate::damage::Health>) -> R<()> {
+        for d in std::mem::take(&mut self.aim_due) {
+            self.fire_marks.push((self.rand, d));
+            for _ in 0..d {
+                self.rand.rand();
+            }
+        }
+        self.blood_drip_later(health)
     }
 
     fn blood_drip(&mut self, dt: f32) -> R<()> {
@@ -3198,9 +3224,13 @@ impl Player {
                     && let Some(a) = self.ai_aim.as_mut()
                 {
                     let d = a.draws(rounds);
-                    self.fire_marks.push((self.rand, d));
-                    for _ in 0..d {
-                        self.rand.rand();
+                    if self.aim_later {
+                        self.aim_due.push(d);
+                    } else {
+                        self.fire_marks.push((self.rand, d));
+                        for _ in 0..d {
+                            self.rand.rand();
+                        }
                     }
                 }
             }

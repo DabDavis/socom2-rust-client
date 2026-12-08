@@ -1465,9 +1465,15 @@ impl Scene {
         let aim_after = std::env::var("N50_AIM_AFTER").is_ok_and(|v| v == "1");
         let n44 = self.rounds_n44();
         let navy_fire = std::env::var_os("N50_NAVY_NO_FIRE").is_none();
+        // (lane n50, WIP 53) each follower's PrePostTick draws (the pulls' aim, HandleBloodDrip) taken by the caller's
+        // pass in the entity list's order (main.rs, after followers_tick); control N50_PPT_INLINE=1: in its tick, as before
+        let ppt_later = std::env::var_os("N50_PPT_INLINE").is_none();
         for x in self.followers.iter_mut() {
             x.play.player.fire_marks.clear();
+            x.play.player.aim_due.clear();
             x.play.player.ai_aim = None;
+            x.play.player.aim_later = ppt_later;
+            x.play.player.blood_later = ppt_later;
             if aim_after || !(x.enemy || navy_fire) {
                 continue;
             }

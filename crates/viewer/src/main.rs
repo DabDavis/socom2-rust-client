@@ -2340,13 +2340,36 @@ impl Scene {
             self.followers_tick();
             // (lane n50) the player's PrePostTick's HandleBloodDrip: every body's Tick ran first (entity_tick), so its draws
             // follow theirs (p14-lift-2 1517: SEAL 23's ScanTick draw, then the drip's three)
-            if p.player.blood_due.is_some() {
-                let h = self.combat.as_ref().and_then(|c| c.player_health());
-                rand_in(p, &self.mz);
-                if let Err(e) = p.player.blood_drip_later(h) {
-                    p.refused.get_or_insert(e);
+            // (lane n50, WIP 53) PostTickAll's PrePostTick pass: every entity's in the list's order (the census's) -- the
+            // player's drip, each follower's pulls' aim draws and drip ([`sim::play::Player::pre_post_later`]): cb-die-1
+            // 1595, the player's drip (entity 2) before Road1's pull (entity 6)
+            let me = self.mz.as_ref().and_then(|m| m.free.as_ref()?.seals.iter().position(|x| x.player));
+            let mut order: Vec<usize> = self.followers.iter().map(|x| x.idx).collect();
+            order.extend(me);
+            order.sort_unstable();
+            for j in order {
+                if Some(j) == me {
+                    if p.player.blood_due.is_some() {
+                        let h = self.combat.as_ref().and_then(|c| c.player_health());
+                        rand_in(p, &self.mz);
+                        if let Err(e) = p.player.blood_drip_later(h) {
+                            p.refused.get_or_insert(e);
+                        }
+                        rand_out(p, &mut self.mz, "PrePostTick");
+                    }
+                    continue;
                 }
-                rand_out(p, &mut self.mz, "PrePostTick");
+                let h = self.combat.as_ref().and_then(|c| c.victim_health(j));
+                let Some(x) = self.followers.iter_mut().find(|x| x.idx == j) else { continue };
+                if x.play.player.aim_due.is_empty() && x.play.player.blood_due.is_none() {
+                    continue;
+                }
+                follow::shared_rand_in(&self.mz, &mut x.play);
+                if let Err(e) = x.play.player.pre_post_later(h) {
+                    eprintln!("[ab] {}: its PrePostTick refused: {e}", x.name);
+                    x.refused.get_or_insert(e.to_string());
+                }
+                follow::shared_rand_out(&mut self.mz, &x.play);
             }
             self.ai_kit_drops();
             // (lane n50) each AI body's archive callbacks (CZBodyAnimBlend::CallbackTick in its Tick_0: cold_breath, a death
