@@ -2268,12 +2268,26 @@ impl Free {
                         let stack_before = k.stack.as_ref().map(|s| s.kinds.clone()).ok_or("the state stack")?;
                         if avoid_tick(k, &mut self.follow, &self.seals, i, dt)? {
                             let top = on_top_of(&self.follow, i);
-                            avoid_pop(k, &mut self.follow, i, &c, top, &mut *rand)?;
+                            // (lane n50) PreTick's alert tick (func_00556370) runs BEFORE StateTick: it reads the alert record
+                            // the avoidance held, and the pop's m_stamp.Reset() comes after it -- so the reset waits for the
+                            // follow frame below (its alert tick, handed the stack as it found it). corpseC 1890: bravo2's
+                            // record answers `r 1` at the pop frame, PreTick runs mode 4 (CreepTick(dT, false) on the cleared
+                            // goal: `k 0 0 0`, StopThrottles) and the body stands; ours reset first and walked the path.
+                            // Control N50_POP_RESET_EARLY=1
+                            let early = std::env::var_os("N50_POP_RESET_EARLY").is_some();
+                            avoid_pop(k, &mut self.follow, i, &c, top, &mut *rand, early)?;
                             if k.stack.as_ref().map(|s| s.top()) != Some(sim::stack::FOLLOW) {
                                 return Err("the pop left no follow on top".into());
                             }
                             let cg = Some(sim::followai::CtlGoal { goal: &mut k.goal, aware: k.aware.decay.value, look9: k.look_mode == Some(9) });
-                            follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg, None, Some((sim::stack::AVOID, &stack_before)))?;
+                            let r = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)), cg, None, Some((sim::stack::AVOID, &stack_before)));
+                            if !early {
+                                let clock = self.follow.clock;
+                                if let Some(fo) = self.follow.followers.get_mut(&i) {
+                                    fo.alert.reset(clock);
+                                }
+                            }
+                            r?;
                         } else {
                             let av = aware.map(|a| a.1);
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
@@ -4386,7 +4400,7 @@ fn avoid_push(
         fo.timer = 0.0;
     }
     if avoid_tick(k, follow, seals, i, dt)? {
-        avoid_pop(k, follow, i, c, top, &mut || 0)?;
+        avoid_pop(k, follow, i, c, top, &mut || 0, true)?;
     }
     Ok(())
 }
@@ -4429,11 +4443,13 @@ fn avoid_tick(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, seals: &[FreeSe
 /// 0 timed at 1131's clock, its tick count running on) --, then SIGNAL_3 to the follow ([`sim::aitask::Ctl::pop_target`]:
 /// func_005F6350(3) from the push's saves, SetAiMode(6), CAiSFollow::OnSignal(3)'s host part -- the path flag, UpdatePhase(0),
 /// the collision off). The saved stance's SetStanceDelayed draws when it asks.
-fn avoid_pop(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, c: &sim::aitask::Consts, top: Option<bool>, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+fn avoid_pop(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, c: &sim::aitask::Consts, top: Option<bool>, rand: &mut dyn FnMut() -> i32, reset_alert: bool) -> Result<(), String> {
     let clock = follow.clock;
     k.savoid = None;
     let fo = follow.followers.get_mut(&i).ok_or("the follower's words")?;
-    fo.alert.reset(clock);
+    if reset_alert {
+        fo.alert.reset(clock);
+    }
     if let Some((stance, bit2)) = k.pop_target(c, top)? {
         if fo.asked != stance {
             let r = 4.656_613e-10f32 * rand() as f32;
