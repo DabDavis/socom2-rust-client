@@ -160,6 +160,9 @@ pub struct Combat {
     /// `data_003E1570`, the speed SetModelOrientation hands AcquireFlyout.
     flyouts: Vec<Flyout>,
     flyouts_made: usize,
+    /// (lane n50) each AI SEAL's kit's `m_tracercount` (seal_kit.cpp: zero at the kit's making, one more at each Fire of a
+    /// tracer kind -- [`tracer_kind`] -- and handed to every round it fires, `p->m_tracer_count`), by its free-walk index
+    ai_tracers: std::collections::HashMap<usize, i32>,
     tracer_models: (bool, bool),
     flyout_speed: f32,
     /// (lane n37) the app camera's shake (`sim::shake`): begun by the player's fire, ticked at the camera's place
@@ -332,6 +335,7 @@ impl Combat {
             online: false,
             flyouts: vec![],
             flyouts_made: 0,
+            ai_tracers: std::collections::HashMap::new(),
             tracer_models: (false, false),
             flyout_speed: ovl.ftscore.at(0x3E1570, 4).map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap())),
             wr,
@@ -743,9 +747,21 @@ impl Combat {
         // (lane ai31) the AI's fire: one Shot (a round here is one fire: the AI's weapons fire one projectile)
         self.stats.shot(owner);
         self.stats.seals[owner].stats.round_fired(ui::equip::is_primary(item), ui::equip::is_secondary(item), id_type);
+        // (lane n50) CZKit::Fire counts the tracers of EVERY kit, an AI's too (decomp seal_kit.cpp: m_tracercount++ before the
+        // projectile is taken) and hands the round the count: an AI's every 4th tracer round acquires a flyout in its
+        // PostTick as the player's does (corpseC 1473: Road1's 4th round, the flyout's draw; its tracer_enemy_anim's
+        // particles at 1476). Control N50_NO_AI_TRACER=1: no count (the old 0).
+        let tracer = if std::env::var_os("N50_NO_AI_TRACER").is_some() {
+            0
+        } else {
+            let c = self.ai_tracers.entry(owner).or_insert(0);
+            if tracer_kind(item, id_type) {
+                *c += 1;
+            }
+            *c
+        };
         match sim::round::Round::launch(&rk, from, dir, carrier) {
-            // (lane n37) an AI's kit's tracer count is not kept: its rounds take none (no flyout)
-            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner), tracer: 0, net: false }),
+            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner), tracer, net: false }),
             Err(e) => self.refuse(e),
         }
     }
@@ -1212,8 +1228,7 @@ impl Combat {
             // machine's: taken as there) -- its place on the line `1 + rand() % 990` tenths along. ckl1: every 4th shot's
             // round, the frame after the shot (1161 -> 1162). The same call in SetProjectile at the fire draws nothing in
             // the record (why it does not reach AcquireFlyout there is not settled)
-            let tracer_kind = matches!(id_type, 31 | 51 | 91 | 141 | 205) && !matches!(item, 67 | 33 | 105 | 62 | 16 | 255);
-            if tracer_kind && tracer != 0 && tracer % 4 == 0 {
+            if tracer_kind(item, id_type) && tracer != 0 && tracer % 4 == 0 {
                 // m_flyout_idx: 0 (the ally's model) for a shooter on the player's team, else 1
                 let ally = match (own, self.player, mz.free.as_ref()) {
                     (Some(o), Some(me), Some(f)) => o == me || f.seals.get(o).zip(f.seals.get(me)).is_some_and(|(a, b)| a.team & b.team != 0),
@@ -1603,4 +1618,10 @@ pub fn pickup_anim(p: &sim::pickup::Pickup, mz: &mut client::mzanim::Mission, mo
     if !mz.queue_anim("drop_item", Some(vec![ui::exec::Arg::Node(3, node)])) {
         eprintln!("[combat] a pickup's drop_item not run: no such anim or no free walk");
     }
+}
+
+/// (lane n37) A tracer round's weapon: an unsilenced SMG, rifle, MG or heavy weapon (ID types 31, 51, 91, 141, 205, not
+/// func_003C5AC0's items nor EQUIP_NONE) -- SetProjectile's m_lastHitWasVolumetric and CZKit::Fire's m_tracercount test.
+fn tracer_kind(item: u8, id_type: u8) -> bool {
+    matches!(id_type, 31 | 51 | 91 | 141 | 205) && !matches!(item, 67 | 33 | 105 | 62 | 16 | 255)
 }
