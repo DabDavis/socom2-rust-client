@@ -966,7 +966,7 @@ impl Scene {
     fn owh_enemy(&mut self, mz: &mut client::mzanim::Mission, j: usize, shooter: u32, sc: Option<usize>) -> Result<(), String> {
         let live = self.tlive.as_mut().ok_or("the target lists not set up")?;
         let pos = self.followers.iter().find(|x| x.idx == j).map(|x| x.play.player.pos).ok_or("the victim's body not a follower")?;
-        live.voices.push((j, pos));
+        live.voices.push((j, pos, sim::aievent::AIE_POINT));
         if let Some(t) = live.lists.targets.get_mut(&live.seal_id(j)).and_then(|v| v.iter_mut().find(|t| t.id == shooter)) {
             t.flags |= 0x400;
         }

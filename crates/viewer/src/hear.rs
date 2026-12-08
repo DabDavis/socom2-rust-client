@@ -56,6 +56,9 @@ pub(crate) struct Hearing {
     /// (lane aibody14) frames whose player footstep was exact / only bounded
     pub foot_exact: u64,
     pub foot_bound: u64,
+    /// (lane n50) each SEAL's m_isAlive as the last frame's hearing saw it (census place): what its PrePostTick
+    /// (func_00550A80) read when it last set the SEAL's own event -- see `hear_pool`
+    pub pp_alive: std::collections::HashMap<usize, bool>,
     /// (lane aibody5) each AI's own event (SEAL_AI_PARAMS' CAiEvent at 0x628): kind, duration, place
     pub own: std::collections::BTreeMap<usize, (u8, f32, [f32; 3])>,
     /// (lane aibody5) the seen bits: (running event id, census place)
@@ -214,7 +217,7 @@ impl crate::Scene {
             let voice_dur = if voices.is_empty() { 0.0 } else { k.voice_dur.ok_or("the voice event's duration (data_00650380) not read")? };
             let voice_evs: Vec<Event> = voices
                 .iter()
-                .map(|&(c, pos)| Event { id: 0, ty: aievent::AIE_VOICE, duration: voice_dur, pos, range_sq: Range::Exact(200.0 * 200.0), owner: live.seal_id(c), visible: false, userdata: Some(0) })
+                .map(|&(c, pos, kind)| Event { id: 0, ty: aievent::AIE_VOICE, duration: voice_dur, pos, range_sq: Range::Exact(200.0 * 200.0), owner: live.seal_id(c), visible: false, userdata: Some(kind as u32) })
                 .collect();
             for e in voice_evs {
                 h.pool.create(e);
@@ -256,16 +259,22 @@ impl crate::Scene {
             let row6 = consts.difficulty_table.map(|t| t[consts.difficulty as usize][6]).ok_or("func_005750D0(6): the difficulty table not read")?;
             // each SEAL's own event (func_00550A80), the corpse's kind kept (a corpse's event is judged unwritten)
             h.pool.persist.clear();
+            // (lane n50) A SEAL's own event is set by its PrePostTick (func_00550A80, the body tick), before the frame's
+            // rounds land (weapon_post_tick 8.0): a SEAL killed in frame N is still its ENTITY event at N + 1's
+            // EventTicks and its corpse's (kind 5) from N + 2 -- the m_isAlive this hearing saw the frame before.
+            // corpseC 1561: SEAL 6 (killed 1560) heard as kind 3 (`[sn] H 7 4 3 6`); cb-shoot-3 1563: its corpse.
+            let pp_alive: std::collections::HashMap<usize, bool> = live.ins.iter().enumerate().map(|(j, s)| (j, s.alive)).collect();
             for (j, s) in live.ins.iter().enumerate() {
+                let alive = if std::env::var_os("N62_NOW_ALIVE").is_some() { s.alive } else { h.pp_alive.get(&j).copied().unwrap_or(s.alive) };
                 let ai_asleep = f.ctls.get(j).and_then(|c| c.as_ref()).is_some_and(|c| c.asleep || c.snoozing);
                 // (lane aibody14) the player's footstep exact (`aievent::foot_range`, held by tests/foot_record.rs: the
                 // tick before's PrePostTick reading; m_invisible the player's false -- m_vehicleFilter's 0x2000, none
                 // in the records); an AI's still the bound (its body's reading not carried here)
-                if let Some(mut e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {
+                if let Some(mut e) = aievent::own_event(&k, live.seal_id(j), s.pos, alive, ai_asleep, true) {
                     // (lane aibody15) an awake AI's from its own body's reading (m_invisible: the mission's filter's
                     // 0x2000 / InitAiBrain's theMission+0x140, 0 offline)
                     let reading = if s.player { h.player_foot } else { h.ai_foot.get(&j).copied() };
-                    if s.alive && matches!(e.range_sq, Range::AtMost(_)) {
+                    if alive && matches!(e.range_sq, Range::AtMost(_)) {
                         match (reading, h.stealth_noise) {
                             (Some((thr, vel, soil)), Some(sn)) => {
                                 let r = aievent::foot_range(&k, thr, vel, soil, false, sn)?;
@@ -278,6 +287,7 @@ impl crate::Scene {
                     h.pool.persist.push(e);
                 }
             }
+            h.pp_alive = pp_alive;
             h.cur = Some((fnum, dt, row6));
             h.prev_dt = Some(dt);
             Ok(())

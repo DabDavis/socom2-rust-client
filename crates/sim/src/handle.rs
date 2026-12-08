@@ -257,8 +257,8 @@ pub fn handle_event(ai: &Ai, ev: &Event, seen: bool, owner: Option<Owner>, _dist
             // func_005F8D40(this, ev, seal, comrade, dist): GetLocation, then CanSeePoint(m_posW, pos, m_radius) -- the
             // view's m_radius is the event's word at 0xC, m_rangeSq -- false: not taken; then by the sound's kind (m_kind:
             // m_userdata's low byte). (lane aibody8) Kind 0 (AIE_UNKNOWN: EnemyCallout's sighting): a comrade's -- the
-            // own event's kind 2, 1.5 s, the voice's place, written in place -- taken; an enemy's nothing. Kinds 1-4 (a
-            // call for help, a shot's noise) not written.
+            // own event's kind 2, 1.5 s, the voice's place, written in place -- taken; an enemy's nothing. Kind 1 (a
+            // call for help) not written; kinds 2-4 below.
             let Some(u) = ev.userdata else {
                 return Err("HandleEvent's voice (func_005F8D40): the sound's kind (the event's m_userdata) not known".into());
             };
@@ -277,7 +277,20 @@ pub fn handle_event(ai: &Ai, ev: &Event, seen: bool, owner: Option<Owner>, _dist
                         taken = true;
                     }
                 }
-                1..=4 => return Err(format!("HandleEvent's voice (func_005F8D40): sound kind {kind}'s arm not written")),
+                // (lane n50) Kinds 2-4 (OnWeaponHit's enemy arm makes 2): only a SEAL's, and only with the AI's own
+                // target gone (TargetGone's default 3 s) and the caller a comrade -- then AcquireAiAware(other, true) and
+                // func_00572240 or the EVENT push (`m_time = 2 + 2 rand()`), taken when the comrade's AI holds a target
+                // (m_730): not written, refused. Otherwise nothing, not taken -- the persistent walk goes on (cb-shoot-3
+                // 1563: AI 7, its target held, passes SEAL 6's hit voice and meets SEAL 6's corpse: RandBetween(1, 2)).
+                2..=4 => {
+                    if seal.is_some() && w.target_gone(3.0)? && comrade {
+                        return Err(format!(
+                            "HandleEvent's voice (func_005F8D40): sound kind {kind} from a comrade with the AI's target gone -- the \
+                             comrade's m_730, AcquireAiAware(other, true) and the EVENT push not written"
+                        ));
+                    }
+                }
+                1 => return Err(format!("HandleEvent's voice (func_005F8D40): sound kind {kind}'s arm not written")),
                 _ => {}
             }
         }

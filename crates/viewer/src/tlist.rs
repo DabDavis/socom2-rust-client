@@ -81,8 +81,10 @@ pub(crate) struct Live {
     /// (lane aibody8) each target's m_UnitsSeenBy (by census place): the squads' bits EnemyCallout set
     pub seen_by: std::collections::BTreeMap<usize, u32>,
     /// (lane aibody8) the voice events EnemyCallout made this frame (func_0055FEE0: the caller, its m_posW) -- the next
-    /// hearing frame's to create before the event task ages the pool
-    pub voices: Vec<(usize, [f32; 3])>,
+    /// hearing frame's to create before the event task ages the pool. (lane n50) With the sound's kind (func_0055FEE0's
+    /// `event`, CreateAiEvent's userdata: HandleEvent's voice arm reads it): EnemyCallout's and the shot-at reaction's
+    /// AIE_UNKNOWN 0, OnWeaponHit's enemy arm 2.
+    pub voices: Vec<(usize, [f32; 3], u8)>,
     /// (lane aibody8) the own events the sightings wrote (SetAiEvent: census, kind, duration, place) -- the next hearing
     /// frame's to put in place before its EventTicks
     pub ai_events: Vec<(usize, u8, f32, [f32; 3])>,
@@ -1693,7 +1695,7 @@ impl Live {
         let last = self.voice_time.get(&census).copied().unwrap_or(0.0);
         if side.clock - last > 0.0 {
             self.voice_time.insert(census, side.clock);
-            self.voices.push((census, pos));
+            self.voices.push((census, pos, sim::aievent::AIE_UNKNOWN));
         }
         Ok(())
     }

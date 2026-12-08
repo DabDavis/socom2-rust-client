@@ -1030,7 +1030,7 @@ impl Scene {
                                     let last = live.voice_time.get(&j).copied().unwrap_or(0.0);
                                     if clock0 - last > 0.0 {
                                         live.voice_time.insert(j, clock0);
-                                        live.voices.push((j, pos));
+                                        live.voices.push((j, pos, sim::aievent::AIE_UNKNOWN));
                                     }
                                 }
                             }
