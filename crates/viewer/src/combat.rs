@@ -1134,7 +1134,14 @@ impl Combat {
                             // (lane combat4) UpdateHealth's damage anim on a living SEAL: WeaponHitAnim(FindRandomDamageAnim)
                             if let (true, Some(damage::Anim::Damage(w))) = (now_alive, o.update.and_then(|u| u.anim)) {
                                 if Some(i) == self.player {
-                                    self.player_flinches.push(w);
+                                    // (lane n50) WeaponHitAnim runs inside OnWeaponHit, at the impact: its PopBlend's PickVariant
+                                    // draws come before the round's flyout and the later parts' marks (corpseC 1514: round 20's
+                                    // lbicep -- 83c3e32 twice, the pick differing from the current script -- then 8520603). Control
+                                    // N50_LATE_PLAYER_FLINCH=1: queued for after the cast (the old place).
+                                    match death_anims {
+                                        Some(da) if std::env::var_os("N50_LATE_PLAYER_FLINCH").is_none() => player_flinch(p, mz, da, w),
+                                        _ => self.player_flinches.push(w),
+                                    }
                                 } else {
                                     match death_anims {
                                         Some(da) => {
@@ -1674,4 +1681,31 @@ pub fn pickup_anim(p: &sim::pickup::Pickup, mz: &mut client::mzanim::Mission, mo
 /// func_003C5AC0's items nor EQUIP_NONE) -- SetProjectile's m_lastHitWasVolumetric and CZKit::Fire's m_tracercount test.
 fn tracer_kind(item: u8, id_type: u8) -> bool {
     matches!(id_type, 31 | 51 | 91 | 141 | 205) && !matches!(item, 67 | 33 | 105 | 62 | 16 | 255)
+}
+
+/// The player's flinch (lane combat4): FindRandomDamageAnim and WeaponHitAnim's push on its own machine, the picks on the
+/// mission's stream as the AI bodies'. The machine's own draws (ClearToBase's PopBlend: PickVariant, and GetScript's second
+/// when the pick differs) are counted on a copy run from the stream's state, then drawn and handed in.
+pub fn player_flinch(p: &mut crate::play::Play, mz: &mut client::mzanim::Mission, da: &sim::damage::DeathAnims, w: usize) {
+    let cx = p.setup.ctx();
+    let b = &mut p.player.body;
+    let r: Result<Option<i32>, String> = (|| {
+        let st = b.damage_stance(&cx)?;
+        let anim = da.pick_damage(w, st, &mut || mz.draw());
+        if anim == -1 {
+            return Ok(None);
+        }
+        *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
+        b.clone().flinch(&cx, anim)?;
+        let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+        let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+        *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+        let pushed = b.flinch(&cx, anim);
+        *cx.draws.borrow_mut() = None;
+        Ok(pushed?.then_some(anim))
+    })();
+    match r {
+        Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
+        Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
+    }
 }

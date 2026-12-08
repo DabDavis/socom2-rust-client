@@ -1015,27 +1015,7 @@ impl Scene {
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
             for w in std::mem::take(&mut cb.player_flinches) {
                 let Some(da) = cb.death_anims.as_ref() else { break };
-                let cx = p.setup.ctx();
-                let b = &mut p.player.body;
-                let r: Result<Option<i32>, String> = (|| {
-                    let st = b.damage_stance(&cx)?;
-                    let anim = da.pick_damage(w, st, &mut || mz.draw());
-                    if anim == -1 {
-                        return Ok(None);
-                    }
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(mz.ps.rand.state)));
-                    b.clone().flinch(&cx, anim)?;
-                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
-                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
-                    let pushed = b.flinch(&cx, anim);
-                    *cx.draws.borrow_mut() = None;
-                    Ok(pushed?.then_some(anim))
-                })();
-                match r {
-                    Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
-                    Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
-                }
+                combat::player_flinch(p, mz, da, w);
             }
         }
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
