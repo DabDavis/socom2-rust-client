@@ -1124,7 +1124,14 @@ impl Combat {
                             if ai && alive {
                                 let died = o.update.as_ref().and_then(|u| u.died);
                                 let r = if !now_alive {
-                                    self.ai_on_death(i, died, &name, mz, bodies)
+                                    // then CZSealBody::OnDeath's own: func_003428A0(m_id) (`Vocal::body_death`)
+                                    self.ai_on_death(i, died, &name, mz, bodies).map(|()| {
+                                        if std::env::var_os("N50_NO_BODY_DEATH_SND").is_none()
+                                            && let Some(v) = mz.vocal.as_mut()
+                                        {
+                                            v.body_death(i);
+                                        }
+                                    })
                                 } else if now_health < old_health {
                                     self.ai_on_set_health(i, &name, mz, bodies)
                                 } else {
@@ -1749,6 +1756,14 @@ fn tracer_kind(item: u8, id_type: u8) -> bool {
 /// impact, `Combat::land_with`).
 pub(crate) fn player_on_death(p: &mut crate::play::Play, mz: &mut client::mzanim::Mission, net_kill: bool) {
     p.on_death();
+    // (lane n50) CZSealBody::OnDeath's func_003428A0(m_id) after CEntity::OnDeath: the player's headset entries and
+    // vocal-queue entries dropped (`Vocal::body_death`). Control N50_NO_BODY_DEATH_SND=1
+    if std::env::var_os("N50_NO_BODY_DEATH_SND").is_none()
+        && let Some(c) = mz.free.as_ref().and_then(|f| f.seals.iter().position(|x| x.player))
+        && let Some(v) = mz.vocal.as_mut()
+    {
+        v.body_death(c);
+    }
     // (lane n38) OnDeath's lens effects: SetLensFx(1) and ResetLensColors, at the next walk
     if let Some(f) = mz.free.as_mut() {
         f.lensfx.died = true;

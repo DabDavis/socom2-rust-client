@@ -173,6 +173,19 @@ impl Vocal {
         self.sounds.game.remove(census as u32 + 2, true, true, all);
     }
 
+    /// (lane n50) CZSealBody::OnDeath's `func_003428A0(m_id)` (seal.cpp 6094, after CEntity::OnDeath ran the controller's):
+    /// `Headset::Remove(id, true, true)` -- the SEAL's queued mode-1/2 headset entries dropped, its stream stopped if it is
+    /// one -- then `CSndVocalQueue::Remove(id)`: the queue stopped (its instance, `m_sound`) when the entry playing is the
+    /// SEAL's, and every entry of the SEAL's dropped. Every SEAL's death, the player's too (0x547B1C is the one call).
+    pub fn body_death(&mut self, census: usize) {
+        if self.refused.is_some() {
+            return;
+        }
+        let id = census as u32 + 2;
+        self.sounds.game.headset_remove(id, true, true);
+        self.sounds.game.vocal_remove(id as i32);
+    }
+
     /// (lane n50) Whether PlayAt(kind)'s pain arm would draw for this SEAL now (a landing's pain cry, drawn inside the
     /// body's tick): its sound a CSndGroup and its m_painWait 0. None: its character type not read.
     pub fn pain_draws(&self, census: usize, kind: usize) -> Option<bool> {
