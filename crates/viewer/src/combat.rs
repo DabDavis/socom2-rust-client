@@ -1320,8 +1320,10 @@ impl Combat {
     /// true, true, true); the cry by the death's type (knife or CQB 61, a head shot 61, a ghost none, a fall none, any other
     /// 60 -- and then, at alert band 2 or more of m_aware, data_00650018 the dying burst's chance) through PlayAt's pain arm;
     /// a player's kill of a team-mate (the anger, sound 81) refused; then `Chance(chance)` -- one Rfloat(0, 1) when the
-    /// chance is above 0 -- and on success SetSprayTimer's Rfloat(1.5, 1.5), a second. The rest of OnDeath (the valves,
-    /// the throttles, ClearAiState, SetTarget(0), the satchel, the event queue) draws nothing and is the AI's own.
+    /// chance is above 0 -- and on success SetSprayTimer's Rfloat(1.5, 1.5), a second. Before the Chance, ClearAiState(true)'s
+    /// pops (`client::mzfree::Free::death_pops`: a shot-at state's OnSignal(1) and the uncovered states' stance draws, n50
+    /// WIP 40). The rest of OnDeath (the valves, the throttles, SetTarget(0), the satchel, the event queue) draws nothing
+    /// and is the AI's own.
     /// cb-shoot-5 1530: SEAL 7's `B 60 .. nd 0` (its m_painWait 3 from the first hit), then 83fd8f4's Rfloat.
     fn ai_on_death(&mut self, i: usize, died: Option<damage::DeathType>, name: &[u8], mz: &mut client::mzanim::Mission, bodies: &mut dyn FnMut(BodyEv, &mut client::mzanim::Mission) -> Result<BodyAns, String>) -> Result<(), String> {
         use damage::DeathType as D;
@@ -1361,6 +1363,14 @@ impl Combat {
         });
         if killer_mate {
             self.refuse("OnDeath: the player's kill of a team-mate (the anger, PlayAiSound(81)): not written");
+        }
+        // ClearAiState(true): the stack's pops (their OnSignal(1) and the uncovered states' stance draws), before SetTarget(0)
+        // and the Chance
+        {
+            let client::mzanim::Mission { free, ps, .. } = &mut *mz;
+            if let Some(f) = free.as_mut() {
+                f.death_pops(i, &mut || ps.rand.next())?;
+            }
         }
         if !(chance <= 0.0) {
             let x = 4.656_613e-10f32 * mz.draw() as f32;

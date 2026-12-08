@@ -4444,6 +4444,50 @@ fn follow_leave(follow: &mut FollowFree, maps: &sim::aimap::AiMaps, s: usize) ->
     Some(Ok(()))
 }
 
+impl Free {
+    /// (n50 WIP 40) CSealCtrlAi::OnDeath's ClearAiState(true) -- the controller's stack PopAll'd (seal_aistate.cpp
+    /// 0x5F5F20), its draws on the game's stream, after the death's cry and before SetTarget(0) and the dying burst's
+    /// Chance. Written for the shot-at state on top (corpseC 1560: Road1 killed under SHOTAT with the hide plan on its
+    /// own stack): CAiState::Signal(SIGNAL_1) pops the plan first (its leave draws nothing), then CAiSShotAt::OnSignal(1)
+    /// -- SetStanceDelayed(m_stance, Random(0.25, 0.25)), one draw --; the uncovered state's func_005F6350(3)
+    /// (`Ctl::pop_target`: SetStanceDelayed(its stance, -1), a draw when the asked stance changes), and so on down the
+    /// stack. Any other top: none popped here (refused when it is not the base: its OnSignal(1)s not checked).
+    pub fn death_pops(&mut self, i: usize, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+        if std::env::var_os("N50_DEATH_NOPOP").is_some() {
+            return Ok(());
+        }
+        let Some(c) = self.ai_consts else { return Ok(()) };
+        let Some(Some(k)) = self.ctls.get_mut(i) else { return Ok(()) };
+        let Some(st) = k.sshotat.take() else { return Ok(()) };
+        k.splan = None;
+        let fo = self.follow.followers.get_mut(&i).ok_or("ClearAiState: the controller's stance words not made")?;
+        // CAiSShotAt::OnSignal(1): Random(0.25, 0.25) -- Rfloat(min, range) -- then SetStanceDelayed(m_stance, d)
+        let d = 0.25 + 0.25 * (4.656_613e-10f32 * rand() as f32);
+        if st.stance != fo.asked {
+            fo.asked = st.stance;
+            fo.m280 = d;
+        }
+        let top = on_top_of(&self.follow, i);
+        let k = self.ctls[i].as_mut().unwrap();
+        while k.stack.as_ref().is_some_and(|s| s.kinds.len() > 1) {
+            k.starget = None;
+            k.spursue = None;
+            match k.pop_target(&c, top)? {
+                Some((stance, _)) => {
+                    let fo = self.follow.followers.get_mut(&i).unwrap();
+                    if fo.asked != stance {
+                        let r = 4.656_613e-10f32 * rand() as f32;
+                        fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+                        fo.asked = stance;
+                    }
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    }
+}
+
 fn on_top_of(follow: &FollowFree, s: usize) -> Option<bool> {
     let b = follow.bodies.get(&s)?;
     let ladder = follow.ai9.as_ref()?.ladder_anims;
