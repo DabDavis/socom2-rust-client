@@ -5141,6 +5141,12 @@ impl crate::mzanim::Mission {
         if self.free.is_none() || self.z.get_anim(name.as_bytes()).is_none() {
             return false;
         }
+        // (lane n50) GetAvailable runs at the activation instant (CZAnim::Activate), the commands at the next walk
+        if std::env::var_os("N50_GA_WALK").is_none() {
+            let a = self.z.get_anim(name.as_bytes()).unwrap();
+            let (sources, ps) = (&self.sources, &self.ps);
+            self.z.queue_busy(a, &|x| sources.iter().any(|(k, &s)| k.0 == x && ps.live_source(s)));
+        }
         self.free.as_mut().unwrap().pending.push((name.to_string(), args));
         true
     }

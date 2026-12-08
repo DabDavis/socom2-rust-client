@@ -64,6 +64,8 @@ struct Flyout {
     done: bool,
     node: Vec<u8>,
     rot: [[f32; 3]; 3],
+    /// (lane n50) its place in the machine's pool (CFlyout's node is the pool's: `Combat::flyout_free`)
+    slot: usize,
 }
 
 struct Queued {
@@ -164,6 +166,10 @@ pub struct Combat {
     /// `data_003E1570`, the speed SetModelOrientation hands AcquireFlyout.
     flyouts: Vec<Flyout>,
     flyouts_made: usize,
+    /// (lane n50) CFlyoutMachine::m_free: the pool's free flyouts (Init pushes 0..100; AcquireFlyout takes the BACK,
+    /// ReleaseFlyout pushes back): a flyout's node is its slot's, reused LIFO -- a particle source an earlier flyout's
+    /// anim left on that node follows the new flyout (cb-die-1 1625). `None` until the first acquire
+    flyout_free: Option<Vec<usize>>,
     /// (lane n50) each AI SEAL's kit's `m_tracercount` (seal_kit.cpp: zero at the kit's making, one more at each Fire of a
     /// tracer kind -- [`tracer_kind`] -- and handed to every round it fires, `p->m_tracer_count`), by its free-walk index
     ai_tracers: std::collections::HashMap<usize, i32>,
@@ -340,6 +346,7 @@ impl Combat {
             online: false,
             flyouts: vec![],
             flyouts_made: 0,
+            flyout_free: None,
             ai_tracers: std::collections::HashMap::new(),
             tracer_models: (false, false),
             flyout_speed: ovl.ftscore.at(0x3E1570, 4).map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap())),
@@ -577,7 +584,16 @@ impl Combat {
         }
         let (a, e) = self.tracer_models;
         let enemy_anim = !ally || (!a && !e);
-        let name = format!("#flyout{}", self.flyouts_made % 100).into_bytes();
+        // (lane n50) the pool's top free flyout (none free: nothing). Control N50_FLYOUT_RING=1 (a ring of names, WIP 53)
+        let slot = if std::env::var_os("N50_FLYOUT_RING").is_some() {
+            self.flyouts_made % 100
+        } else {
+            match self.flyout_free.get_or_insert_with(|| (0..100).collect()).pop() {
+                Some(s) => s,
+                None => return,
+            }
+        };
+        let name = format!("#flyout{slot}").into_bytes();
         self.flyouts_made += 1;
         let dir = if len != 0.0 { d.map(|x| x / len) } else { d };
         let rot = sim::mrun::to_matrix(sim::pose::align([1.0, 0.0, 0.0], dir));
@@ -586,14 +602,25 @@ impl Combat {
         let r = (1 + mz.draw() % 990) as f32 / 10.0;
         let pos = [start[0] + dir[0] * r, start[1] + dir[1] * r, start[2] + dir[2] * r];
         mz.host_node(&name, flyout_matrix(&rot, pos));
-        self.flyouts.push(Flyout { pos, end, speed: self.flyout_speed, flown: 0.0, max: k.max_range, done: false, node: name, rot });
+        self.flyouts.push(Flyout { pos, end, speed: self.flyout_speed, flown: 0.0, max: k.max_range, done: false, node: name, rot, slot });
     }
 
     /// (lane n37) `CFlyoutMachine::Tick(dT)` (CZProjectileList::PreTick's first step: weapon_pre_tick, 3.0, before the
     /// walk's anims): the done ones released, then each moved `1 + flown` along toward its end (done there, or past
     /// `m_maxdist` flown).
     pub fn flyout_tick(&mut self, dt: f32, mz: &mut client::mzanim::Mission) {
-        self.flyouts.retain(|f| !f.done);
+        // (lane n50) ReleaseFlyout: the done one swapped with the last active and popped, its slot pushed on the free list
+        let mut i = 0;
+        while i < self.flyouts.len() {
+            if self.flyouts[i].done {
+                let f = self.flyouts.swap_remove(i);
+                if let Some(free) = self.flyout_free.as_mut() {
+                    free.push(f.slot);
+                }
+            } else {
+                i += 1;
+            }
+        }
         for f in &mut self.flyouts {
             f.flown += dt * f.speed;
             if f.flown > f.max {

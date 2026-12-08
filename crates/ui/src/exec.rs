@@ -391,6 +391,9 @@ pub struct Zanim {
     /// Lane M16: GetAvailable's passes over an anim not running whose particle source still goes
     /// (CZAnim::Running's second half deciding).
     pub busy_by_sources: usize,
+    /// (lane n50) GetAvailable's answer as the game found it at the activation instant (the anim's chain members busy
+    /// then), for an activation the walk runs later: `queue_busy`. Control N50_GA_WALK=1 (the walk's own answer)
+    pub queued_busy: std::collections::BTreeMap<usize, Vec<usize>>,
     /// Lane pworld11: valves whose value is not known here (their index, why): a VALVE test reading one refuses.
     pub unknown_valves: Vec<(usize, String)>,
 }
@@ -1261,13 +1264,31 @@ impl Zanim {
         })
     }
 
+    /// (lane n50) The chain members of `a` busy now (`CZAnim::Running`: the state, or a source `live` says still goes):
+    /// GetAvailable's view at the activation instant, kept for the walk that runs the activation (`queued_busy`).
+    pub fn queue_busy(&mut self, a: usize, live: &dyn Fn(usize) -> bool) {
+        let mut v = vec![];
+        let mut y = Some(a);
+        while let Some(x) = y {
+            if running(self.anims[x].state) || live(x) {
+                v.push(x);
+            }
+            y = self.anims[x].sibling;
+        }
+        self.queued_busy.insert(a, v);
+    }
+
     /// `GetAvailable`: the anim or a sibling not running (copies refused).
     fn available(&mut self, host: &mut dyn Host, a: usize) -> Option<usize> {
         if self.anims[a].invalid {
             return None;
         }
         // CZAnim::Running: the state, or a particle source still going (lane M13)
-        let busy = |z: &Self, h: &dyn Host, x: usize| running(z.anims[x].state) || h.sources_live(x);
+        let pre = self.queued_busy.remove(&a);
+        let busy = |z: &Self, h: &dyn Host, x: usize| match &pre {
+            Some(b) => b.contains(&x),
+            None => running(z.anims[x].state) || h.sources_live(x),
+        };
         {
             let mut y = Some(a);
             while let Some(x) = y {
