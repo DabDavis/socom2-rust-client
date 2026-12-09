@@ -1116,6 +1116,9 @@ pub fn frame(
                         f.leg.leg_from = from;
                         f.leg.leg_to = to;
                         f.leg.leg_len = len;
+                        // (lane n50) a leg the follow set is a leg set (gotoai's arms say so): bravo1's PURSUE at 1732
+                        // deploys from the invalid cell over the leg its mode-6 follow left at 970
+                        f.leg_set |= std::env::var_os("N50_FOLLOW_LEG_UNSET").is_none();
                     }
                     // the push: fv = m_fudge_velM (m_78c as CSealCtrlAi::Tick left it), fv.x += push, SetFudgeVelM
                     if let Some(p) = out.push {
@@ -1131,7 +1134,9 @@ pub fn frame(
                     for _ in 0..popped {
                         f.path.pop_point();
                     }
-                    crate::ai::StopLeg::apply(walked, &mut f.leg);
+                    if crate::ai::StopLeg::apply(walked, &mut f.leg) && std::env::var_os("N50_FOLLOW_LEG_UNSET").is_none() {
+                        f.leg_set = true;
+                    }
                     // the path ran out: SetAiMode(1) inside the follow (state 9) is SetAiMode(6) -- the mode it is in, a
                     // no-op (CSealCtrlAi::SetAiMode's first test); StopThrottles(false)
                     let _ = mode1;
