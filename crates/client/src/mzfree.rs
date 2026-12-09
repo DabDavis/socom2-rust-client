@@ -3650,13 +3650,35 @@ fn goto_frame(
         Err(_) => 0,
     };
     let r = match k.mode {
-        3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &al, &inp, Some(&mut k.goal), dt).map(|(o, a)| {
+        3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &al, &inp, Some(&mut k.goal), dt).and_then(|(o, a)| {
+            // (lane n50) the walk's end: func_0056C080 with no points left -- ClearLook(AIL_DEPLOY) on the controller's
+            // look, which drops a look of mode 9 with SetDefaultLookParams' draws (its Rfloat and the timer's Period),
+            // before SetAiMode(1). sn5-meet6B 1742: SEAL 5's `l X 9` around `l O 0 1`, the record's 1913442298 and
+            // 378591145 between its `t` and `g mode 1 3`. Was: `look9_cleared` set and never read. Control
+            // N70_NO_WALK_END_CLEAR=1 (delete at merge)
+            if a.look9_cleared
+                && std::env::var_os("N70_NO_WALK_END_CLEAR").is_none()
+                && let Some(l) = k.look.as_mut()
+                && l.mode == 9
+            {
+                let lkc = lk.ok_or("the walk's end's ClearLook(AIL_DEPLOY): the look's constants not read")?;
+                let mut n = 0usize;
+                let mut rd = || {
+                    n += 1;
+                    (rc.borrow_mut())()
+                };
+                let mut d = sim::goal::LiveDraws { rand: &mut rd, used: 0 };
+                sim::goal::look_call(l, lkc, 9, &sim::goal::LookOp::Clear, &mut d)
+                    .map_err(|_| "the walk's end's func_0056C080: ClearLook(AIL_DEPLOY) refused".to_string())?;
+                counts.draws += n;
+                k.look_mode = Some(l.mode as u8);
+            }
             if a.mode1 {
                 // SetAiMode(1): the top test on the body as it stands
                 let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
                 k.set_ai_mode(c, 1, Some(ladder));
             }
-            o
+            Ok(o)
         }),
         1 => {
             let mut g = k.m_3fc.ok_or("func_00567690: m_3fc not known (no SetAiMode(1) made it)")?;
