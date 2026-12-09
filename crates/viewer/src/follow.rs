@@ -1375,7 +1375,8 @@ impl Scene {
         let live: std::collections::BTreeSet<usize> = self.followers.iter().filter(|x| x.refused.is_none()).map(|x| x.idx).collect();
         f.follow.ai_more.retain(|k, _| live.contains(k));
         f.follow.ai_valid.retain(|k, _| live.contains(k));
-        f.follow.occupied = occ;
+        // (lane n50) the last frame's cells kept for the planner's task (it ran at that frame's end)
+        f.follow.occupied_plan = Some(std::mem::replace(&mut f.follow.occupied, occ));
         f.follow.master_body = Some(master_body(play));
         // lane aigoto2: every AI body's the same words (an AI master's, read by its followers)
         f.follow.ai_body.clear();

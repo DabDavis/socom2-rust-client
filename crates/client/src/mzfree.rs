@@ -1462,6 +1462,9 @@ fn plan_frame(
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
     let w = sim::aipath::World { maps, occupied: &occupied };
+    let occ_p = f.plan_occupied().to_vec();
+    let occ_p = move |l: sim::aimap::Loc| occ_p.contains(&l);
+    let wp = sim::aipath::World { maps, occupied: &occ_p };
     let fo = f.followers.get_mut(&i).ok_or("the plan's frame: the controller's path words not made")?;
     if let Some(l) = maps.location(body.pos) {
         fo.here = Some(l);
@@ -1475,7 +1478,7 @@ fn plan_frame(
         k.debug = false;
         return Ok(sim::starget::Sub::Finished);
     }
-    sim::aipath::tick_planner(&kc.plan, &w, &mut plan.path).map_err(|e| format!("the plan's planner: {e}"))?;
+    sim::aipath::tick_planner(&kc.plan, &wp, &mut plan.path).map_err(|e| format!("the plan's planner: {e}"))?;
     let r = {
         let mut h = PlanHost { fo, k, c, top, team };
         plan.tick(&kc.plan, &w, here, &mut h)?
@@ -1539,6 +1542,10 @@ pub struct FollowFree {
     pub master_body: Option<(i32, i32, Option<f32>)>,
     /// each SEAL's cell this frame (the occupied cells: UpdateAiMapLoc's SetOccupied of every SEAL)
     pub occupied: Vec<sim::aimap::Loc>,
+    /// (lane n50) the last frame's `occupied`: the cells as the planner's task found them at that frame's end, before this
+    /// frame's UpdateAiMapLoc (None: no frame before -- this frame's). Control N75_PLAN_OCC_NOW=1 (delete at merge): this
+    /// frame's cells
+    pub occupied_plan: Option<Vec<sim::aimap::Loc>>,
     /// lane ai11: the game clock (theMission's m_timer: the AI frames' dT summed in single precision, added before
     /// the AIs tick -- the records' first `ck` is the first frame's dT)
     pub clock: f32,
@@ -1551,6 +1558,16 @@ pub struct FollowFree {
     pub vehicles: Option<usize>,
     /// lane aibody9: each AI body's node matrix (the caller's, with `bodies`): CAiSSuspended::OnSignal(0)'s BuildMTW
     pub mtw: BTreeMap<usize, [f32; 16]>,
+}
+
+impl FollowFree {
+    /// (lane n50) the occupied cells the planner's task reads: the last frame's (see `occupied_plan`)
+    pub fn plan_occupied(&self) -> &[sim::aimap::Loc] {
+        match &self.occupied_plan {
+            Some(o) if std::env::var_os("N75_PLAN_OCC_NOW").is_none() => o,
+            _ => &self.occupied,
+        }
+    }
 }
 
 /// Lane aigoto2: an AI master's words the follow reads -- UpdateFollowParams' (`params`), m_snakePath and its switch
@@ -3353,6 +3370,8 @@ fn follow_frame(
     let c = sim::followai::Consts { front: &fc, steps: &k.steps, plan: &k.plan, ai: &k.ai, follow: &k.follow, ladder_anims: k.ladder_anims, hide: &k.hide };
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+    let occ_p = f.plan_occupied().to_vec();
+    let plan_occupied = move |l: sim::aimap::Loc| occ_p.contains(&l);
     let body = f.bodies.get(&i).ok_or("no body")?;
     // lane ai11: the SEALs as the alert reads them -- an id their census place + 1 (the game's are pointers: any
     // nonzero name), m_mapLocValid (the player's `valid`, a follower's last cell), m_velW
@@ -3425,7 +3444,7 @@ fn follow_frame(
         None => &mut f.snake,
         Some((a, _)) => &mut f.ai_masters.get_mut(&a.idx).ok_or("the AI master's words not made")?.snake,
     };
-    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt, look, ctl_goal, covered);
+    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &plan_occupied, &al, rand, dt, look, ctl_goal, covered);
     match r {
         Ok(o) => {
             f.outs.insert(i, o);
@@ -3555,6 +3574,8 @@ fn goto_frame(
     let cc = sim::followai::Consts { front: &fc, steps: &kc.steps, plan: &kc.plan, ai: &kc.ai, follow: &kc.follow, ladder_anims: kc.ladder_anims, hide: &kc.hide };
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+    let occ_pl = f.plan_occupied().to_vec();
+    let plan_occupied = move |l: sim::aimap::Loc| occ_pl.contains(&l);
     let body = f.bodies.get(&i).ok_or("no body")?.clone();
     let mpos_vel = f.master;
     let mut known: Vec<(u32, [f32; 3], [f32; 3], Option<sim::aimap::Loc>, Option<i32>)> = Vec::new();
@@ -3612,7 +3633,7 @@ fn goto_frame(
     // walked). A route queued this frame waits ([`sim::aipath::tick_planner_task`]). Control N69_PLAN_IN_MODE3=1 (delete
     // at merge): planned at mode 3's entry, after the arm
     if k.mode == 3 && std::env::var_os("N69_PLAN_IN_MODE3").is_none() {
-        let occ_p = f.occupied.clone();
+        let occ_p = f.plan_occupied().to_vec();
         let occ_p = move |l: sim::aimap::Loc| occ_p.contains(&l);
         let w = sim::aipath::World { maps, occupied: &occ_p };
         if let Some(fo) = f.followers.get_mut(&i) {
@@ -3654,7 +3675,7 @@ fn goto_frame(
         Err(_) => 0,
     };
     let r = match k.mode {
-        3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &al, &inp, Some(&mut k.goal), dt).and_then(|(o, a)| {
+        3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &plan_occupied, &al, &inp, Some(&mut k.goal), dt).and_then(|(o, a)| {
             // (lane n50) the walk's end: func_0056C080 with no points left -- ClearLook(AIL_DEPLOY) on the controller's
             // look, which drops a look of mode 9 with SetDefaultLookParams' draws (its Rfloat and the timer's Period),
             // before SetAiMode(1). sn5-meet6B 1742: SEAL 5's `l X 9` around `l O 0 1`, the record's 1913442298 and

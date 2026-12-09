@@ -778,6 +778,7 @@ pub fn frame(
     m: &Master,
     team: u32,
     occupied: &dyn Fn(Loc) -> bool,
+    plan_occupied: &dyn Fn(Loc) -> bool,
     al: &AlertIn,
     rand: &mut dyn FnMut() -> i32,
     dt: f32,
@@ -804,7 +805,10 @@ pub fn frame(
     if f.path.template.is_some() {
         f.path.set_template(Some(aipath::Template::from_snake(snake)));
     }
-    aipath::tick_planner(c.plan, &w, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
+    // (lane n50) the planner's task ran at the last frame's end, before this frame's UpdateAiMapLoc: the occupied cells
+    // as they stood then (sn5-meet6B 2166: SEAL 3's own cell (78,155) blocks its smoothing's first line -- the record's
+    // (79,154) kept; with this frame's cells it was free and the path took (80,153))
+    aipath::tick_planner(c.plan, &aipath::World { maps, occupied: plan_occupied }, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
     // CSealCtrlAi::PreTick's follow dispatch (func_005FAE70), after the Tick below
     let face = [-body.row2[0], -body.row2[2]];
     let mut goal = [0.0f32; 3];

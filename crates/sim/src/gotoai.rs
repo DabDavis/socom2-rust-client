@@ -370,12 +370,12 @@ pub fn mode3(
     f: &mut Follower,
     body: &Body,
     occupied: &dyn Fn(Loc) -> bool,
+    plan_occupied: &dyn Fn(Loc) -> bool,
     al: &AlertIn,
     i: &In,
     ctl_goal: Option<&mut crate::goal::Goal>,
     dt: f32,
 ) -> Result<(Out, After), String> {
-    let w = World { maps, occupied };
     // (lane n50) CSealCtrlAi::CreepTick reads the controller's m_goal: with no point of the walk's own, its arms creep on
     // the controller's goal (ScanTick's SetGoalDir(1): sn5-meet6B 1732, SEAL 4's route still planning -- `g ... thg 0 0
     // 0.36`, the turn). Control N69_CREEP_POINT_ONLY=1 (delete at merge): the walk's point alone
@@ -393,7 +393,8 @@ pub fn mode3(
         f.here = Some(l);
     }
     let here = f.here.ok_or("the SEAL's cell (m_mapLocValid) never found")?;
-    aipath::tick_planner_task(c.plan, &w, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
+    // (lane n50) the planner's task ran at the last frame's end: the occupied cells as they stood then (`plan_occupied`)
+    aipath::tick_planner_task(c.plan, &World { maps, occupied: plan_occupied }, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
     let mut after = After::default();
     let mut fudge = [0.0f32; 3];
     let (alert_r, _collide, fudge_w, deploy_cleared) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
