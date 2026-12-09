@@ -920,7 +920,11 @@ impl Live {
                 target: tg.valid.then(|| (tg.held(), sim::target::time_since_last_sighting(i.clock, tg.time_lost_sight))),
                 b: self.pool.attack_budget(),
             };
-            match sim::aifire::attack_head(&hi, 0) {
+            let hd = sim::aifire::attack_head(&hi, 0);
+            if std::env::var_os("N69").is_some() && census == std::env::var("N69C").ok().and_then(|v| v.parse().ok()).unwrap_or(2) {
+                eprintln!("[n69] ck {} head {:?} hi may {} tgt {:?} b {:?} states {:?}", i.clock, hd, hi.may_attack, hi.target, hi.b, states);
+            }
+            match hd {
                 sim::aifire::Head::LetGo(lg) => {
                     self.let_go(census, &mut i, play, lg.weapon_state)?;
                     self.attack_counts[1] += 1;
@@ -982,6 +986,9 @@ impl Live {
     /// invalid, the goal -z --, SetTrigger(false), ClearGoal(GOAL_SHOOT) on the controller's carried goal.
     fn let_go(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, ws: u32) -> Result<(), String> {
         let mut t = self.attack[&census].tr;
+        if std::env::var_os("N70").is_some() {
+            eprintln!("[n70] {} let_go census {census} ws {ws}", client::particles::DT_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+        }
         struct G<'a>(&'a mut dyn FnMut() -> i32);
         impl sim::airand::Rand for G<'_> {
             fn rand(&mut self) -> i32 {
@@ -1128,6 +1135,9 @@ impl Live {
                 self.attack_counts_gate_push += 1;
             }
         }
+        if std::env::var_os("N69").is_some() && census == std::env::var("N69C").ok().and_then(|v| v.parse().ok()).unwrap_or(2) {
+            eprintln!("[n69] ck {} gate fire {} push {:?} tr {} {}", i.clock, g.fire, g.push, self.attack.get(&census).map_or(0.0, |a| a.tr.m744), self.attack.get(&census).map_or(0.0, |a| a.tr.m748));
+        }
         if !g.fire {
             play.player.body.kit.set_trigger(false);
             self.attack_counts_gate[0] += 1;
@@ -1161,6 +1171,9 @@ impl Live {
         let g = i.goal.as_deref_mut().ok_or("SetGoalDir(4): the controller's goal not handed")?;
         let dot = if above { 1.0 } else { sim::goal::set_goal_dir(g, 4, Some(tg.vec), false, face) };
         self.attack_counts_gate[1] += 1;
+        if std::env::var_os("N69").is_some() && census == std::env::var("N69C").ok().and_then(|v| v.parse().ok()).unwrap_or(2) {
+            eprintln!("[n69] ck {} cone dot {} cone {} above {}", i.clock, dot, k.cone, above);
+        }
         if dot < k.cone {
             play.player.body.kit.set_trigger(false);
             self.attack_counts_gate[2] += 1;
@@ -1377,6 +1390,9 @@ impl Live {
             Ok(o) => o,
             Err(e) => return Err(said.take().unwrap_or_else(|| e.to_string())),
         };
+        if std::env::var_os("N69").is_some() && census == std::env::var("N69C").ok().and_then(|v| v.parse().ok()).unwrap_or(2) {
+            eprintln!("[n69] ck {} tail {:?} fl {:x} to {} tr {} {}", i.clock, o, fire.flags, fire.timeout, tr.m744, tr.m748);
+        }
         let a = self.attack.get_mut(&census).unwrap();
         a.fire = fire;
         a.tr = tr;
@@ -1581,6 +1597,7 @@ impl Live {
                 }
             }
         }
+        if std::env::var_os("N65V").is_some() { eprintln!("[n65r] {} react census {census} j {j} vis {visible} fresh {fresh} d {d} flags {:x} callout {:?} react {:?} clock {} navy {}", client::particles::DT_FRAME.load(std::sync::atomic::Ordering::Relaxed), sl.flags, o.callout, o.react, side.clock, side.navy); }
         if o.callout.is_some() {
             // EnemyCallout(target, player or 0) (lane aibody8: applied) -- the squad's m_UnitsSeenBy bit; the first for the
             // squad tells it (Notify(0): ShareTarget over its SEALs) and plays the sighting's sound with its voice event

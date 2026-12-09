@@ -1370,6 +1370,7 @@ impl Combat {
                     // ActivateArg(1, 5 the hit, 7 its normal, 6 the round's velocity, 3 the node): queued for the next walk
                     if let Some(we) = self.equip.as_ref().and_then(|e| e.get(item)) {
                         let name = [&we.hit_anim[..], b"_", &p.setup.mats.weapon_anim(rh.material).name[..]].concat();
+                        eprintln!("[n63a] round {} mat {} anim {} at {:?}", self.rounds, rh.material, String::from_utf8_lossy(&name), rh.pos);
                         mz.impact_anim(&name, rh.pos, rh.norm, round.vel);
                     }
                 }

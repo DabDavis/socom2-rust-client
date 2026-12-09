@@ -42,6 +42,7 @@ static ADDS: Mutex<Vec<Add>> = Mutex::new(Vec::new());
 
 /// `CCharacterType::PlayAt(kind, id, pos)` from a PlayAiSound that played -- taken by the next [`Vocal::tick`].
 pub fn play_at(census: usize, kind: usize, pos: Option<[f32; 3]>) {
+    if std::env::var_os("N65V").is_some() { eprintln!("[n65v] {} play_at census {census} kind {kind} pos {pos:?}\n{}", crate::particles::DT_FRAME.load(std::sync::atomic::Ordering::Relaxed), std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains(": ")).take(8).collect::<Vec<_>>().join("\n")); }
     ADDS.lock().unwrap().push(Add { census, kind, pos, first: vec![] });
 }
 

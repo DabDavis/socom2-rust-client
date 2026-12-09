@@ -341,6 +341,10 @@ pub(crate) fn hear_ai(
         let own = h.own.entry(j).or_insert((0, 0.0, [0.0; 3]));
         aievent::own_tick(&mut own.1, dt);
         let own_now = *own;
+        let n61 = std::env::var("N61H").is_ok();
+        if n61 {
+            eprintln!("[n61h] hf {} id {} awake {} par {} own {:?}", h.frames, id, awake, (fnum ^ id) & 1, own_now);
+        }
         if (fnum ^ id) & 1 == 0 {
             return;
         }
@@ -436,7 +440,12 @@ pub(crate) fn hear_ai(
         let res = aievent::event_walks_judged(&h.pool, ai.pos, id, mask, row6, awake, &seen, &mut |met| {
             let owner = live.census_of(met.ev.owner).filter(|&o| o < live.ins.len()).map(|o| handle::Owner { team: teams[o], seal: true, player: live.ins[o].player });
             calls += 1;
-            let out = handle::handle_event(&ai, met.ev, false, owner, met.dist_sq, &mut w)?;
+            let d0 = w.draws;
+            let out = handle::handle_event(&ai, met.ev, false, owner, met.dist_sq, &mut w);
+            if n61 {
+                eprintln!("[n61h]   id {} ev {} ty {} owner {} persist {} dsq {} pos {:?} -> {:?} draws {}", id, met.ev.id, met.ev.ty, met.ev.owner, met.persist, met.dist_sq, met.ev.pos, out.as_ref().map(|o| (o.taken, o.fx.len())), w.draws - d0);
+            }
+            let out = out?;
             if met.bounded && (out.taken || !out.fx.is_empty() || out.unwritten.is_some()) {
                 return Err(format!(
                     "hearing: a footstep of census {:?} within its range's bound ({:.1} away): its exact range not computed",

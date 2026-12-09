@@ -412,9 +412,18 @@ impl followtick::PathOps for Ops<'_, '_> {
 
 /// SetHideLook as func_005FAE70 and HideCheck call it (see `Ops::set_hide_look`): the look set, true; m_6c's bit
 /// the caller's.
-fn hide_look(c: &Consts, maps: &AiMaps, f: &mut Follower, here: Loc, team: u32, fdir: [f32; 3]) -> Result<bool, String> {
+fn hide_look(c: &Consts, maps: &AiMaps, f: &mut Follower, here: Loc, team: u32, fdir: [f32; 3], look_mode: Option<i8>) -> Result<bool, String> {
     if f.st.m6c & 2 != 0 {
         return Ok(true);
+    }
+    // (lane n50) LookAllowed(AIL_NORMAL): a look of a higher mode holds (sn5-meet6B SEAL 4 at 2111: its attack look,
+    // mode 7) -- false, and func_005FAE70 stops the throttles. The controller's look as StateTick left it (None: not
+    // carried, the test not made). Control N73_HIDE_ANY_LOOK=1
+    if let Some(mode) = look_mode
+        && !(crate::follow::AIL_NORMAL as i8 >= mode)
+        && std::env::var_os("N73_HIDE_ANY_LOOK").is_none()
+    {
+        return Ok(false);
     }
     if team & 0x20000 != 0 {
         return Err("SetHideLook: an escortee's look (m_e8) not carried".into());
@@ -950,7 +959,7 @@ pub fn frame(
                     alert_level: f.alert.level,
                     master_hold: (!m.player).then_some(m.hold),
                     navy: f.navy,
-                    ctl_look,
+                    ctl_look: ctl_look.as_mut().map(|(l, k)| (&mut **l, *k)),
                     rand: &mut *rand,
                     ctl_goal: ctl_goal.as_mut().map(|g| &mut *g.goal),
                 };
@@ -1149,7 +1158,8 @@ pub fn frame(
         } else {
             // the master does not see it: SetHideLook (true: CreepTick(dT, false), the AI-map collision on; false:
             // StopThrottles(false))
-            let done = hide_look(c, maps, f, here, team, m.fdir)?;
+            let look_mode = ctl_look.as_ref().map(|(l, _)| l.mode);
+            let done = hide_look(c, maps, f, here, team, m.fdir, look_mode)?;
             if done {
                 f.st.m6c |= 2;
                 hide = true;

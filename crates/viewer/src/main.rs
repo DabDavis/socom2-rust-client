@@ -5374,6 +5374,7 @@ fn main() {
                         if let Some(rr) = r.rand.get(k as usize) {
                             dv.rand(k, *rr, (n, last));
                         }
+                        client::particles::DT_FRAME.store(k as i64 + 1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // (lane pplayer19) the cast's camera and its SetAimPointW points against the record's Ac / Ap lines
                     {

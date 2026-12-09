@@ -102,11 +102,45 @@ pub struct Rand {
     pub draws: u64,
 }
 
+pub static DT_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub fn dt_trace(v: i32) {
+    use std::sync::OnceLock;
+    static W: OnceLock<(i64, i64)> = OnceLock::new();
+    let w = *W.get_or_init(|| {
+        let v = std::env::var("N50DT").unwrap_or_default();
+        let (a, b) = v.split_once('-').unwrap_or((&v, &v));
+        (a.parse().unwrap_or(-1), b.parse().unwrap_or(-1))
+    });
+    let f = DT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    if w.0 < 0 || f < w.0 || f > w.1 {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let mut names = vec![];
+    for l in bt.lines() {
+        let l = l.trim();
+        if let Some(i) = l.find(": ") {
+            let n = &l[i + 2..];
+            if n.contains("backtrace") || n.contains("dt_trace") || n.contains("Rand>::next") {
+                continue;
+            }
+            let n = n.rsplit_once("::h").map_or(n, |x| x.0);
+            names.push(n.to_string());
+            if names.len() >= 14 {
+                break;
+            }
+        }
+    }
+    eprintln!("[n50dt] {f} {v}  {}", names.join(" < "));
+}
+
 impl Rand {
     pub fn next(&mut self) -> i32 {
         self.state = self.state.wrapping_mul(crate::tick::LCG_A).wrapping_add(1);
         self.draws += 1;
-        ((self.state >> 32) & 0x7FFF_FFFF) as i32
+        let v = ((self.state >> 32) & 0x7FFF_FFFF) as i32;
+        dt_trace(v);
+        v
     }
 }
 
@@ -1223,6 +1257,14 @@ impl System {
                     out = true;
                 }
             }
+            {
+                let f = DT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+                if n != 0 && std::env::var("N63E").is_ok_and(|v| v.split('-').map(|x| x.parse::<i64>().unwrap_or(-1)).collect::<Vec<_>>().windows(2).any(|w| f >= w[0] && f <= w[1])) {
+                    let r = self.ref_pos;
+                    let d = [old[0] - r[0], old[1] - r[1], old[2] - r[2]];
+                    eprintln!("[n63r] {f} src {s} n {n} dist {} far2 {} df {} d2 {} out {out} ref {:?} at {:?}", self.sources[s].f(off::DISTANCE), self.prop(props_i).far2, self.distance_factor, d[0]*d[0]+d[1]*d[1]+d[2]*d[2], r, old);
+                }
+            }
             let src = &mut self.sources[s];
             if out {
                 if src.byte(off::FREEZABLE) != 0 {
@@ -1242,6 +1284,13 @@ impl System {
     /// Source::Tick's emission: `count` periods' particles, each placed along the tick by its share.
     #[allow(clippy::too_many_arguments)]
     fn emit(&mut self, s: usize, dt: f32, periods: f32, old_phase: f32, count: i32, delta: &mut [f32; 3], old: [f32; 3], mtw: Option<[f32; 16]>) -> Result<(), String> {
+        {
+            let f = DT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+            if std::env::var("N63E").is_ok_and(|v| v.split('-').map(|x| x.parse::<i64>().unwrap_or(-1)).collect::<Vec<_>>().windows(2).any(|w| f >= w[0] && f <= w[1])) {
+                let src = &self.sources[s];
+                eprintln!("[n63e] {f} src {s} count {count} periods {periods} node {:?} props {} tex {:?} mtw {}", src.node, src.props, src.textures.first().map(|t| String::from_utf8_lossy(t).to_string()), mtw.is_some());
+            }
+        }
         let src = &self.sources[s];
         for (o, n, what) in [
             (off::PERTURB_POS, 6, "the position's perturbation"),

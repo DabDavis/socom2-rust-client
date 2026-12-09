@@ -2540,6 +2540,9 @@ impl Scene {
                 f.look_counts.draws += n;
                 Ok(o)
             })();
+            if std::env::var_os("N69").is_some() && i == 2 {
+                eprintln!("[n69s] scan {:?} quat {:?} pos {:?}", r.as_ref().map(|o| (o.ran, o.goal_dir, o.look_dir, o.cleared)), x.play.player.quat.0, x.play.player.pos);
+            }
             match r {
                 Ok(o) => {
                     let k = f.ctls[i].as_mut().unwrap();

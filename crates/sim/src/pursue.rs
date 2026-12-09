@@ -659,6 +659,9 @@ impl Live {
             1 => {
                 h.set_desired_stance(STANCE_PRONE, 0.0)?;
                 let mut stance = h.stance()?;
+                if std::env::var_os("N66P").is_some() {
+                    eprintln!("[n66p] pursue step1 entry m_stance {}", stance);
+                }
                 let mut found = None;
                 if self.m.flags & 2 != 0 {
                     let (c, s) = h.search(h.target_pos()?, true)?;
@@ -678,8 +681,12 @@ impl Live {
                         h.spray(t)?;
                     }
                 }
-                if let Some(cell) = found
-                    && h.set_route(cell)?
+                let routed_n66 = match found { Some(cell) => Some(h.set_route(cell)?), None => None };
+                if std::env::var_os("N66P").is_some() {
+                    eprintln!("[n66p] pursue step1 flags {:x} stance {} found {:?} routed {:?}", self.m.flags, stance, found, routed_n66);
+                }
+                if let Some(_cell) = found
+                    && routed_n66 == Some(true)
                 {
                     h.set_ai_mode(3)?;
                     h.set_stance(stance)?;

@@ -704,6 +704,11 @@ impl Draws {
     }
     fn take(&mut self, kind: i32) -> R<i32> {
         self.taken += 1;
+        if std::env::var_os("N67").is_some() {
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let fns: Vec<&str> = bt.lines().filter(|l| !l.trim_start().starts_with("at ")).map(|l| l.trim()).filter(|l| !l.contains("backtrace") ).take(16).collect();
+            eprintln!("[n67] take kind {kind} queue {} live {:?} stream {} :: {}", self.queue.len(), self.live.map(|l| l.0), self.stream.is_some(), fns.join(" < "));
+        }
         if self.queue.is_empty()
             && let Some(l) = self.live.as_mut()
         {
@@ -1428,6 +1433,10 @@ impl Body {
         }
         let base = cx.base(ty);
         let base = self.for_item(cx, base)?;
+        if std::env::var_os("N67").is_some() {
+            eprintln!("[n67] push ty {ty} base {base} weapon {} weighted(w) {} weighted(0) {} set {}", self.weapon_id,
+                cx.sets.weighted(cx.set.get(), base, self.weapon_id), cx.sets.weighted(cx.set.get(), base, 0), cx.set.get());
+        }
         let script = match cx.script(base, self.weapon_id)? {
             Some(s) => s,
             None => match cx.script(base, 0)? {
@@ -1533,6 +1542,10 @@ impl Body {
         }
         let rep = &self.top()?.anims[0];
         let current = rep.script.map_or(-1, |s| s.rdr as i32);
+        if std::env::var_os("N67").is_some() {
+            eprintln!("[n67] pop uncovered ty {} rep id {} weapon {} weighted {} draws {} set {}", ty, rep.id, self.weapon_id,
+                cx.sets.weighted(cx.set.get(), rep.id as i32, self.weapon_id), cx.draws.borrow().is_some(), cx.set.get());
+        }
         match cx.pick_variant(rep.id as i32, self.weapon_id) {
             Ok(variant) => {
                 if current != variant && variant >= 0 {
@@ -1816,6 +1829,9 @@ impl Body {
     /// cleared and the peek's stance none.
     fn clear_stack(&mut self, cx: &Ctx, count: usize, prone: bool) -> R<()> {
         let mut n = 12;
+        if std::env::var_os("N67").is_some() {
+            eprintln!("[n67] clear_stack({count}) from {:?}", self.stack.blends.iter().map(|b| b.anim_type).collect::<Vec<_>>());
+        }
         while self.count() > count && n > 0 {
             self.pop(cx)?;
             n -= 1;
