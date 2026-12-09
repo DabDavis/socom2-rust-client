@@ -917,6 +917,12 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
                 }
                 None => {}
             }
+            // (lane n50) PathFollowTick's `alerted = Masked(m_stamp.m_8, 0)` reads the record after this raise: an alerted
+            // SEAL takes no side step (sn5-meet6B 2736: SEAL 23's walk `stamp 2`, thr[1] 0; ours walked with the leg's
+            // stamp 0 and pulled across, -0.0327). Control N78_LIVE_STAMP_ZERO=1 (delete at merge)
+            if std::env::var_os("N78_LIVE_STAMP_ZERO").is_none() {
+                leg.stamp = l.a.level as u32;
+            }
             if l.a.held(1) && l.a.amount < 1.0 {
                 return Ok(TickOut::Stop {
                     keep: true,
