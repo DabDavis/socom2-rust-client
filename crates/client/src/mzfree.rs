@@ -2724,8 +2724,12 @@ impl Free {
                     let stack_before = k.stack.as_ref().map(|s| s.kinds.clone());
                     let mut popped = false;
                     let r = (|| -> Result<(), String> {
-                        let mut st = k.sshotat.ok_or("the shot-at state's words (pushed before this side kept them)")?;
+                        let st0 = k.sshotat.ok_or("the shot-at state's words (pushed before this side kept them)")?;
                         let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, self.seals.get(i).map(loaded_team).ok_or("the plan's frame: the SEAL's team (SetAiBit2)")?, i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        // (lane n50) the words read AFTER the plan's frame: its end steps the shot-at state (PlanSucceeded /
+                        // PlanFailed, the plan's m_124 / m_128 on m_114) on k.sshotat -- a copy taken before lost it, and
+                        // SEAL 5's sn5-meet6B SHOTAT ran step 4 at 1743 where the record's plan had made it 3 at 1640
+                        let mut st = if std::env::var_os("N71_STALE_SHOTAT").is_some() { st0 } else { k.sshotat.ok_or("the shot-at state's words")? };
                         let sub = match sub {
                             sim::starget::Sub::None => sim::shotat::Sub::None,
                             sim::starget::Sub::Running => sim::shotat::Sub::Running,
