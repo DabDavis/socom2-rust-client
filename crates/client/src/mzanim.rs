@@ -63,6 +63,10 @@ pub struct Nodes {
     /// Lane M15: game nodes whose `[fe] Tc` chain is their own matrix alone though it never
     /// reached the world (a pickup's box not in the world's tree: BuildMTW its matrix).
     pub own_only: std::collections::BTreeSet<Vec<u8>>,
+    /// (lane n50) A SEAL's parts under its stand-in node (`#seal_ai<i>/<part>`: the body's root part's node's parent,
+    /// which CZBodyAnimBlend::CallbackTick hands its archive anims as their root): the ones an anim looked up
+    /// (`FindChild(name, true)`), their matrices moved each frame to where the body put them.
+    pub parts_asked: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl Nodes {
@@ -2002,6 +2006,21 @@ impl Host for MHost<'_> {
         {
             let key = b"player/camera_effects".to_vec();
             self.nodes.named.entry(key.clone()).or_insert(crate::particles::IDENTITY);
+            return Some(self.nodes.id(Place::Named(key)));
+        }
+        // (lane n50) a SEAL's part under its stand-in node: a death anim's vomit_blood on its `head`. Control
+        // N72_NO_SEAL_PARTS=1
+        if let Place::Named(k) = &base
+            && k.starts_with(b"#seal")
+            && std::env::var_os("N72_NO_SEAL_PARTS").is_none()
+        {
+            let mut key = k.clone();
+            key.push(b'/');
+            key.extend_from_slice(name);
+            if !self.nodes.named.contains_key(&key) {
+                return None;
+            }
+            self.nodes.parts_asked.insert(key.clone());
             return Some(self.nodes.id(Place::Named(key)));
         }
         let n = self.node(parent)?;

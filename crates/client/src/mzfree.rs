@@ -5183,6 +5183,23 @@ impl crate::mzanim::Mission {
         self.nodes.id(Place::Named(name.to_vec()))
     }
 
+    /// (lane n50) A SEAL's parts' world matrices under its stand-in node `key` (`key/<part>`, [`Nodes::parts_asked`]):
+    /// every part when `all` (a callback's anims about to look), else only those an anim asked for.
+    pub fn host_parts(&mut self, key: &[u8], all: bool, mut parts: impl FnMut(&mut dyn FnMut(&str) -> bool) -> Vec<(String, [f32; 16])>) {
+        let mut pre = key.to_vec();
+        pre.push(b'/');
+        let asked: Vec<Vec<u8>> = self.nodes.parts_asked.range(pre.clone()..).take_while(|k| k.starts_with(&pre)).cloned().collect();
+        if !all && asked.is_empty() {
+            return;
+        }
+        let mut want = |n: &str| all || asked.iter().any(|k| &k[pre.len()..] == n.as_bytes());
+        for (n, m) in parts(&mut want) {
+            let mut k = pre.clone();
+            k.extend_from_slice(n.as_bytes());
+            self.nodes.named.insert(k, m);
+        }
+    }
+
     /// (lane n37) A node the game makes (CNode::CreateInstance: a network pickup's), by name: its world matrix its own
     /// (no parent chain), its box the model's (`None`: not known -- OBJECT_MOTION's ground then refuses).
     pub fn game_node(&mut self, name: &[u8], m: [f32; 16], bbox: Option<[f32; 6]>) -> ui::exec::NodeId {

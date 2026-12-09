@@ -1686,9 +1686,15 @@ impl Scene {
     /// (lane n37) A body's archive callbacks this tick (`sim::machine::ZCalls`: CZBodyAnimBlend::CallbackTick's
     /// `ActivateArg(1, 2, node)` on the root part's parent -- the SEAL's node, at its place and turn), queued for the next
     /// walk: the entities tick at 4.6, past the anims' 3.0 (ckl1's dead remote's death anim: toss_radio at 1174).
-    fn body_zcalls(mz: Option<&mut client::mzanim::Mission>, key: &str, pl: &mut sim::play::Player) {
+    fn body_zcalls(mz: Option<&mut client::mzanim::Mission>, key: &str, pl: &mut sim::play::Player, vu0: Option<&mut sim::body::Vu0>) {
         let calls = std::mem::take(&mut pl.body.zcalls.0);
         let Some(mz) = mz.filter(|m| m.free.is_some()) else { return };
+        // (lane n50) the parts an anim looked up under the SEAL's node, where this frame's tick put them (every part when
+        // a callback is about to run: its anims look under the node at their first walk)
+        if let Some(vu0) = vu0 {
+            let all = !calls.is_empty();
+            mz.host_parts(key.as_bytes(), all, |want| Self::seal_part_matrices(pl, vu0, want));
+        }
         if calls.is_empty() {
             return;
         }
@@ -1703,6 +1709,31 @@ impl Scene {
         }
     }
 
+    /// (lane n50) The SEAL's parts' world matrices (each part's node under the body's: PartInSpace's place turned by the
+    /// body, its turn the body's on the part's), those `want` names. Not the game's node chain bit for bit (its
+    /// OrientParts matrices multiplied down): a particle source's place and range test read it.
+    fn seal_part_matrices(pl: &sim::play::Player, vu0: &mut sim::body::Vu0, want: &mut dyn FnMut(&str) -> bool) -> Vec<(String, [f32; 16])> {
+        let mut bm = gamez::chars::IDENTITY;
+        gamez::chars::quat_to_matrix(&pl.quat.0, &mut bm);
+        let mut out = vec![];
+        for (id, part) in pl.ps.parts.parts.iter().enumerate() {
+            let Some(part) = part else { continue };
+            if !want(&part.name) {
+                continue;
+            }
+            let Ok((p, q)) = pl.ps.parts.part_in_space(vu0, id, None) else { continue };
+            let w: [f32; 3] = std::array::from_fn(|c| p[0] * bm[c] + p[1] * bm[4 + c] + p[2] * bm[8 + c]);
+            let rq = pl.quat.mul(&sim::body::Quat(q)).normalize().0;
+            let mut m = gamez::chars::IDENTITY;
+            gamez::chars::quat_to_matrix(&rq, &mut m);
+            m[12] = w[0] + pl.pos[0];
+            m[13] = w[1] + pl.pos[1];
+            m[14] = w[2] + pl.pos[2];
+            out.push((part.name.clone(), m));
+        }
+        out
+    }
+
     fn lan_frame(&mut self, p: &mut play::Play, local_pos: [f32; 3]) {
         let Some(mut l) = self.lanr.take() else { return };
         if self.collide.lan.is_some() {
@@ -1712,7 +1743,7 @@ impl Scene {
                 l.body.tick_rest(w, &self.engine.assets, Some((l.pid, local_pos, me.state, me.weight)), rand);
             }
             if let Some(r) = l.body.remote.as_mut() {
-                Self::body_zcalls(self.mz.as_mut(), "#seal_remote", &mut r.player);
+                Self::body_zcalls(self.mz.as_mut(), "#seal_remote", &mut r.player, None);
             }
             self.lanr = Some(l);
             self.lan_credit(p);
@@ -1969,7 +2000,7 @@ impl Scene {
             rand_in(p, &self.mz);
             p.resume_pre(w, &self.engine.assets, effects, &mut hook);
             rand_out(p, &mut self.mz, "Tick");
-            Self::body_zcalls(self.mz.as_mut(), "#seal_player", &mut p.player);
+            Self::body_zcalls(self.mz.as_mut(), "#seal_player", &mut p.player, Some(&mut p.vu0));
             // the window's further ticks of this frame (no record's dT): unsplit, as before
             if p.tick_dt.is_none() && p.parked.is_none() {
                 p.step_with(pad, 0.0, w, &self.engine.assets, effects, &mut hook);
@@ -2360,7 +2391,7 @@ impl Scene {
             // body's blend runs them, not only the player's. cb-shoot-5: SEAL 7's death anim 7 calls vomit_blood at 1531, its
             // `IF RANDOM_WEIGHT 0.3` the record's 1532 draw (82556cf, 1536206949)
             for x in self.followers.iter_mut() {
-                Self::body_zcalls(self.mz.as_mut(), &format!("#seal_ai{}", x.idx), &mut x.play.player);
+                Self::body_zcalls(self.mz.as_mut(), &format!("#seal_ai{}", x.idx), &mut x.play.player, Some(&mut x.play.vu0));
             }
             // (lane ai7) HandleWater's ripple anims, where each follower's Tick asked them
             if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {

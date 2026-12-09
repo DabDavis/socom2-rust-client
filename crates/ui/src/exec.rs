@@ -1362,7 +1362,19 @@ impl Zanim {
         }
         let x = self.available(host, a)?;
         if let Some(args) = args {
+            // (lane n50) ActivateArgV: a node of type 2 is also handed to func_00270460 -- made the anim's root, its
+            // references looked up again (a body callback's anim on the SEAL's node: vomit_blood's `head` under it).
+            // Control N72_NO_ARG_ROOT=1
+            let roots: Vec<NodeId> = args.iter().filter_map(|x| match x {
+                Arg::Node(2, n) => Some(*n),
+                _ => None,
+            }).collect();
             self.anims[x].args = Some(args);
+            if std::env::var_os("N72_NO_ARG_ROOT").is_none() {
+                for n in roots {
+                    self.set_root(host, x, n);
+                }
+            }
         }
         self.set_state(host, x, 2);
         if self.execute_special(host, x, self.anims[x].activation_off as usize) {
