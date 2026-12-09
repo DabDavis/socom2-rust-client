@@ -2274,8 +2274,21 @@ impl Free {
                     } else {
                         // (lane n47) the push took: the stack's, the follow's SIGNAL_2, CAiSAvoid::Begin and its first Tick
                         let top = on_top_of(&self.follow, i);
+                        let out = self.follow.outs.get(&i).cloned();
                         if let Err(e) = avoid_push(k, &mut self.follow, &self.seals, maps, i, &c, top, dt, &mut *rand) {
                             k.refused.get_or_insert(format!("PushAiState(AVOID): {e}"));
+                        }
+                        // (lane n50) the push's and pop's StopThrottles zero the throttles; the body still ticks on them
+                        // (sn5-meet6B 2661: SEAL 4's avoid pushed and popped in one frame, the record's `Z 0` then its `b`
+                        // line with anim 21's blend done). Removing the out held ours' body a frame: its blends unticked,
+                        // the pop a frame late. Control N77_PUSH_HOLDS_BODY=1 (delete at merge)
+                        if std::env::var_os("N77_PUSH_HOLDS_BODY").is_none()
+                            && k.refused.is_none()
+                            && !self.follow.outs.contains_key(&i)
+                            && let (Some(mut o), Some(fo)) = (out, self.follow.followers.get(&i))
+                        {
+                            o.thr = fo.thr;
+                            self.follow.outs.insert(i, o);
                         }
                     }
                 }
