@@ -225,6 +225,9 @@ pub struct AiRepel {
     pub cap: f32,
     /// the AI's alert stamp known (its controller's words carried): a push on an unknown stamp refuses
     pub known: bool,
+    /// (lane n50) the stamp's bit 0 as the frame's start left it: the gate when the caller does not give the one
+    /// CollidePlayers' raises leave inside PrePostTick (`Mid::repel_bit0`)
+    pub bit0: bool,
 }
 
 /// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
@@ -283,6 +286,10 @@ pub struct Mid {
     pub chars_stand: Vec<bool>,
     /// (lane pplayer16) the body dead at PreTick: its Tick returned early (m_f40 0), PrePostTick returns at once
     pub dead: bool,
+    /// (lane n50) the AI's stamp bit 0 as this PrePostTick's CollidePlayers left it (its own meetings and those earlier
+    /// SEALs' raised on it this frame, func_00558440): the repel's gate, read after them (seal.cpp's func_005483D0).
+    /// The caller's; None takes `AiRepel::bit0`
+    pub repel_bit0: Option<bool>,
 }
 
 pub fn world_mid_plane(world: &gamez::world::World) -> Option<f32> {
@@ -2402,7 +2409,7 @@ impl Player {
             out.f44 = f44;
             out.interp1_cnp = s.stack.interp1;
             out.b = Some(self.snap());
-            return Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, chars_stand: vec![], dead: true })));
+            return Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, chars_stand: vec![], dead: true, repel_bit0: None })));
         }
         *cx.draws.borrow_mut() = draws(1, &mut self.rand);
         attach_stream(cx, &self.stream);
@@ -2856,13 +2863,13 @@ impl Player {
         out.f44 = f44;
         out.b = Some(self.snap());
         self.cnp_last = Some((f44, f50, next_quat, next_velw, vel_r, wlin));
-        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: online_alt.unwrap_or(false), chars_far: true, chars: None, chars_stand: vec![], dead: false })))
+        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: online_alt.unwrap_or(false), chars_far: true, chars: None, chars_stand: vec![], dead: false, repel_bit0: None })))
     }
 
     /// (lane ai13) The tick from CollidePlayers on: PrePostTick and after, on the motion `m_f44` as the
     /// collide left it.
     fn tick_b(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, mid: Mid) -> R<Frame> {
-        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, chars_stand, dead } = mid;
+        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, chars_stand, dead, repel_bit0 } = mid;
         let cx = st.cx;
         let dt = inp.dt;
         // (lane snd7) PostCheckDIDown's m_onMaterial (this frame's Tick: the held ground as the last PostTick left it), and
@@ -2990,6 +2997,7 @@ impl Player {
         // repel from m_mapLoc on m_gunner_pos (its height the node's before func_0059AFD0) -- an AI pushed only while its
         // stamp's bit 0 is clear (func_00558030's raise then: the caller's), the push capped at data_0064FD20
         if let Some(r) = inp.ai_repel
+            && !repel_bit0.unwrap_or(r.bit0)
             && let Some((mut d, l, cell)) = r.cell.push([gxz[0], self.pos[1], gxz[1]], r.range)
         {
             if !r.known {

@@ -1686,6 +1686,11 @@ impl Scene {
         }
         let last = self.collide.last.clone();
         let mut raises: Vec<(u32, u32)> = vec![];
+        // (lane n50) each parked SEAL's place in fl and how many raises were made up to the end of its PrePostTick: its
+        // repel's raise (func_00558030) goes after those and before the later SEALs' (the control: every repel after
+        // every raise, the gate the frame start's)
+        let gate_in_order = std::env::var_os("N81_REPEL_GATE_EARLY").is_none();
+        let mut repel_marks: Vec<(usize, usize)> = vec![];
         // the player's own (its tick ran before the walk): its alerts, and its answer asked again on the followers
         // as their Ticks left them
         if let (Some((me, o, _)), Some(k)) = (self.collide.player.take(), k) {
@@ -1710,6 +1715,8 @@ impl Scene {
             // (lane sense4) its live target list: this frame's order, and the last frame's distances for SensorPreTick
             let order = self.live_order(x.idx).ok();
             let last_list = self.tlive.as_ref().and_then(|l| l.last_seals(x.idx).ok());
+            let me_idx = x.idx;
+            let mzr = self.mz.as_ref();
             let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<(), &'static str> {
                 let Some(k) = k else { return Ok(()) };
                 // SensorPreTick's mark, off on a ladder (m_bit13, data_0066B1A8 0)
@@ -1728,6 +1735,23 @@ impl Scene {
                     counts.moved += o.moved as usize;
                     raises.extend(o.alerts.iter().copied());
                 }
+                // (lane n50) the repel's gate: this AI's stamp after every raise told to it so far this frame (the
+                // player's, earlier SEALs' and its own CollidePlayers'), in order, on a copy -- the record itself takes
+                // them after the walk (below), in the same order. sn5-meet6B 3141: SEAL 4's meeting with SEAL 5 put its
+                // level 1 back to 0 and the game pushed it 2.39 off the cell's side
+                if gate_in_order
+                    && let Some((maps, f)) = mzr.and_then(|m| m.aimaps.as_ref().zip(m.free.as_ref()))
+                    && let Some(fo) = f.follow.followers.get(&me_idx)
+                    && let Some(ak) = f.follow.ai9.as_ref().map(|a| a.alert.clone())
+                {
+                    let mut a = fo.alert.clone();
+                    for &(told, met) in raises.iter().filter(|r| r.0 == id) {
+                        let Some(at) = seen.iter().find(|s| s.id == met) else { continue };
+                        let Some(loc) = maps.location(at.pos) else { continue };
+                        let _ = a.seal(Some(6), told, met, loc.word(), k.amount, false, None, f.follow.clock, &ak);
+                    }
+                    m.repel_bit0 = Some(a.level & 1 != 0);
+                }
                 pl.collide_apply(m, o.as_ref(), &others);
                 // (lane ai14) the bodies near the down probe (as the frame's start left them) posed into its batch
                 if m.alt_chars && !m.chars_far
@@ -1743,6 +1767,7 @@ impl Scene {
             };
             shared_rand_in(&self.mz, &mut x.play);
             x.play.resume(w, &self.engine.assets, None, &mut hook);
+            repel_marks.push((n, raises.len()));
             shared_rand_out(&mut self.mz, &x.play);
             // (lane n48) the sightings' func_00605770 order anims (OnSetTargetVisible from the rays' answers): pushed after
             // the body's Tick -- cb-shoot-3's SEAL 6 at 1443 has anim 353 at weight 0 and the old walk's velocity there
@@ -1775,54 +1800,73 @@ impl Scene {
             }
         }
         // the meetings' alerts (func_00558440 with 0x64FCC8, avoid 0) on the followers' alert records, in the order
-        // the collides raised them (the player's, then the followers' by their census place): read by the next AI frame
-        if !raises.is_empty()
-            && let Some(m) = self.mz.as_mut()
-            && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
-            && let Some(ak) = f.follow.ai9.as_ref().map(|a| a.alert.clone())
-            && let Some(k) = k
-        {
-            let clock = f.follow.clock;
-            for (told, met) in raises {
-                let j = told as usize - 1;
-                let Some(fo) = f.follow.followers.get_mut(&j) else {
-                    self.collide.counts.enemy_told += 1;
-                    if self.collide.refused_said.insert("enemy") {
-                        eprintln!("[ai13] CollidePlayers told an enemy AI of a meeting: its alert record is not carried (its AI not run record-free)");
-                    }
-                    continue;
-                };
-                let Some(at) = seen.iter().find(|s| s.id == met) else { continue };
-                let Some(loc) = maps.location(at.pos) else {
-                    eprintln!("[ai13] func_00558440: the met SEAL's m_mapLocValid off the AI maps (not computed): the raise dropped");
-                    continue;
-                };
-                // the follow's AI mode is 6 (SetAiMode inside the follow)
-                match fo.alert.seal(Some(6), told, met, loc.word(), k.amount, false, None, clock, &ak) {
-                    Ok(_) => self.collide.counts.alerts += 1,
-                    Err(e) => eprintln!("[ai13] func_00558440 refused: {e}"),
-                }
-            }
+        // the collides raised them (the player's, then the followers' by their census place): read by the next AI frame.
+        // (lane ai8) The AI map's repels' func_00558030(&m_stamp, ai, &cell, false, dT) are PrePostTick's, after its own
+        // CollidePlayers' raises (lane n50: each between the raises made up to its SEAL's step and the later ones; the
+        // control, all after every raise): a push the gate let through on a stamp at bit 0 here is refused
+        enum Ev {
+            Meet(u32, u32),
+            Repel(usize),
         }
-        // (lane ai8) the AI map's repels' func_00558030(&m_stamp, ai, &cell, false, dT) (PrePostTick's, after every
-        // CollidePlayers' raise above: a push on a stamp those raised to bit 0 was not the game's -- refused)
-        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
-            let ak = f.follow.ai9.as_ref().map(|a| a.alert);
+        let mut evs: Vec<Ev> = Vec::with_capacity(raises.len() + repel_marks.len());
+        let mut ri = 0;
+        if gate_in_order {
+            for &(n, upto) in &repel_marks {
+                evs.extend(raises[ri..upto].iter().map(|&(t, m)| Ev::Meet(t, m)));
+                ri = upto;
+                evs.push(Ev::Repel(n));
+            }
+            evs.extend(raises[ri..].iter().map(|&(t, m)| Ev::Meet(t, m)));
+        } else {
+            evs.extend(raises.iter().map(|&(t, m)| Ev::Meet(t, m)));
+            evs.extend(repel_marks.iter().map(|&(n, _)| Ev::Repel(n)));
+        }
+        if let Some(m) = self.mz.as_mut()
+            && let Some(f) = m.free.as_mut()
+        {
+            let maps = m.aimaps.as_ref();
+            let ak = f.follow.ai9.as_ref().map(|a| a.alert.clone());
             let clock = f.follow.clock;
-            for x in fl.iter_mut() {
-                let Some(cell) = x.play.repelled.take() else { continue };
-                let mode = f.ctls.get(x.idx).and_then(|c| c.as_ref()).map(|c| c.mode);
-                let (Some(fo), Some(ak)) = (f.follow.followers.get_mut(&x.idx), ak.as_ref()) else {
-                    x.refused.get_or_insert("the AI map's repel's raise (func_00558030): the alert record not carried".into());
-                    continue;
-                };
-                if fo.alert.level & 1 != 0 {
-                    x.refused.get_or_insert("the AI map's repel: CollidePlayers' raise set the stamp's bit 0 before the push (the push read it before)".into());
-                    continue;
+            for ev in evs {
+                match ev {
+                    Ev::Meet(told, met) => {
+                        let (Some(maps), Some(ak), Some(k)) = (maps, ak.as_ref(), k) else { continue };
+                        let j = told as usize - 1;
+                        let Some(fo) = f.follow.followers.get_mut(&j) else {
+                            self.collide.counts.enemy_told += 1;
+                            if self.collide.refused_said.insert("enemy") {
+                                eprintln!("[ai13] CollidePlayers told an enemy AI of a meeting: its alert record is not carried (its AI not run record-free)");
+                            }
+                            continue;
+                        };
+                        let Some(at) = seen.iter().find(|s| s.id == met) else { continue };
+                        let Some(loc) = maps.location(at.pos) else {
+                            eprintln!("[ai13] func_00558440: the met SEAL's m_mapLocValid off the AI maps (not computed): the raise dropped");
+                            continue;
+                        };
+                        // the follow's AI mode is 6 (SetAiMode inside the follow)
+                        match fo.alert.seal(Some(6), told, met, loc.word(), k.amount, false, None, clock, ak) {
+                            Ok(_) => self.collide.counts.alerts += 1,
+                            Err(e) => eprintln!("[ai13] func_00558440 refused: {e}"),
+                        }
+                    }
+                    Ev::Repel(n) => {
+                        let x = &mut fl[n];
+                        let Some(cell) = x.play.repelled.take() else { continue };
+                        let mode = f.ctls.get(x.idx).and_then(|c| c.as_ref()).map(|c| c.mode);
+                        let (Some(fo), Some(ak)) = (f.follow.followers.get_mut(&x.idx), ak.as_ref()) else {
+                            x.refused.get_or_insert("the AI map's repel's raise (func_00558030): the alert record not carried".into());
+                            continue;
+                        };
+                        if fo.alert.level & 1 != 0 {
+                            x.refused.get_or_insert("the AI map's repel: CollidePlayers' raise set the stamp's bit 0 before the push (the push read it before)".into());
+                            continue;
+                        }
+                        let dt = x.play.tick_dt.unwrap_or(1.0 / 60.0);
+                        fo.alert.cell(mode, cell.word(), false, dt, clock, ak);
+                        self.ab.repels += 1;
+                    }
                 }
-                let dt = x.play.tick_dt.unwrap_or(1.0 / 60.0);
-                fo.alert.cell(mode, cell.word(), false, dt, clock, ak);
-                self.ab.repels += 1;
             }
         }
         // (lane n50) each follower's CSealCtrlAi::PostTick stance step, after every body's PreTick and Tick: m_state as its
@@ -2736,11 +2780,14 @@ pub(crate) fn repel_in(maps: Option<&sim::aimap::AiMaps>, f: &client::mzfree::Fr
     }
     let Some(cell) = map.repel_cell(loc, maps.action_offset) else { return Ok(None) };
     let [range, cap] = k.ok_or("the AI map's repel: data_0064FD18/20 not read")?;
-    // no controller words: the stamp not carried -- the step refuses a push (`AiRepel::known`)
-    if fo.is_some_and(|fo| fo.alert.level & 1 != 0) {
+    // no controller words: the stamp not carried -- the step refuses a push (`AiRepel::known`). (lane n50) The stamp's
+    // bit 0 is read inside PrePostTick after its CollidePlayers' raises (`Mid::repel_bit0`, the collide hook's); this
+    // is the frame start's, for a step without the hook
+    let bit0 = fo.is_some_and(|fo| fo.alert.level & 1 != 0);
+    if bit0 && std::env::var_os("N81_REPEL_GATE_EARLY").is_some() {
         return Ok(None);
     }
-    Ok(Some(sim::play::AiRepel { cell, range, cap, known: fo.is_some() }))
+    Ok(Some(sim::play::AiRepel { cell, range, cap, known: fo.is_some(), bit0 }))
 }
 
 pub(crate) fn shared_rand_in(mz: &Option<client::mzanim::Mission>, p: &mut crate::play::Play) {
