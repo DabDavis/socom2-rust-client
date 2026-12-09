@@ -718,7 +718,11 @@ pub fn strafe_pick(c: &crate::ai::Consts, strafe: f32, rand: &mut dyn FnMut() ->
         if chance(0.5) {
             0.0
         } else {
-            let range = (c.strafe_hi - c.strafe_lo) - c.strafe_lo;
+            // (lane n50) RandRange(lo, hi) is seal_ai.cpp's Rfloat(lo, hi - lo): that file's Rfloat is (min, RANGE), so
+            // lo + (hi - lo) r -- read as zkit.h's (min, max) the range was (hi - lo) - lo, 0 for the disc's 10 and 20:
+            // every random side step came out 10 (sn5-meet6B 3049: SEAL 23 at 6.4 off its leg, the record's pull still
+            // saturated). Control N79_STRAFE_MINMAX=1 (delete at merge)
+            let range = if std::env::var_os("N79_STRAFE_MINMAX").is_some() { (c.strafe_hi - c.strafe_lo) - c.strafe_lo } else { c.strafe_hi - c.strafe_lo };
             let r = 4.656_613e-10_f32 * rand() as f32;
             -side * (c.strafe_lo + range * r)
         }
