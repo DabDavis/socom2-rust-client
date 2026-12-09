@@ -86,6 +86,20 @@ pub struct Reader {
     pub script: Option<gamez::rdr::Value>,
 }
 
+/// (lane n50) The cells' route flags (`CAiCell::m_rtflag`) a FloodFill left set: its reset walks the region
+/// `region::Union` grew, which stops at the marked cells' right-most column and bottom-most row (Union grows only
+/// to make the cell the EXCLUSIVE edge; ForEachCell walks `x < x + dx`), so those flags stay set for the run and
+/// every later flood steps around them. Only ValidateCells (the load) clears them. Shared state, so behind a lock
+/// (the maps are read through `&`).
+#[derive(Debug, Default)]
+pub struct RtFlags(pub std::sync::Mutex<std::collections::HashSet<(u32, u32)>>);
+
+impl Clone for RtFlags {
+    fn clone(&self) -> Self {
+        RtFlags(std::sync::Mutex::new(self.0.lock().unwrap().clone()))
+    }
+}
+
 /// One map: the header's box, size and cell pitch, the cells' words, the rows' runs.
 #[derive(Clone, Debug)]
 pub struct Map {
@@ -123,6 +137,8 @@ pub struct Map {
     pub ex: Vec<u8>,
     /// (lane ai9) whether the map carries a graph (header flag 1: `m_graph`, CAiPath::plan_addleg's detour)
     pub has_graph: bool,
+    /// (lane n50) the route flags FloodFill left set (`RtFlags`)
+    pub rtflags: RtFlags,
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
@@ -319,6 +335,7 @@ impl Map {
             ex_bytes: mapex,
             ex,
             has_graph: flags & 1 != 0,
+            rtflags: RtFlags::default(),
         };
         Ok((map, o))
     }

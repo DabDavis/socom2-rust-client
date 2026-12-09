@@ -372,7 +372,13 @@ struct Flood {
 /// unless the callback set mode 2 -- the end --, queued). The start is not marked. The direction's order the game
 /// builds is never read. Whether it ended.
 fn flood_fill(map: &Map, loc: Loc, radius: i32, f: &mut dyn FnMut(&mut Flood) -> bool) -> bool {
-    let mut marked: std::collections::HashSet<(u32, u32)> = Default::default();
+    let stale_on = std::env::var_os("N80_RTFLAG_CLEAN").is_none();
+    let mut marked: std::collections::HashSet<(u32, u32)> =
+        if stale_on { map.rtflags.0.lock().unwrap().clone() } else { Default::default() };
+    // the region the reset walks: Union's left/top edges are inclusive, its right/bottom the largest x/y seen
+    // (exclusive for ForEachCell)
+    let (mut x0, mut x1, mut y0, mut y1) = (loc.x, loc.x, loc.y, loc.y);
+    let mut set: Vec<(u32, u32)> = Vec::new();
     let mut open = std::collections::VecDeque::from([loc]);
     let max = radius * 2 * (radius * 2);
     let mut count = 0;
@@ -398,6 +404,11 @@ fn flood_fill(map: &Map, loc: Loc, radius: i32, f: &mut dyn FnMut(&mut Flood) ->
                     s.dir = i;
                     if f(&mut s) {
                         marked.insert((n.x, n.y));
+                        set.push((n.x, n.y));
+                        x0 = x0.min(n.x);
+                        x1 = x1.max(n.x);
+                        y0 = y0.min(n.y);
+                        y1 = y1.max(n.y);
                         if s.mode == 2 {
                             done = true;
                         } else {
@@ -407,6 +418,15 @@ fn flood_fill(map: &Map, loc: Loc, radius: i32, f: &mut dyn FnMut(&mut Flood) ->
                 }
             }
         }
+    }
+    if stale_on {
+        let mut st = map.rtflags.0.lock().unwrap();
+        for c in set {
+            st.insert(c);
+        }
+        // ForEachCell(&r, _reset_rtflag): x in [x0, x1), y in [y0, y1), and only within the rows' runs (every
+        // marked cell is in one)
+        st.retain(|&(x, y)| !(x >= x0 && x < x1 && y >= y0 && y < y1));
     }
     done
 }
