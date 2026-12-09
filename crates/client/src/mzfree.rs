@@ -4493,7 +4493,14 @@ fn avoid_push(
         fo.timer = 0.0;
     }
     if avoid_tick(k, follow, seals, i, dt)? {
-        avoid_pop(k, follow, i, c, top, &mut || 0, true)?;
+        // (lane n50) the pop's SetStanceDelayed(saved, -1) draws on the game's stream (sn5-meet6B 2661: SEAL 4's avoid done at
+        // once, asked -1 -- the record's draw at 0x83fad85 before its `s` line); a stand-in stream lost it. Control
+        // N76_POP_STUB_RAND=1 (delete at merge): the old stand-in
+        if std::env::var_os("N76_POP_STUB_RAND").is_some() {
+            avoid_pop(k, follow, i, c, top, &mut || 0, true)?;
+        } else {
+            avoid_pop(k, follow, i, c, top, rand, true)?;
+        }
     }
     Ok(())
 }
