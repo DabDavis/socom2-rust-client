@@ -372,14 +372,28 @@ pub fn mode3(
     occupied: &dyn Fn(Loc) -> bool,
     al: &AlertIn,
     i: &In,
+    ctl_goal: Option<&mut crate::goal::Goal>,
     dt: f32,
 ) -> Result<(Out, After), String> {
     let w = World { maps, occupied };
+    // (lane n50) CSealCtrlAi::CreepTick reads the controller's m_goal: with no point of the walk's own, its arms creep on
+    // the controller's goal (ScanTick's SetGoalDir(1): sn5-meet6B 1732, SEAL 4's route still planning -- `g ... thg 0 0
+    // 0.36`, the turn). Control N69_CREEP_POINT_ONLY=1 (delete at merge): the walk's point alone
+    let mut ctl_goal = ctl_goal.filter(|_| std::env::var_os("N69_CREEP_POINT_ONLY").is_none());
+    let mut creep = |f: &mut Follower, mode: u8, walk: bool| -> Result<[f32; 3], String> {
+        match ctl_goal.as_deref_mut() {
+            Some(g) if f.goal.is_none() => Ok(creep_ctl_walk(c, maps, f, g, body, i, mode, walk, dt)?.0),
+            Some(g) if g.pos_valid || g.dir_valid => {
+                Err("mode 3's CreepTick: the controller's goal and the walk's point at once (one m_goal in the game: not merged here)".into())
+            }
+            _ => Ok(creep_goal(c, f, body, i, mode, walk, dt)),
+        }
+    };
     if let Some(l) = maps.location(body.pos) {
         f.here = Some(l);
     }
     let here = f.here.ok_or("the SEAL's cell (m_mapLocValid) never found")?;
-    aipath::tick_planner(c.plan, &w, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
+    aipath::tick_planner_task(c.plan, &w, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
     let mut after = After::default();
     let mut fudge = [0.0f32; 3];
     let (alert_r, _collide, fudge_w, deploy_cleared) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
@@ -390,14 +404,14 @@ pub fn mode3(
     if alert_r {
         // mode 4: CreepTick(dT, walk = false)
         after.alerted = true;
-        goal = creep_goal(c, f, body, i, 4, false, dt);
+        goal = creep(f, 4, false)?;
     } else if i.still {
         // (lane aibody24) the Navy arm's follow false: CreepTick(dT, walk = false) in mode 3
-        goal = creep_goal(c, f, body, i, 3, false, dt);
+        goal = creep(f, 3, false)?;
     } else if f.path.is_planning() {
         // PathFollowTick on a plan under way: StopThrottles(false), CreepTick(dT, true)
         f.thr = [0.0; 4];
-        goal = creep_goal(c, f, body, i, 3, true, dt);
+        goal = creep(f, 3, true)?;
     } else {
         let face = [-body.row2[0], -body.row2[2]];
         let tail: Vec<(u32, u8, u8)> = f.path.points.iter().rev().map(|p| (p.loc.word(), p.width as u8, p.flags as u8)).collect();

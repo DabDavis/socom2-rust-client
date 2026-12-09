@@ -1891,6 +1891,10 @@ impl Free {
         self.views = (0..self.ctls.len()).map(|i| target(i)).collect();
         // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
         self.follow.clock += dt;
+        // (lane n50) the last frame's "ai_route_planner" task (after every PreTick) has seen the routes queued then
+        for fo in self.follow.followers.values_mut() {
+            fo.path.fresh = false;
+        }
         // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass --
         // (lane ai7) run ahead by the caller (`snooze_pre`: "ai_pre_tick", 0.9, before entity_pre_tick) unless not
         if !std::mem::take(&mut self.snooze_ran) {
@@ -3599,6 +3603,18 @@ fn goto_frame(
     let occ_f = move |l: sim::aimap::Loc| occ_w.contains(&l);
     // (lane aibody24) PreTick's Navy arm: under PURSUE or TARGET, func_005FD3E0(the player) false holds the follow and
     // the walk
+    // (lane n50) "ai_route_planner" ran at the last frame's end, ahead of everything this PreTick reads -- the Navy arm's
+    // func_005FD460 walks the planned points (sn5-meet6B 1733: SEAL 4's `M ... pr 1 pt <the first point>`, the route
+    // walked). A route queued this frame waits ([`sim::aipath::tick_planner_task`]). Control N69_PLAN_IN_MODE3=1 (delete
+    // at merge): planned at mode 3's entry, after the arm
+    if k.mode == 3 && std::env::var_os("N69_PLAN_IN_MODE3").is_none() {
+        let occ_p = f.occupied.clone();
+        let occ_p = move |l: sim::aimap::Loc| occ_p.contains(&l);
+        let w = sim::aipath::World { maps, occupied: &occ_p };
+        if let Some(fo) = f.followers.get_mut(&i) {
+            sim::aipath::tick_planner_task(&kc.plan, &w, &mut fo.path).map_err(|e| format!("the planner: {e}"))?;
+        }
+    }
     let still = if seals[i].team & 2 != 0 && (top == sim::stack::PURSUE || top == sim::stack::TARGET) {
         let fo = f.followers.get(&i).ok_or("the Navy arm: no path words")?;
         !player_sees_point(f, seals, maps, &body, k, fo)?
@@ -3634,7 +3650,7 @@ fn goto_frame(
         Err(_) => 0,
     };
     let r = match k.mode {
-        3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &al, &inp, dt).map(|(o, a)| {
+        3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &al, &inp, Some(&mut k.goal), dt).map(|(o, a)| {
             if a.mode1 {
                 // SetAiMode(1): the top test on the body as it stands
                 let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);

@@ -201,6 +201,10 @@ pub struct Path {
     pub path_id: u32,
     /// in the planner queue (`ai::path_queue`)
     pub queued: bool,
+    /// (lane n50) queued since the planner's task last ran -- not a game word: "ai_route_planner" (st_core.cpp, priority
+    /// 10.5) runs after every PreTick (entity_pre_tick, 1.0), so a route a state queues in its PreTick has no points until
+    /// the next frame ([`tick_planner_task`]; the caller clears it at the frame's start)
+    pub fresh: bool,
 }
 
 impl Default for Path {
@@ -232,6 +236,7 @@ impl Default for Path {
             snake_len: 0,
             path_id: 0,
             queued: false,
+            fresh: false,
         }
     }
 }
@@ -1308,12 +1313,23 @@ pub fn register(_c: &Consts, w: &World, start: Loc, goals: &[Loc], path: &mut Pa
         path.state = INQUEUE;
         path.queued = true;
     }
+    path.fresh = true;
     path.planleg = path.legcount - 1;
     Ok(true)
 }
 
 /// `ai::TickPathPlanner` for this path: its legs' searches run (last leg first), each completed leg queuing
 /// the next, the plan completed (PostProcess) after the first leg.
+/// (lane n50) The planner's task as an AI's PreTick meets it: a route queued this frame (`fresh`) waits for the task at the
+/// frame's end (sn5-meet6B 1732: SEAL 4's PURSUE routes in StateTick, `g ... path 0` and CreepTick's turn on ScanTick's
+/// goal; the eight points at 1733's `p`). Control N69_PLAN_SAME_FRAME=1 (delete at merge): planned at once
+pub fn tick_planner_task(c: &Consts, w: &World, path: &mut Path) -> Result<(), &'static str> {
+    if path.fresh && std::env::var_os("N69_PLAN_SAME_FRAME").is_none() {
+        return Ok(());
+    }
+    tick_planner(c, w, path)
+}
+
 pub fn tick_planner(c: &Consts, w: &World, path: &mut Path) -> Result<(), &'static str> {
     if !path.queued {
         return Ok(());
